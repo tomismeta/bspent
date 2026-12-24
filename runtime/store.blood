@@ -1,0 +1,2397 @@
+namespace bspent.runtime.store
+
+priv const SCHEMA_SQL: str = r#"
+CREATE TABLE IF NOT EXISTS authority (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    schema_version INTEGER NOT NULL,
+    authority_uuid TEXT NOT NULL,
+    root_path TEXT NOT NULL,
+    target_origin TEXT NOT NULL,
+    principal_id TEXT,
+    credential_fp TEXT NOT NULL,
+    binding_fp TEXT,
+    lifecycle_state TEXT NOT NULL CHECK (lifecycle_state IN ('unbound', 'paused', 'running')),
+    pause_reason TEXT,
+    dispatch_seq INTEGER NOT NULL CHECK (dispatch_seq >= 0),
+    server_not_before_unix INTEGER NOT NULL DEFAULT 0,
+    restriction_reason TEXT,
+    breaker_json TEXT NOT NULL,
+    clock_discontinuity TEXT
+);
+CREATE TABLE IF NOT EXISTS works (
+    work_id TEXT PRIMARY KEY,
+    work_key TEXT NOT NULL UNIQUE,
+    route_name TEXT NOT NULL,
+    binding_fp TEXT NOT NULL,
+    intent_digest TEXT NOT NULL,
+    current_revision INTEGER NOT NULL CHECK (current_revision >= 0),
+    revisions_used INTEGER NOT NULL CHECK (revisions_used >= 1),
+    caller_uid INTEGER NOT NULL,
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_works_updated ON works(updated_at_unix DESC, work_id ASC);
+CREATE INDEX IF NOT EXISTS idx_works_uid_updated ON works(caller_uid, updated_at_unix DESC, work_id ASC);
+CREATE INDEX IF NOT EXISTS idx_works_route_updated ON works(route_name, updated_at_unix DESC, work_id ASC);
+CREATE INDEX IF NOT EXISTS idx_works_uid_route_updated ON works(caller_uid, route_name, updated_at_unix DESC, work_id ASC);
+CREATE TABLE IF NOT EXISTS attempts (
+    attempt_ref TEXT PRIMARY KEY,
+    work_id TEXT NOT NULL REFERENCES works(work_id),
+    intent_revision INTEGER NOT NULL CHECK (intent_revision >= 0),
+    dispatch_seq INTEGER NOT NULL UNIQUE CHECK (dispatch_seq >= 0),
+    state TEXT NOT NULL CHECK (
+        state IN (
+            'admitted',
+            'aborted_local',
+            'unknown',
+            'dispatched_unverified',
+            'accepted',
+            'not_executed',
+            'disputed'
+        )
+    ),
+    route_snapshot_json TEXT NOT NULL,
+    request_canonical_json TEXT NOT NULL,
+    resolved_path TEXT NOT NULL,
+    method TEXT NOT NULL,
+    idempotency_key TEXT,
+    receipt_fp INTEGER,
+    receipt_json TEXT,
+    acceptance_id TEXT,
+    nonexec_id TEXT,
+    lookup_count INTEGER NOT NULL DEFAULT 0 CHECK (lookup_count >= 0),
+    created_at_unix INTEGER NOT NULL,
+    updated_at_unix INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_attempts_work_id ON attempts(work_id);
+CREATE INDEX IF NOT EXISTS idx_attempts_state ON attempts(state);
+CREATE TABLE IF NOT EXISTS evidence (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    attempt_ref TEXT NOT NULL REFERENCES attempts(attempt_ref),
+    kind TEXT NOT NULL,
+    value_id TEXT,
+    source TEXT NOT NULL,
+    provenance TEXT NOT NULL,
+    operator_uid INTEGER,
+    reason TEXT,
+    observed_at_unix INTEGER NOT NULL,
+    metadata_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evidence_attempt_ref ON evidence(attempt_ref);
+"#
+
+@derive(Eq, Show)
+pub struct StorageError {
+    pub msg: str,
+    pub not_found: bool = false,
+    pub business_refusal: bool = false,
+    pub ambiguous_commit: bool = false,
+    pub evidence_persist_failed: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct AuthorityRow {
+    pub schema_version: u32,
+    pub authority_uuid: str,
+    pub root_path: str,
+    pub target_origin: str,
+    pub principal_id: Option<str>,
+    pub credential_fp: str,
+    pub binding_fp: Option<str>,
+    pub lifecycle: bspent.core.policy.Lifecycle,
+    pub pause_reason: Option<str>,
+    pub dispatch_seq: u64,
+    pub server_not_before_unix: i64,
+    pub restriction_reason: Option<str>,
+    pub breaker_json: str,
+    pub clock_discontinuity: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct EvidenceRow {
+    pub id: i64,
+    pub attempt_ref: str,
+    pub kind: str,
+    pub value_id: Option<str>,
+    pub source: str,
+    pub provenance: str,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<str>,
+    pub observed_at_unix: i64,
+    pub metadata_json: str,
+}
+
+@derive(Eq, Show)
+pub struct AttemptRow {
+    pub attempt_ref: str,
+    pub work_id: str,
+    pub intent_revision: u32,
+    pub dispatch_seq: u64,
+    pub state: bspent.core.work.AttemptState,
+    pub route_snapshot_json: str,
+    pub request_canonical_json: str,
+    pub resolved_path: str,
+    pub method: str,
+    pub idempotency_key: Option<str>,
+    pub receipt_fp: Option<u64>,
+    pub receipt_json: Option<str>,
+    pub acceptance_id: Option<str>,
+    pub nonexec_id: Option<str>,
+    pub lookup_count: u32,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+@derive(Eq, Show)
+pub struct WorkRow {
+    pub work_id: str,
+    pub work_key: str,
+    pub route_name: str,
+    pub binding_fp: str,
+    pub intent_digest: str,
+    pub current_revision: u32,
+    pub revisions_used: u32,
+    pub caller_uid: u32,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+@derive(Eq, Show)
+pub struct WorkListItem {
+    pub work_key: str,
+    pub route_name: str,
+    pub revision: u32,
+    pub disposition: bspent.core.work.WorkDisposition,
+    pub next: bspent.core.work.NextAction,
+    pub caller_uid: u32,
+    pub attempt_count: u64,
+    pub latest_attempt_ref: Option<str>,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+@derive(Eq, Show)
+pub struct AdmitRequest {
+    pub work_key: str,
+    pub route_name: str,
+    pub binding_fp: str,
+    pub intent_digest: str,
+    pub caller_uid: u32,
+    pub is_admin: bool = false,
+    pub route_snapshot_json: str,
+    pub request_canonical_json: str,
+    pub resolved_path: str,
+    pub method: str,
+    pub idempotency_key: Option<str>,
+    pub origin: str = "",
+    pub derive_idempotency_key: bool = false,
+    pub max_unresolved_attempts: u32,
+    pub max_work_keys: u64,
+    pub max_attempts_per_work: u32,
+    pub max_revisions_per_work: u32,
+    pub max_local_aborts_per_revision: u32,
+    pub failed_evidence_attempts: Vec<str> = [],
+}
+
+/// Narrow agent-facing attempt projection skipping large historical contract/request blobs.
+@derive(Eq, Show)
+pub struct AgentAttemptRow {
+    pub attempt_ref: str,
+    pub intent_revision: u32,
+    pub state_str: str,
+    pub receipt_json: Option<str>,
+    pub acceptance_id: Option<str>,
+    pub lookup_count: u32,
+    pub created_at_unix: i64,
+    pub updated_at_unix: i64,
+}
+
+@derive(Eq, Show)
+pub struct AgentWorkInspect {
+    pub work: WorkRow,
+    pub disposition: bspent.core.work.WorkDisposition,
+    pub attempts: Vec<AgentAttemptRow>,
+}
+
+/// Canonical effective-state overlay: ONLY a durable `Admitted` attempt whose
+/// post-wire evidence write failed in memory becomes effective `Unknown`. All other durable
+/// states retain their persisted meaning (preventing double-counting or overwriting settled rows).
+pub fn is_failed_evidence_ref(attempt_ref: str, failed_evidence_attempts: [str]) -> bool {
+    for i in 0..failed_evidence_attempts.len() {
+        if failed_evidence_attempts[i] == attempt_ref {
+            return true
+        }
+    }
+    false
+}
+
+pub fn effective_attempt_state_kind(
+    attempt_ref: str,
+    stored: bspent.core.work.AttemptStateKind,
+    failed_evidence_attempts: [str],
+) -> bspent.core.work.AttemptStateKind {
+    if (stored is .Admitted) && is_failed_evidence_ref(attempt_ref, failed_evidence_attempts) {
+        .Unknown
+    } else {
+        stored
+    }
+}
+
+pub fn effective_attempt_state(
+    attempt_ref: str,
+    stored: bspent.core.work.AttemptState,
+    failed_evidence_attempts: [str],
+) -> bspent.core.work.AttemptState {
+    if (stored is .Admitted) && is_failed_evidence_ref(attempt_ref, failed_evidence_attempts) {
+        .Unknown
+    } else {
+        stored
+    }
+}
+
+/// Sealed linear dispatch capability minted ONLY after SQLite admission commit AND external
+/// witness durability (`fsync` + atomic `renameat` + dir `fsync`). Carries the exact authoritative
+/// revision, derived idempotency key, and linear `WriteTicket` so wire dispatch cannot drop,
+/// duplicate, or drift from durable storage.
+pub linear struct AuthorizedDispatch {
+    priv ticket: bspent.core.work.WriteTicket,
+    pub work_id: str,
+    pub attempt_ref: str,
+    pub revision: u32,
+    pub dispatch_seq: u64,
+    pub idempotency_key: Option<str>,
+}
+
+pub fn AuthorizedDispatch.abort_local(move ad: AuthorizedDispatch) -> bspent.core.work.SettledTicket {
+    let AuthorizedDispatch { ticket, .. } = move ad
+    bspent.core.work.WriteTicket.abort_local(move ticket)
+}
+
+pub fn AuthorizedDispatch.into_ticket(move ad: AuthorizedDispatch) -> bspent.core.work.WriteTicket {
+    let AuthorizedDispatch { ticket, .. } = move ad
+    move ticket
+}
+
+/// Structural admission outcome carrying a linear `AuthorizedDispatch` exclusively in `.Admitted`,
+/// making impossible `(outcome, Option<WriteTicket>)` combinations unrepresentable at compile time.
+pub enum Admission {
+    Admitted(AuthorizedDispatch),
+    AlreadySettled {
+        work_id: str,
+        attempt_ref: str,
+        revision: u32,
+        disposition: bspent.core.work.WorkDisposition,
+        receipt_json: Option<str>,
+        acceptance_id: Option<str>,
+    },
+    InFlight {
+        work_id: str,
+        attempt_ref: str,
+        revision: u32,
+    },
+    Conflict {
+        reason: str,
+    },
+    Blocked {
+        status: str,
+        disposition: bspent.core.work.WorkDisposition,
+        reason: str,
+    },
+}
+
+@derive(Eq, Show)
+pub struct EvidenceWriteInput {
+    pub attempt_ref: str,
+    pub evidence: bspent.core.work.Evidence,
+    pub kind_label: str,
+    pub value_id: Option<str>,
+    pub receipt_json: Option<str>,
+    pub source: str,
+    pub provenance: str,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<str>,
+    pub metadata_json: str,
+    pub route_allows_lookup: bool = false,
+}
+
+/// Fixed linear prepared-statement bank owned by `AuthorityStore`.
+/// Every statement is pre-compiled once after schema validation/recovery, reset on every exit via
+/// `defer`, cleared after large-payload bindings so oversized inputs never pin RSS, and finished
+/// linearly before closing the database.
+priv linear struct StmtBank {
+    pub sel_authority: bsqlite.Statement,
+    pub upd_authority_traffic: bsqlite.Statement,
+    pub sel_work_admit: bsqlite.Statement,
+    pub sel_work_full: bsqlite.Statement,
+    pub sel_attempts_admit: bsqlite.Statement,
+    pub sel_attempts_agent: bsqlite.Statement,
+    pub sel_attempts_full: bsqlite.Statement,
+    pub sel_attempt_settle: bsqlite.Statement,
+    pub sel_evidence: bsqlite.Statement,
+    pub upd_dispatch_seq_guarded: bsqlite.Statement,
+    pub ins_work: bsqlite.Statement,
+    pub upd_work_ts: bsqlite.Statement,
+    pub ins_attempt: bsqlite.Statement,
+    pub upd_attempt_evidence: bsqlite.Statement,
+    pub ins_evidence: bsqlite.Statement,
+    pub sel_list_admin: bsqlite.Statement,
+    pub sel_list_agent: bsqlite.Statement,
+}
+
+priv fn finish_stmt(move st: bsqlite.Statement, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    match bsqlite.Statement.finish(move st, mut db) {
+        .Closed => (),
+        .Failed(_) => (),
+        .WrongOwner(still) => {
+            if bsqlite.Statement.release_closed(move still) is .Some(unclosed) {
+                bsqlite.internal.release_statement(move unclosed)
+            }
+        },
+    }
+}
+
+priv fn StmtBank.prepare_all(mut db: bsqlite.Database) -> StmtBank needs { std.sys.Fs } fails { StorageError } {
+    let sel_authority = try { db.prepare("SELECT schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity FROM authority WHERE id = 1")? } catch { e => fail bsql_err("prepare sel_authority", e) }
+    errdefer finish_stmt(move sel_authority, mut db)
+
+    let upd_authority_traffic = try { db.prepare("UPDATE authority SET server_not_before_unix = ?1, restriction_reason = ?2, breaker_json = ?3, clock_discontinuity = ?4 WHERE id = 1")? } catch { e => fail bsql_err("prepare upd_authority_traffic", e) }
+    errdefer finish_stmt(move upd_authority_traffic, mut db)
+
+    let sel_work_admit = try { db.prepare("SELECT work_id, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid FROM works WHERE work_key = ?1")? } catch { e => fail bsql_err("prepare sel_work_admit", e) }
+    errdefer finish_stmt(move sel_work_admit, mut db)
+
+    let sel_work_full = try { db.prepare("SELECT work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix FROM works WHERE work_key = ?1")? } catch { e => fail bsql_err("prepare sel_work_full", e) }
+    errdefer finish_stmt(move sel_work_full, mut db)
+
+    let sel_attempts_admit = try { db.prepare("SELECT attempt_ref, intent_revision, state, receipt_json, acceptance_id FROM attempts WHERE work_id = ?1 ORDER BY dispatch_seq ASC")? } catch { e => fail bsql_err("prepare sel_attempts_admit", e) }
+    errdefer finish_stmt(move sel_attempts_admit, mut db)
+
+    let sel_attempts_agent = try { db.prepare("SELECT attempt_ref, intent_revision, state, receipt_json, acceptance_id, lookup_count, created_at_unix, updated_at_unix FROM attempts WHERE work_id = ?1 ORDER BY dispatch_seq ASC")? } catch { e => fail bsql_err("prepare sel_attempts_agent", e) }
+    errdefer finish_stmt(move sel_attempts_agent, mut db)
+
+    let sel_attempts_full = try { db.prepare("SELECT attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix FROM attempts WHERE work_id = ?1 ORDER BY dispatch_seq ASC")? } catch { e => fail bsql_err("prepare sel_attempts_full", e) }
+    errdefer finish_stmt(move sel_attempts_full, mut db)
+
+    let sel_attempt_settle = try { db.prepare("SELECT work_id, state, receipt_fp, receipt_json, acceptance_id, nonexec_id FROM attempts WHERE attempt_ref = ?1")? } catch { e => fail bsql_err("prepare sel_attempt_settle", e) }
+    errdefer finish_stmt(move sel_attempt_settle, mut db)
+
+    let sel_evidence = try { db.prepare("SELECT id, attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json FROM evidence WHERE attempt_ref = ?1 ORDER BY id ASC")? } catch { e => fail bsql_err("prepare sel_evidence", e) }
+    errdefer finish_stmt(move sel_evidence, mut db)
+
+    let upd_dispatch_seq_guarded = try { db.prepare("UPDATE authority SET dispatch_seq = ?1 WHERE id = 1 AND dispatch_seq = ?2")? } catch { e => fail bsql_err("prepare upd_dispatch_seq_guarded", e) }
+    errdefer finish_stmt(move upd_dispatch_seq_guarded, mut db)
+
+    let ins_work = try { db.prepare("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES (?1, ?2, ?3, ?4, ?5, 0, 1, ?6, ?7, ?7)")? } catch { e => fail bsql_err("prepare ins_work", e) }
+    errdefer finish_stmt(move ins_work, mut db)
+
+    let upd_work_ts = try { db.prepare("UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2")? } catch { e => fail bsql_err("prepare upd_work_ts", e) }
+    errdefer finish_stmt(move upd_work_ts, mut db)
+
+    let ins_attempt = try { db.prepare("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES (?1, ?2, ?3, ?4, 'admitted', ?5, ?6, ?7, ?8, ?9, NULL, NULL, NULL, NULL, 0, ?10, ?10)")? } catch { e => fail bsql_err("prepare ins_attempt", e) }
+    errdefer finish_stmt(move ins_attempt, mut db)
+
+    let upd_attempt_evidence = try { db.prepare("UPDATE attempts SET state = ?1, receipt_fp = ?2, receipt_json = ?3, acceptance_id = ?4, nonexec_id = ?5, updated_at_unix = ?6 WHERE attempt_ref = ?7")? } catch { e => fail bsql_err("prepare upd_attempt_evidence", e) }
+    errdefer finish_stmt(move upd_attempt_evidence, mut db)
+
+    let ins_evidence = try { db.prepare("INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)")? } catch { e => fail bsql_err("prepare ins_evidence", e) }
+    errdefer finish_stmt(move ins_evidence, mut db)
+
+    let sel_list_admin = try { db.prepare("SELECT w.work_id, w.work_key, w.route_name, w.current_revision, w.revisions_used, w.caller_uid, w.created_at_unix, w.updated_at_unix, a.attempt_ref, a.intent_revision, a.state FROM (SELECT work_id, work_key, route_name, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix FROM works ORDER BY updated_at_unix DESC, work_id ASC LIMIT ?1) AS w LEFT JOIN attempts AS a ON a.work_id = w.work_id ORDER BY w.updated_at_unix DESC, w.work_id ASC, a.dispatch_seq ASC")? } catch { e => fail bsql_err("prepare sel_list_admin", e) }
+    errdefer finish_stmt(move sel_list_admin, mut db)
+
+    let sel_list_agent = try { db.prepare("SELECT w.work_id, w.work_key, w.route_name, w.current_revision, w.revisions_used, w.caller_uid, w.created_at_unix, w.updated_at_unix, a.attempt_ref, a.intent_revision, a.state FROM (SELECT work_id, work_key, route_name, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix FROM works WHERE caller_uid = ?1 ORDER BY updated_at_unix DESC, work_id ASC LIMIT ?2) AS w LEFT JOIN attempts AS a ON a.work_id = w.work_id ORDER BY w.updated_at_unix DESC, w.work_id ASC, a.dispatch_seq ASC")? } catch { e => fail bsql_err("prepare sel_list_agent", e) }
+    errdefer finish_stmt(move sel_list_agent, mut db)
+
+    StmtBank {
+        sel_authority: move sel_authority,
+        upd_authority_traffic: move upd_authority_traffic,
+        sel_work_admit: move sel_work_admit,
+        sel_work_full: move sel_work_full,
+        sel_attempts_admit: move sel_attempts_admit,
+        sel_attempts_agent: move sel_attempts_agent,
+        sel_attempts_full: move sel_attempts_full,
+        sel_attempt_settle: move sel_attempt_settle,
+        sel_evidence: move sel_evidence,
+        upd_dispatch_seq_guarded: move upd_dispatch_seq_guarded,
+        ins_work: move ins_work,
+        upd_work_ts: move upd_work_ts,
+        ins_attempt: move ins_attempt,
+        upd_attempt_evidence: move upd_attempt_evidence,
+        ins_evidence: move ins_evidence,
+        sel_list_admin: move sel_list_admin,
+        sel_list_agent: move sel_list_agent,
+    }
+}
+
+priv fn StmtBank.close_all(move b: StmtBank, mut db: bsqlite.Database) needs { std.sys.Fs } {
+    let StmtBank {
+        sel_authority,
+        upd_authority_traffic,
+        sel_work_admit,
+        sel_work_full,
+        sel_attempts_admit,
+        sel_attempts_agent,
+        sel_attempts_full,
+        sel_attempt_settle,
+        sel_evidence,
+        upd_dispatch_seq_guarded,
+        ins_work,
+        upd_work_ts,
+        ins_attempt,
+        upd_attempt_evidence,
+        ins_evidence,
+        sel_list_admin,
+        sel_list_agent,
+    } = move b
+    finish_stmt(move sel_list_agent, mut db)
+    finish_stmt(move sel_list_admin, mut db)
+    finish_stmt(move ins_evidence, mut db)
+    finish_stmt(move upd_attempt_evidence, mut db)
+    finish_stmt(move ins_attempt, mut db)
+    finish_stmt(move upd_work_ts, mut db)
+    finish_stmt(move ins_work, mut db)
+    finish_stmt(move upd_dispatch_seq_guarded, mut db)
+    finish_stmt(move sel_evidence, mut db)
+    finish_stmt(move sel_attempt_settle, mut db)
+    finish_stmt(move sel_attempts_full, mut db)
+    finish_stmt(move sel_attempts_agent, mut db)
+    finish_stmt(move sel_attempts_admit, mut db)
+    finish_stmt(move sel_work_full, mut db)
+    finish_stmt(move sel_work_admit, mut db)
+    finish_stmt(move upd_authority_traffic, mut db)
+    finish_stmt(move sel_authority, mut db)
+}
+
+/// Linear durable authority store owning the `bsqlite` WAL database, fixed linear prepared-statement
+/// bank, derived committed counters, root/anchor `DirFd`s, exclusive lock FD, and pinned identities.
+pub linear struct AuthorityStore {
+    priv db: bsqlite.Database,
+    priv stmts: StmtBank,
+    priv root_path: str,
+    priv db_path: str,
+    priv root_dir: std.os.DirFd,
+    priv anchor_dir: std.os.DirFd,
+    priv lock_file: std.os.Fd,
+    priv witness_filename: str,
+    priv root_identity: bspent.runtime.os.PathIdentity,
+    priv db_identity: bspent.runtime.os.PathIdentity,
+    priv committed_works: u64,
+    priv committed_unresolved: u32,
+    priv counters_valid: bool,
+    priv db_ops_count: u64,
+    priv fail_next_traffic_save: bool = false,
+}
+
+pub fn AuthorityStore.root_path(s: AuthorityStore) -> str { s.root_path.clone() }
+pub fn AuthorityStore.root_dir_fd(s: view AuthorityStore) -> std.os.BorrowedFd from { s } { s.root_dir.borrow() }
+pub fn AuthorityStore.root_dir_view(s: view AuthorityStore) -> view std.os.DirFd from { s } { s.root_dir }
+pub fn AuthorityStore.db_ops_count(s: AuthorityStore) -> u64 { s.db_ops_count }
+pub fn AuthorityStore.fail_next_traffic_save_for_test(mut s: AuthorityStore) { s.fail_next_traffic_save = true }
+
+pub fn AuthorityStore.close(move s: AuthorityStore) needs { std.sys.Fs, bspent.runtime.os.PosixHost } {
+    let AuthorityStore { db, stmts, root_dir, anchor_dir, lock_file, .. } = move s
+    StmtBank.close_all(move stmts, mut db)
+    if (try db.exec("PRAGMA wal_checkpoint(TRUNCATE);")) is .Err(_) { () }
+    bsqlite.Database.close(move db)
+    bspent.runtime.os.close_fd_quiet(move lock_file)
+    bspent.runtime.os.close_dir_quiet(move anchor_dir)
+    bspent.runtime.os.close_dir_quiet(move root_dir)
+}
+
+priv fn bsql_err(label: str, e: bsqlite.Error) -> StorageError {
+    StorageError { msg: "${label}: bsqlite error ${e}" }
+}
+
+priv fn bsql_commit_err(label: str, e: bsqlite.Error) -> StorageError {
+    StorageError { msg: "${label}: bsqlite commit error ${e}", ambiguous_commit: true }
+}
+
+priv fn configure_pragmas(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StorageError } {
+    db.set_busy_timeout(std.time.millis(5000))
+    for pragma in [
+        "PRAGMA journal_mode = WAL;",
+        "PRAGMA synchronous = FULL;",
+        "PRAGMA fullfsync = ON;",
+        "PRAGMA foreign_keys = ON;",
+        "PRAGMA cache_size = -512;",
+        "PRAGMA locking_mode = EXCLUSIVE;",
+    ] {
+        try { let _ = db.exec(pragma)? } catch {
+            e => fail bsql_err("pragma '${pragma}'", e),
+        }
+    }
+    // Fail-closed verification that every required durability and integrity PRAGMA took effect.
+    let jm_rs = try { db.query("PRAGMA journal_mode;")? } catch { e => fail bsql_err("verify journal_mode", e) }
+    let jm: str = cell_str_req(jm_rs, 0, 0, "journal_mode")?
+    if jm != "wal" && jm != "WAL" {
+        fail StorageError { msg: "PRAGMA journal_mode did not activate WAL (got '${jm}')" }
+    }
+    let sync_rs = try { db.query("PRAGMA synchronous;")? } catch { e => fail bsql_err("verify synchronous", e) }
+    let sync_v: i64 = cell_i64_req(sync_rs, 0, 0, "synchronous")?
+    if sync_v != 2i64 {
+        fail StorageError { msg: "PRAGMA synchronous did not activate FULL (got ${sync_v})" }
+    }
+    let ff_rs = try { db.query("PRAGMA fullfsync;")? } catch { e => fail bsql_err("verify fullfsync", e) }
+    let ff_v: i64 = cell_i64_req(ff_rs, 0, 0, "fullfsync")?
+    if ff_v != 1i64 {
+        fail StorageError { msg: "PRAGMA fullfsync did not activate ON (got ${ff_v})" }
+    }
+    let fk_rs = try { db.query("PRAGMA foreign_keys;")? } catch { e => fail bsql_err("verify foreign_keys", e) }
+    let fk_v: i64 = cell_i64_req(fk_rs, 0, 0, "foreign_keys")?
+    if fk_v != 1i64 {
+        fail StorageError { msg: "PRAGMA foreign_keys did not activate ON (got ${fk_v})" }
+    }
+    let lm_rs = try { db.query("PRAGMA locking_mode;")? } catch { e => fail bsql_err("verify locking_mode", e) }
+    let lm: str = cell_str_req(lm_rs, 0, 0, "locking_mode")?
+    if lm != "exclusive" && lm != "EXCLUSIVE" {
+        fail StorageError { msg: "PRAGMA locking_mode did not activate EXCLUSIVE (got '${lm}')" }
+    }
+}
+
+priv fn cell_str_req(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> str fails { StorageError } {
+    let .Some(v) = rs.cell(row, col) else { fail StorageError { msg: "missing column ${label}" } }
+    let .Some(s) = v.as_str() else { fail StorageError { msg: "column ${label} is not text" } }
+    s
+}
+
+priv fn cell_str_opt(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> Option<str> fails { StorageError } {
+    let .Some(v) = rs.cell(row, col) else { fail StorageError { msg: "missing column ${label}" } }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail StorageError { msg: "column ${label} is not text/null" } }
+    .Some(s)
+}
+
+priv fn cell_i64_req(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> i64 fails { StorageError } {
+    let .Some(v) = rs.cell(row, col) else { fail StorageError { msg: "missing column ${label}" } }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer" } }
+    n
+}
+
+priv fn cell_u64_req(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> u64 fails { StorageError } {
+    let n: i64 = cell_i64_req(rs, row, col, label)?
+    if n < 0i64 { fail StorageError { msg: "column ${label} negative: ${n}" } }
+    n.to_u64()
+}
+
+priv fn cell_u32_req(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> u32 fails { StorageError } {
+    let n: u64 = cell_u64_req(rs, row, col, label)?
+    if n > std.u32.MAX.to_u64() { fail StorageError { msg: "column ${label} overflows u32" } }
+    n.to_u32()
+}
+
+priv fn cell_u64_opt_bits(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> Option<u64> fails { StorageError } {
+    let .Some(v) = rs.cell(row, col) else { fail StorageError { msg: "missing column ${label}" } }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer/null" } }
+    .Some(n.to_u64())
+}
+
+priv fn cell_u32_opt(rs: bsqlite.RowSet, row: u64, col: u64, label: str) -> Option<u32> fails { StorageError } {
+    let .Some(v) = rs.cell(row, col) else { fail StorageError { msg: "missing column ${label}" } }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer/null" } }
+    if n < 0i64 || n > std.u32.MAX.to_i64() { fail StorageError { msg: "column ${label} out of u32 range" } }
+    .Some(n.to_u32())
+}
+
+priv fn opt_text(v: Option<str>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(s) => bsqlite.OwnedVal.text(s),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_u64_bits(v: Option<u64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn opt_u32(v: Option<u32>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+}
+
+priv fn stmt_str_req(st: bsqlite.Statement, col: u32, label: str) -> str fails { StorageError } {
+    let v = try { st.column(col)? } catch { e => fail bsql_err("col ${label}", e) }
+    let .Some(s) = v.as_str() else { fail StorageError { msg: "column ${label} is not text" } }
+    s
+}
+
+priv fn stmt_str_opt(st: bsqlite.Statement, col: u32, label: str) -> Option<str> fails { StorageError } {
+    let v = try { st.column(col)? } catch { e => fail bsql_err("col ${label}", e) }
+    if v.is_null() { return .None }
+    let .Some(s) = v.as_str() else { fail StorageError { msg: "column ${label} is not text/null" } }
+    .Some(s)
+}
+
+priv fn stmt_i64_req(st: bsqlite.Statement, col: u32, label: str) -> i64 fails { StorageError } {
+    let v = try { st.column(col)? } catch { e => fail bsql_err("col ${label}", e) }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer" } }
+    n
+}
+
+priv fn stmt_u64_req(st: bsqlite.Statement, col: u32, label: str) -> u64 fails { StorageError } {
+    let n: i64 = stmt_i64_req(st, col, label)?
+    if n < 0i64 { fail StorageError { msg: "column ${label} negative: ${n}" } }
+    n.to_u64()
+}
+
+priv fn stmt_u32_req(st: bsqlite.Statement, col: u32, label: str) -> u32 fails { StorageError } {
+    let n: u64 = stmt_u64_req(st, col, label)?
+    if n > std.u32.MAX.to_u64() { fail StorageError { msg: "column ${label} overflows u32" } }
+    n.to_u32()
+}
+
+priv fn stmt_u64_opt_bits(st: bsqlite.Statement, col: u32, label: str) -> Option<u64> fails { StorageError } {
+    let v = try { st.column(col)? } catch { e => fail bsql_err("col ${label}", e) }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer/null" } }
+    .Some(n.to_u64())
+}
+
+priv fn stmt_u32_opt(st: bsqlite.Statement, col: u32, label: str) -> Option<u32> fails { StorageError } {
+    let v = try { st.column(col)? } catch { e => fail bsql_err("col ${label}", e) }
+    if v.is_null() { return .None }
+    let .Some(n) = v.as_i64() else { fail StorageError { msg: "column ${label} is not integer/null" } }
+    if n < 0i64 || n > std.u32.MAX.to_i64() { fail StorageError { msg: "column ${label} out of u32 range" } }
+    .Some(n.to_u32())
+}
+
+priv fn step_prepared_to_done(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    loop {
+        match st.step(mut db)? {
+            .Row => continue,
+            .Done => break,
+        }
+    }
+}
+
+priv fn exec_prepared_tx(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    clear_after: bool,
+) needs { std.sys.Fs } fails { bsqlite.Error } {
+    defer {
+        let _ = try st.reset(mut db)
+        if clear_after {
+            let _ = try st.clear_bindings()
+        }
+    }
+    step_prepared_to_done(mut st, mut db)?
+}
+
+priv fn state_is_unresolved(s: bspent.core.work.AttemptState) -> bool {
+    s is .Unknown | .Disputed
+}
+
+priv fn load_authority_prepared(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+) -> AuthorityRow needs { std.sys.Fs } fails { StorageError } {
+    defer { let _ = try st.reset(mut db) }
+    let step_res = try { st.step(mut db)? } catch { e => fail bsql_err("load_authority", e) }
+    if !(step_res is .Row) {
+        fail StorageError { msg: "authority table missing row id=1" }
+    }
+    let row = AuthorityRow {
+        schema_version: stmt_u32_req(st, 0u32, "schema_version")?,
+        authority_uuid: stmt_str_req(st, 1u32, "authority_uuid")?,
+        root_path: stmt_str_req(st, 2u32, "root_path")?,
+        target_origin: stmt_str_req(st, 3u32, "target_origin")?,
+        principal_id: stmt_str_opt(st, 4u32, "principal_id")?,
+        credential_fp: stmt_str_req(st, 5u32, "credential_fp")?,
+        binding_fp: stmt_str_opt(st, 6u32, "binding_fp")?,
+        lifecycle: parse_lifecycle(stmt_str_req(st, 7u32, "lifecycle_state")?)?,
+        pause_reason: stmt_str_opt(st, 8u32, "pause_reason")?,
+        dispatch_seq: stmt_u64_req(st, 9u32, "dispatch_seq")?,
+        server_not_before_unix: stmt_i64_req(st, 10u32, "server_not_before_unix")?,
+        restriction_reason: stmt_str_opt(st, 11u32, "restriction_reason")?,
+        breaker_json: stmt_str_req(st, 12u32, "breaker_json")?,
+        clock_discontinuity: stmt_str_opt(st, 13u32, "clock_discontinuity")?,
+    }
+    row
+}
+
+priv fn read_attempt_row_stmt(st: bsqlite.Statement) -> AttemptRow fails { StorageError } {
+    let state_s: str = stmt_str_req(st, 4u32, "state")?
+    let receipt_fp: Option<u64> = stmt_u64_opt_bits(st, 10u32, "receipt_fp")?
+    let acceptance_id: Option<str> = stmt_str_opt(st, 12u32, "acceptance_id")?
+    let nonexec_id: Option<str> = stmt_str_opt(st, 13u32, "nonexec_id")?
+    let state = parse_attempt_state(state_s, receipt_fp, acceptance_id, nonexec_id)?
+    AttemptRow {
+        attempt_ref: stmt_str_req(st, 0u32, "attempt_ref")?,
+        work_id: stmt_str_req(st, 1u32, "work_id")?,
+        intent_revision: stmt_u32_req(st, 2u32, "intent_revision")?,
+        dispatch_seq: stmt_u64_req(st, 3u32, "dispatch_seq")?,
+        state,
+        route_snapshot_json: stmt_str_req(st, 5u32, "route_snapshot_json")?,
+        request_canonical_json: stmt_str_req(st, 6u32, "request_canonical_json")?,
+        resolved_path: stmt_str_req(st, 7u32, "resolved_path")?,
+        method: stmt_str_req(st, 8u32, "method")?,
+        idempotency_key: stmt_str_opt(st, 9u32, "idempotency_key")?,
+        receipt_fp,
+        receipt_json: stmt_str_opt(st, 11u32, "receipt_json")?,
+        acceptance_id,
+        nonexec_id,
+        lookup_count: stmt_u32_req(st, 14u32, "lookup_count")?,
+        created_at_unix: stmt_i64_req(st, 15u32, "created_at_unix")?,
+        updated_at_unix: stmt_i64_req(st, 16u32, "updated_at_unix")?,
+    }
+}
+
+priv fn load_attempts_for_work_prepared(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    work_id: str,
+) -> Vec<AttemptRow> needs { std.sys.Fs } fails { StorageError } {
+    defer { let _ = try st.reset(mut db) }
+    try { st.bind(1u32, bsqlite.OwnedVal.text(work_id))? } catch { e => fail bsql_err("bind sel_attempts_full", e) }
+    let out: Vec<AttemptRow> = []
+    loop {
+        let sr = try { st.step(mut db)? } catch { e => fail bsql_err("step sel_attempts_full", e) }
+        match sr {
+            .Row => out.push(read_attempt_row_stmt(st)?),
+            .Done => break,
+        }
+    }
+    out
+}
+
+priv fn parse_lifecycle(s: str) -> bspent.core.policy.Lifecycle fails { StorageError } {
+    if s == "unbound" { return .Unbound }
+    if s == "paused" { return .Paused }
+    if s == "running" { return .Running }
+    fail StorageError { msg: "corrupt lifecycle_state: ${s}" }
+}
+
+pub fn lifecycle_as_str(l: bspent.core.policy.Lifecycle) -> str {
+    match l {
+        .Unbound => "unbound",
+        .Paused => "paused",
+        .Running => "running",
+    }
+}
+
+priv fn parse_attempt_state(
+    state_s: str,
+    receipt_fp: Option<u64>,
+    acceptance_id: Option<str>,
+    nonexec_id: Option<str>,
+) -> bspent.core.work.AttemptState fails { StorageError } {
+    if state_s == "admitted" { return .Admitted }
+    if state_s == "aborted_local" { return .AbortedLocal }
+    if state_s == "unknown" { return .Unknown }
+    if state_s == "dispatched_unverified" { return .DispatchedUnverified { receipt_fp } }
+    if state_s == "accepted" {
+        let acc_fp: Option<u64> = match acceptance_id {
+            .Some(raw) => if raw.starts_with("operator-attestation:") {
+                .None
+            } else {
+                .Some(bspent.core.redact.canonical_acceptance_id_fp(raw))
+            },
+            .None => .None,
+        }
+        return .Accepted { acceptance_id: acc_fp, receipt_fp }
+    }
+    if state_s == "not_executed" {
+        let ne_fp: u64 = match nonexec_id {
+            .Some(raw) => bspent.core.redact.canonical_acceptance_id_fp(raw),
+            .None => 0u64,
+        }
+        return .NotExecuted { nonexec_id: ne_fp }
+    }
+    if state_s == "disputed" { return .Disputed }
+    fail StorageError { msg: "corrupt attempt state in SQLite: ${state_s}" }
+}
+
+pub fn serialize_breaker_json(b: bspent.core.traffic.Breaker) -> str {
+    let st_s: str = b.state.as_str()
+    let lf: str = match b.last_failure_ms { .Some(v) => "${v}", .None => "null" }
+    let ow: str = match b.owner { .Some(v) => "${v}", .None => "null" }
+    "{\"state\":\"${st_s}\",\"strikes\":${b.strikes},\"last_failure_ms\":${lf},\"until_ms\":${b.until_ms},\"owner\":${ow},\"last_applied_start_seq\":${b.last_applied_start_seq}}"
+}
+
+pub fn parse_breaker_json(raw: str) -> bspent.core.traffic.Breaker fails { StorageError } {
+    let doc: std.json.Value = try { bspent.core.json_strict.parse_strict_object(raw)? } catch {
+        e => fail StorageError { msg: "corrupt breaker_json: ${e}" },
+    }
+    let .Some(sv) = doc.get_view("state") else { fail StorageError { msg: "breaker_json missing state" } }
+    let std.json.Value.Str { value: st_s } = sv.to_owned() else { fail StorageError { msg: "breaker_json bad state" } }
+    let .Some(state) = bspent.core.traffic.BreakerState.parse(st_s) else { fail StorageError { msg: "breaker_json unknown state ${st_s}" } }
+    let strikes: u8 = match doc.get_view("strikes") {
+        .Some(v) => try { std.num.parse_u64(v.to_owned().encode())?.to_u8() } catch { std.Malformed { .. } => 0u8, std.Overflow {} => 0u8 },
+        .None => 0u8,
+    }
+    let last_failure_ms: Option<u64> = match doc.get_view("last_failure_ms") {
+        .Some(v) => if v.to_owned() is std.json.Value.Null { .None } else {
+            try { .Some(std.num.parse_u64(v.to_owned().encode())?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+        },
+        .None => .None,
+    }
+    let until_ms: u64 = match doc.get_view("until_ms") {
+        .Some(v) => try { std.num.parse_u64(v.to_owned().encode())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 },
+        .None => 0u64,
+    }
+    let owner: Option<u64> = match doc.get_view("owner") {
+        .Some(v) => if v.to_owned() is std.json.Value.Null { .None } else {
+            try { .Some(std.num.parse_u64(v.to_owned().encode())?) } catch { std.Malformed { .. } => .None, std.Overflow {} => .None }
+        },
+        .None => .None,
+    }
+    let last_seq: u64 = match doc.get_view("last_applied_start_seq") {
+        .Some(v) => try { std.num.parse_u64(v.to_owned().encode())? } catch { std.Malformed { .. } => 0u64, std.Overflow {} => 0u64 },
+        .None => 0u64,
+    }
+    bspent.core.traffic.Breaker {
+        state,
+        strikes,
+        last_failure_ms,
+        until_ms,
+        owner,
+        last_applied_start_seq: last_seq,
+    }
+}
+
+priv fn load_authority_db(mut db: bsqlite.Database) -> AuthorityRow needs { std.sys.Fs } fails { StorageError } {
+    let rs = try {
+        db.query("SELECT schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity FROM authority WHERE id = 1")?
+    } catch {
+        e => fail bsql_err("load_authority", e),
+    }
+    if rs.len() != 1 {
+        fail StorageError { msg: "authority table missing row id=1" }
+    }
+    AuthorityRow {
+        schema_version: cell_u32_req(rs, 0, 0, "schema_version")?,
+        authority_uuid: cell_str_req(rs, 0, 1, "authority_uuid")?,
+        root_path: cell_str_req(rs, 0, 2, "root_path")?,
+        target_origin: cell_str_req(rs, 0, 3, "target_origin")?,
+        principal_id: cell_str_opt(rs, 0, 4, "principal_id")?,
+        credential_fp: cell_str_req(rs, 0, 5, "credential_fp")?,
+        binding_fp: cell_str_opt(rs, 0, 6, "binding_fp")?,
+        lifecycle: parse_lifecycle(cell_str_req(rs, 0, 7, "lifecycle_state")?)?,
+        pause_reason: cell_str_opt(rs, 0, 8, "pause_reason")?,
+        dispatch_seq: cell_u64_req(rs, 0, 9, "dispatch_seq")?,
+        server_not_before_unix: cell_i64_req(rs, 0, 10, "server_not_before_unix")?,
+        restriction_reason: cell_str_opt(rs, 0, 11, "restriction_reason")?,
+        breaker_json: cell_str_req(rs, 0, 12, "breaker_json")?,
+        clock_discontinuity: cell_str_opt(rs, 0, 13, "clock_discontinuity")?,
+    }
+}
+
+priv fn read_attempt_row(rs: bsqlite.RowSet, row: u64) -> AttemptRow fails { StorageError } {
+    let state_s: str = cell_str_req(rs, row, 4, "state")?
+    let receipt_fp: Option<u64> = cell_u64_opt_bits(rs, row, 10, "receipt_fp")?
+    let receipt_json: Option<str> = cell_str_opt(rs, row, 11, "receipt_json")?
+    let acceptance_id: Option<str> = cell_str_opt(rs, row, 12, "acceptance_id")?
+    let nonexec_id: Option<str> = cell_str_opt(rs, row, 13, "nonexec_id")?
+    let st = parse_attempt_state(state_s, receipt_fp, acceptance_id, nonexec_id)?
+    AttemptRow {
+        attempt_ref: cell_str_req(rs, row, 0, "attempt_ref")?,
+        work_id: cell_str_req(rs, row, 1, "work_id")?,
+        intent_revision: cell_u32_req(rs, row, 2, "intent_revision")?,
+        dispatch_seq: cell_u64_req(rs, row, 3, "dispatch_seq")?,
+        state: st,
+        route_snapshot_json: cell_str_req(rs, row, 5, "route_snapshot_json")?,
+        request_canonical_json: cell_str_req(rs, row, 6, "request_canonical_json")?,
+        resolved_path: cell_str_req(rs, row, 7, "resolved_path")?,
+        method: cell_str_req(rs, row, 8, "method")?,
+        idempotency_key: cell_str_opt(rs, row, 9, "idempotency_key")?,
+        receipt_fp,
+        receipt_json,
+        acceptance_id,
+        nonexec_id,
+        lookup_count: cell_u32_req(rs, row, 14, "lookup_count")?,
+        created_at_unix: cell_i64_req(rs, row, 15, "created_at_unix")?,
+        updated_at_unix: cell_i64_req(rs, row, 16, "updated_at_unix")?,
+    }
+}
+
+priv fn random_sip_key() -> std.crypto.SipKey needs { std.sys.Random } fails { StorageError } {
+    try { std.crypto.SipKey.random()? } catch {
+        e => fail StorageError { msg: "SipKey.random failed: errno=${e.code}" },
+    }
+}
+
+priv fn resolve_anchor_dir_path(anchor_override: Option<str>) -> str needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { StorageError } {
+    match anchor_override {
+        .Some(p) => p.clone(),
+        .None => try { bspent.runtime.witness.default_anchor_dir_path()? } catch {
+            e => fail StorageError { msg: e.msg },
+        },
+    }
+}
+
+/// Initializes a brand-new unbound authority (`effects.sqlite3` + external witness) without reading
+/// credentials. Refuses to overwrite an existing database or existing witness.
+pub fn AuthorityStore.init(
+    canonical_root: str,
+    target_origin: str,
+    credential_fp: str,
+    anchor_override: Option<str>,
+) -> AuthorityStore needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { StorageError } {
+    let root_dir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(canonical_root)? } catch {
+        e => fail StorageError { msg: "cannot open root dir: ${e.msg}" },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move root_dir)
+    let root_meta = try { bspent.runtime.os.fstat_dir_meta(root_dir)? } catch {
+        e => fail StorageError { msg: "cannot stat root dir: ${e.msg}" },
+    }
+    let root_id = bspent.runtime.os.PathIdentity { dev: root_meta.dev, ino: root_meta.ino }
+
+    let db_path: str = std.path.join(canonical_root, "effects.sqlite3")
+    let db_exists: bool = match try std.sys.Fs.exists(db_path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if db_exists {
+        fail StorageError { msg: "authority already initialized: effects.sqlite3 exists (refusing to overwrite)" }
+    }
+
+    let anchor_path: str = resolve_anchor_dir_path(anchor_override)?
+    let anchor_dir: std.os.DirFd = try { bspent.runtime.witness.open_verified_anchor_dir(anchor_path)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move anchor_dir)
+
+    let prefix: str = bspent.runtime.witness.anchor_prefix(canonical_root)
+    let lock_name: str = "${prefix}.lock"
+    let witness_name: str = "${prefix}.witness"
+
+    let lock_file: std.os.Fd = try { bspent.runtime.witness.acquire_lock_file(anchor_dir, lock_name)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    errdefer bspent.runtime.os.close_fd_quiet(move lock_file)
+
+    let existing_wit = try { bspent.runtime.witness.read_witness(anchor_dir, witness_name)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    if existing_wit is .Some(_) {
+        fail StorageError { msg: "external witness already exists for this root (refusing to overwrite)" }
+    }
+
+    let sip = random_sip_key()?
+    let db: bsqlite.Database = try { bsqlite.Database.open_rw_with_key(db_path, sip)? } catch {
+        e => fail bsql_err("open_rw_with_key", e),
+    }
+    errdefer bsqlite.Database.close(move db)
+    configure_pragmas(mut db)?
+
+    let db_fd_for_chmod = try { bspent.runtime.os.openat_nofollow_rdonly(root_dir, "effects.sqlite3", false)? } catch {
+        e => fail StorageError { msg: "cannot stat effects.sqlite3: ${e.msg}" },
+    }
+    let chmod_res = try bspent.runtime.os.fchmod_fd(db_fd_for_chmod, 0o600u32)
+    let db_meta_res = try bspent.runtime.os.fstat_meta(db_fd_for_chmod)
+    bspent.runtime.os.close_fd_quiet(move db_fd_for_chmod)
+    let _ = match chmod_res { .Ok(_) => (), .Err(e) => fail StorageError { msg: e.msg } }
+    let db_meta = match db_meta_res { .Ok(m) => m, .Err(e) => fail StorageError { msg: e.msg } }
+    let db_id = bspent.runtime.os.PathIdentity { dev: db_meta.dev, ino: db_meta.ino }
+
+    try { let _ = db.exec(SCHEMA_SQL)? } catch {
+        e => fail bsql_err("schema init", e),
+    }
+
+    let uuid: str = try { bspent.runtime.os.random_uuid_v4()? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    let breaker_json: str = serialize_breaker_json(bspent.core.traffic.Breaker.new())
+    try {
+        let _ = db.exec_params(
+            "INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, ?1, ?2, ?3, ?4, NULL, ?5, NULL, 'unbound', NULL, 0, 0, NULL, ?6, NULL)",
+            [
+                bsqlite.OwnedVal.Int(bspent.runtime.version.SQLITE_SCHEMA_VERSION.to_i64()),
+                bsqlite.OwnedVal.text(uuid),
+                bsqlite.OwnedVal.text(canonical_root),
+                bsqlite.OwnedVal.text(target_origin),
+                bsqlite.OwnedVal.text(credential_fp),
+                bsqlite.OwnedVal.text(breaker_json),
+            ],
+        )?
+    } catch {
+        e => fail bsql_err("insert authority", e),
+    }
+
+    let wit = bspent.runtime.witness.WitnessRecord {
+        schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+        authority_uuid: uuid,
+        dispatch_seq: 0u64,
+    }
+    try { bspent.runtime.witness.write_witness_atomic(anchor_dir, witness_name, wit)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+
+    let stmts = StmtBank.prepare_all(mut db)?
+
+    AuthorityStore {
+        db: move db,
+        stmts: move stmts,
+        root_path: canonical_root.clone(),
+        db_path,
+        root_dir: move root_dir,
+        anchor_dir: move anchor_dir,
+        lock_file: move lock_file,
+        witness_filename: witness_name,
+        root_identity: root_id,
+        db_identity: db_id,
+        committed_works: 0u64,
+        committed_unresolved: 0u32,
+        counters_valid: true,
+        db_ops_count: 0u64,
+    }
+}
+
+priv fn has_repairable_attempt_at_seq_db(mut db: bsqlite.Database, dispatch_seq: u64) -> bool needs { std.sys.Fs } fails { StorageError } {
+    // Repairable on startup if the attempt at `dispatch_seq` is still `admitted` (torn crash before
+    // witness fsync) OR `aborted_local` specifically recorded by a pre-wire `witness_sync_failed`.
+    let rs = try {
+        db.query_params(
+            "SELECT COUNT(*) FROM attempts a WHERE a.dispatch_seq = ?1 AND (a.state = 'admitted' OR (a.state = 'aborted_local' AND EXISTS (SELECT 1 FROM evidence e WHERE e.attempt_ref = a.attempt_ref AND e.source = 'witness_sync_failed')))",
+            [bsqlite.OwnedVal.Int(dispatch_seq.to_i64())],
+        )?
+    } catch {
+        e => fail bsql_err("has_repairable_attempt_at_seq", e),
+    }
+    cell_i64_req(rs, 0, 0, "count")? > 0i64
+}
+
+priv fn recover_orphans_db(mut db: bsqlite.Database, now_unix: i64) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    try {
+        db.transaction_immediate<u64> { mut tx =>
+            let rs = tx.query("SELECT attempt_ref, work_id FROM attempts WHERE state = 'admitted'")?
+            let count: u64 = 0
+            for i in 0..rs.len() {
+                let .Some(av) = rs.cell(i, 0) else { fail bsqlite.Error.Corrupt }
+                let .Some(wv) = rs.cell(i, 1) else { fail bsqlite.Error.Corrupt }
+                let .Some(aref) = av.as_str() else { fail bsqlite.Error.Corrupt }
+                let .Some(wid) = wv.as_str() else { fail bsqlite.Error.Corrupt }
+                let next_st = bspent.core.work.apply_orphan_scan(.Admitted)
+                let _ = tx.exec_params(
+                    "UPDATE attempts SET state = ?1, updated_at_unix = ?2 WHERE attempt_ref = ?3 AND state = 'admitted'",
+                    [
+                        bsqlite.OwnedVal.text(next_st.as_str()),
+                        bsqlite.OwnedVal.Int(now_unix),
+                        bsqlite.OwnedVal.text(aref),
+                    ],
+                )?
+                let _ = tx.exec_params(
+                    "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json) VALUES (?1, 'uncertain', NULL, 'startup_orphan_recovery', 'system', NULL, 'abandoned_admitted_attempt_on_restart', ?2, '{}')",
+                    [
+                        bsqlite.OwnedVal.text(aref),
+                        bsqlite.OwnedVal.Int(now_unix),
+                    ],
+                )?
+                let _ = tx.exec_params(
+                    "UPDATE works SET updated_at_unix = ?1 WHERE work_id = ?2",
+                    [
+                        bsqlite.OwnedVal.Int(now_unix),
+                        bsqlite.OwnedVal.text(wid),
+                    ],
+                )?
+                count += 1
+            }
+            count
+        }?
+    } catch {
+        e => fail bsql_err("recover_orphans", e),
+    }
+}
+
+/// Test hooks exposing the exact production DDL, PRAGMA setup, and orphan-recovery transaction
+/// for `std.sim.SimHost` disk-crash simulation.
+pub fn schema_sql_for_test() -> str { SCHEMA_SQL }
+
+pub fn configure_pragmas_for_test(mut db: bsqlite.Database) needs { std.sys.Fs } fails { StorageError } {
+    configure_pragmas(mut db)?
+}
+
+pub fn has_repairable_attempt_at_seq_db_for_test(mut db: bsqlite.Database, dispatch_seq: u64) -> bool needs { std.sys.Fs } fails { StorageError } {
+    has_repairable_attempt_at_seq_db(mut db, dispatch_seq)?
+}
+
+pub fn recover_orphans_db_for_test(mut db: bsqlite.Database, now_unix: i64) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    recover_orphans_db(mut db, now_unix)?
+}
+
+/// Opens an existing authority, acquires the exclusive lock, verifies witness continuity,
+/// runs idempotent startup witness repair BEFORE orphan conversion, and converts abandoned
+/// `admitted` attempts to `unknown`.
+pub fn AuthorityStore.open(
+    canonical_root: str,
+    anchor_override: Option<str>,
+) -> (AuthorityStore, u64) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { StorageError } {
+    let root_dir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(canonical_root)? } catch {
+        e => fail StorageError { msg: "cannot open root dir: ${e.msg}" },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move root_dir)
+    let root_meta = try { bspent.runtime.os.fstat_dir_meta(root_dir)? } catch {
+        e => fail StorageError { msg: "cannot stat root dir: ${e.msg}" },
+    }
+    let root_id = bspent.runtime.os.PathIdentity { dev: root_meta.dev, ino: root_meta.ino }
+
+    let db_path: str = std.path.join(canonical_root, "effects.sqlite3")
+    let db_meta = try { bspent.runtime.os.lstat_meta(db_path)? } catch {
+        e => fail StorageError { msg: "effects.sqlite3 missing or unreadable (run init first): ${e.msg}" },
+    }
+    if !db_meta.is_file {
+        fail StorageError { msg: "effects.sqlite3 must be a regular file (no symlinks)" }
+    }
+    let db_id = bspent.runtime.os.PathIdentity { dev: db_meta.dev, ino: db_meta.ino }
+
+    let anchor_path: str = resolve_anchor_dir_path(anchor_override)?
+    let anchor_dir: std.os.DirFd = try { bspent.runtime.witness.open_verified_anchor_dir(anchor_path)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move anchor_dir)
+
+    let prefix: str = bspent.runtime.witness.anchor_prefix(canonical_root)
+    let lock_name: str = "${prefix}.lock"
+    let witness_name: str = "${prefix}.witness"
+
+    let lock_file: std.os.Fd = try { bspent.runtime.witness.acquire_lock_file(anchor_dir, lock_name)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    errdefer bspent.runtime.os.close_fd_quiet(move lock_file)
+
+    let sip = random_sip_key()?
+    let db: bsqlite.Database = try { bsqlite.Database.open_rw_with_key(db_path, sip)? } catch {
+        e => fail bsql_err("open_rw_with_key", e),
+    }
+    errdefer bsqlite.Database.close(move db)
+    configure_pragmas(mut db)?
+
+    let auth: AuthorityRow = load_authority_db(mut db)?
+    if auth.schema_version != bspent.runtime.version.SQLITE_SCHEMA_VERSION {
+        fail StorageError { msg: "unsupported SQLite schema version ${auth.schema_version}" }
+    }
+    if auth.root_path != canonical_root {
+        fail StorageError { msg: "authority root_path mismatch (expected ${canonical_root}, db has ${auth.root_path})" }
+    }
+
+    let wit_opt = try { bspent.runtime.witness.read_witness(anchor_dir, witness_name)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    let .Some(wit) = wit_opt else {
+        fail StorageError { msg: "external witness missing for initialized authority; failing closed" }
+    }
+    if wit.authority_uuid != auth.authority_uuid {
+        fail StorageError { msg: "authority_uuid mismatch (db=${auth.authority_uuid}, witness=${wit.authority_uuid})" }
+    }
+    if wit.dispatch_seq > auth.dispatch_seq {
+        fail StorageError { msg: "stale DB restore detected (db dispatch_seq=${auth.dispatch_seq} < witness=${wit.dispatch_seq}); failing closed" }
+    }
+    if auth.dispatch_seq > wit.dispatch_seq {
+        if auth.dispatch_seq == wit.dispatch_seq + 1 && has_repairable_attempt_at_seq_db(mut db, auth.dispatch_seq)? {
+            // Crash or transient witness fault between SQLite commit and witness fsync: repair witness idempotently BEFORE orphan scan.
+            let repaired = bspent.runtime.witness.WitnessRecord {
+                schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+                authority_uuid: auth.authority_uuid.clone(),
+                dispatch_seq: auth.dispatch_seq,
+            }
+            try { bspent.runtime.witness.write_witness_atomic(anchor_dir, witness_name, repaired)? } catch {
+                e => fail StorageError { msg: "startup witness repair failed: ${e.msg}" },
+            }
+        } else {
+            fail StorageError { msg: "witness seq behind DB without single repairable admitted attempt (db=${auth.dispatch_seq}, witness=${wit.dispatch_seq})" }
+        }
+    }
+
+    let now_unix: i64 = bspent.runtime.os.now_unix_secs()
+    let orphans: u64 = recover_orphans_db(mut db, now_unix)?
+
+    // Initialize committed authority counters strictly from SQL after orphan recovery.
+    let wc_rs = try { db.query("SELECT COUNT(*) FROM works")? } catch { e => fail bsql_err("init committed_works", e) }
+    let init_works: u64 = cell_u64_req(wc_rs, 0, 0, "works_count")?
+    let uc_rs = try { db.query("SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')")? } catch { e => fail bsql_err("init committed_unresolved", e) }
+    let init_unres: u32 = cell_u32_req(uc_rs, 0, 0, "unresolved_count")?
+
+    let stmts = StmtBank.prepare_all(mut db)?
+
+    let store = AuthorityStore {
+        db: move db,
+        stmts: move stmts,
+        root_path: canonical_root.clone(),
+        db_path,
+        root_dir: move root_dir,
+        anchor_dir: move anchor_dir,
+        lock_file: move lock_file,
+        witness_filename: witness_name,
+        root_identity: root_id,
+        db_identity: db_id,
+        committed_works: init_works,
+        committed_unresolved: init_unres,
+        counters_valid: true,
+        db_ops_count: 0u64,
+    }
+    (move store, orphans)
+}
+
+pub fn AuthorityStore.load_authority(mut s: AuthorityStore) -> AuthorityRow needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    load_authority_prepared(mut s.stmts.sel_authority, mut s.db)?
+}
+
+pub fn AuthorityStore.verify_continuity(mut s: AuthorityStore) -> AuthorityRow needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { StorageError } {
+    let cur_root = try { bspent.runtime.os.stat_path_identity(s.root_path)? } catch {
+        e => fail StorageError { msg: "root path disappeared or unstatable: ${e.msg}" },
+    }
+    if cur_root != s.root_identity {
+        fail StorageError { msg: "root directory was replaced during operation; failing closed" }
+    }
+    let cur_db = try { bspent.runtime.os.lstat_meta(s.db_path)? } catch {
+        e => fail StorageError { msg: "effects.sqlite3 moved or unlinked during operation; failing closed: ${e.msg}" },
+    }
+    if !cur_db.is_file || cur_db.dev != s.db_identity.dev || cur_db.ino != s.db_identity.ino || cur_db.nlink == 0 {
+        fail StorageError { msg: "effects.sqlite3 moved or replaced during operation; failing closed" }
+    }
+    s.db_ops_count += 1
+    let auth: AuthorityRow = load_authority_prepared(mut s.stmts.sel_authority, mut s.db)?
+    let wit_opt = try { bspent.runtime.witness.read_witness(s.anchor_dir, s.witness_filename)? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    let .Some(wit) = wit_opt else {
+        fail StorageError { msg: "external witness disappeared during operation; failing closed" }
+    }
+    if wit.authority_uuid != auth.authority_uuid || wit.dispatch_seq != auth.dispatch_seq {
+        fail StorageError {
+            msg: "witness mismatch during operation (db=${auth.authority_uuid}/${auth.dispatch_seq}, witness=${wit.authority_uuid}/${wit.dispatch_seq})",
+        }
+    }
+    auth
+}
+
+pub fn AuthorityStore.save_authority(mut s: AuthorityStore, auth: AuthorityRow) needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    try {
+        let _ = s.db.exec_params(
+            "UPDATE authority SET principal_id = ?1, credential_fp = ?2, binding_fp = ?3, lifecycle_state = ?4, pause_reason = ?5, server_not_before_unix = ?6, restriction_reason = ?7, breaker_json = ?8, clock_discontinuity = ?9 WHERE id = 1",
+            [
+                opt_text(auth.principal_id),
+                bsqlite.OwnedVal.text(auth.credential_fp),
+                opt_text(auth.binding_fp),
+                bsqlite.OwnedVal.text(lifecycle_as_str(auth.lifecycle)),
+                opt_text(auth.pause_reason),
+                bsqlite.OwnedVal.Int(auth.server_not_before_unix),
+                opt_text(auth.restriction_reason),
+                bsqlite.OwnedVal.text(auth.breaker_json),
+                opt_text(auth.clock_discontinuity),
+            ],
+        )?
+    } catch {
+        e => fail bsql_err("save_authority", e),
+    }
+}
+
+/// Narrow prepared update persisting ONLY traffic restriction, durable circuit-breaker fields,
+/// and runtime clock discontinuity (zero `load_authority` SELECT, zero touching unrelated
+/// principal/binding/lifecycle columns).
+pub fn AuthorityStore.save_authority_traffic(
+    mut s: AuthorityStore,
+    server_not_before_unix: i64,
+    restriction_reason: Option<str>,
+    breaker_json: str,
+    clock_discontinuity: Option<str>,
+) needs { std.sys.Fs } fails { StorageError } {
+    if s.fail_next_traffic_save {
+        s.fail_next_traffic_save = false
+        fail StorageError { msg: "injected_traffic_save_failure", ambiguous_commit: true }
+    }
+    s.db_ops_count += 1
+    try {
+        defer {
+            let _ = try s.stmts.upd_authority_traffic.reset(mut s.db)
+            let _ = try s.stmts.upd_authority_traffic.clear_bindings()
+        }
+        s.stmts.upd_authority_traffic.bind(1u32, bsqlite.OwnedVal.Int(server_not_before_unix))?
+        s.stmts.upd_authority_traffic.bind(2u32, opt_text(restriction_reason))?
+        s.stmts.upd_authority_traffic.bind(3u32, bsqlite.OwnedVal.text(breaker_json))?
+        s.stmts.upd_authority_traffic.bind(4u32, opt_text(clock_discontinuity))?
+        step_prepared_to_done(mut s.stmts.upd_authority_traffic, mut s.db)?
+    } catch {
+        e => fail bsql_commit_err("save_authority_traffic", e),
+    }
+}
+
+/// Counts ONLY `failed_evidence_attempts` entries whose durable row is STILL `state = 'admitted'`
+/// (zero SQLite queries on the clean path; avoids double-counting after ambiguous commits!).
+pub fn AuthorityStore.count_failed_still_admitted(
+    mut s: AuthorityStore,
+    failed_evidence_attempts: [str],
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    if failed_evidence_attempts.len() == 0 {
+        return 0u32
+    }
+    let count: u32 = 0u32
+    for i in 0..failed_evidence_attempts.len() {
+        s.db_ops_count += 1
+        let rs = try {
+            s.db.query_params(
+                "SELECT COUNT(*) FROM attempts WHERE attempt_ref = ?1 AND state = 'admitted'",
+                [bsqlite.OwnedVal.text(failed_evidence_attempts[i].clone())],
+            )?
+        } catch {
+            e => fail bsql_err("count_failed_still_admitted", e),
+        }
+        if cell_i64_req(rs, 0, 0, "count")? > 0i64 {
+            count += 1u32
+        }
+    }
+    count
+}
+
+pub fn AuthorityStore.count_unresolved_unknowns(mut s: AuthorityStore) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    if s.counters_valid {
+        return s.committed_unresolved
+    }
+    s.db_ops_count += 1
+    let rs = try {
+        s.db.query("SELECT COUNT(*) FROM attempts WHERE state IN ('unknown', 'disputed')")?
+    } catch {
+        e => fail bsql_err("count_unresolved_unknowns", e),
+    }
+    cell_u32_req(rs, 0, 0, "unresolved_count")?
+}
+
+pub fn AuthorityStore.count_works(mut s: AuthorityStore) -> u64 needs { std.sys.Fs } fails { StorageError } {
+    if s.counters_valid {
+        return s.committed_works
+    }
+    s.db_ops_count += 1
+    let rs = try { s.db.query("SELECT COUNT(*) FROM works")? } catch {
+        e => fail bsql_err("count_works", e),
+    }
+    cell_u64_req(rs, 0, 0, "works_count")?
+}
+
+pub fn AuthorityStore.find_work_by_key(mut s: AuthorityStore, work_key: str) -> Option<(WorkRow, Vec<AttemptRow>)> needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    let w_opt: Option<WorkRow> = {
+        defer { let _ = try s.stmts.sel_work_full.reset(mut s.db) }
+        try { s.stmts.sel_work_full.bind(1u32, bsqlite.OwnedVal.text(work_key))? } catch { e => fail bsql_err("bind find_work_by_key", e) }
+        let sr = try { s.stmts.sel_work_full.step(mut s.db)? } catch { e => fail bsql_err("step find_work_by_key", e) }
+        if !(sr is .Row) {
+            .None
+        } else {
+            .Some(WorkRow {
+                work_id: stmt_str_req(s.stmts.sel_work_full, 0u32, "work_id")?,
+                work_key: stmt_str_req(s.stmts.sel_work_full, 1u32, "work_key")?,
+                route_name: stmt_str_req(s.stmts.sel_work_full, 2u32, "route_name")?,
+                binding_fp: stmt_str_req(s.stmts.sel_work_full, 3u32, "binding_fp")?,
+                intent_digest: stmt_str_req(s.stmts.sel_work_full, 4u32, "intent_digest")?,
+                current_revision: stmt_u32_req(s.stmts.sel_work_full, 5u32, "current_revision")?,
+                revisions_used: stmt_u32_req(s.stmts.sel_work_full, 6u32, "revisions_used")?,
+                caller_uid: stmt_u32_req(s.stmts.sel_work_full, 7u32, "caller_uid")?,
+                created_at_unix: stmt_i64_req(s.stmts.sel_work_full, 8u32, "created_at_unix")?,
+                updated_at_unix: stmt_i64_req(s.stmts.sel_work_full, 9u32, "updated_at_unix")?,
+            })
+        }
+    }
+    let .Some(w) = w_opt else { return .None }
+    s.db_ops_count += 1
+    let atts = load_attempts_for_work_prepared(mut s.stmts.sel_attempts_full, mut s.db, w.work_id)?
+    .Some((w, atts))
+}
+
+/// Narrow agent inspection: verifies caller ownership BEFORE querying
+/// attempts, reads only the 7 agent-visible columns (never decoding historical `route_snapshot_json`
+/// or `request_canonical_json`), applies the unified `failed_evidence_attempts` overlay, and folds
+/// work disposition in a single streaming pass!
+pub fn AuthorityStore.inspect_work_agent_narrow(
+    mut s: AuthorityStore,
+    work_key: str,
+    viewer_uid: u32,
+    is_admin: bool,
+    limits: bspent.config.target.TargetLimits,
+    failed_evidence_attempts: [str],
+) -> Option<AgentWorkInspect> needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    let w_opt: Option<WorkRow> = {
+        defer { let _ = try s.stmts.sel_work_full.reset(mut s.db) }
+        try { s.stmts.sel_work_full.bind(1u32, bsqlite.OwnedVal.text(work_key))? } catch { e => fail bsql_err("bind inspect_work_agent", e) }
+        let sr = try { s.stmts.sel_work_full.step(mut s.db)? } catch { e => fail bsql_err("step inspect_work_agent", e) }
+        if !(sr is .Row) {
+            .None
+        } else {
+            .Some(WorkRow {
+                work_id: stmt_str_req(s.stmts.sel_work_full, 0u32, "work_id")?,
+                work_key: stmt_str_req(s.stmts.sel_work_full, 1u32, "work_key")?,
+                route_name: stmt_str_req(s.stmts.sel_work_full, 2u32, "route_name")?,
+                binding_fp: stmt_str_req(s.stmts.sel_work_full, 3u32, "binding_fp")?,
+                intent_digest: stmt_str_req(s.stmts.sel_work_full, 4u32, "intent_digest")?,
+                current_revision: stmt_u32_req(s.stmts.sel_work_full, 5u32, "current_revision")?,
+                revisions_used: stmt_u32_req(s.stmts.sel_work_full, 6u32, "revisions_used")?,
+                caller_uid: stmt_u32_req(s.stmts.sel_work_full, 7u32, "caller_uid")?,
+                created_at_unix: stmt_i64_req(s.stmts.sel_work_full, 8u32, "created_at_unix")?,
+                updated_at_unix: stmt_i64_req(s.stmts.sel_work_full, 9u32, "updated_at_unix")?,
+            })
+        }
+    }
+    let .Some(w) = w_opt else { return .None }
+    if !is_admin && w.caller_uid != viewer_uid {
+        return .None
+    }
+
+    s.db_ops_count += 1
+    let sum = bspent.core.work.empty_work_summary(
+        true,
+        w.revisions_used,
+        limits.max_attempts_per_work,
+        limits.max_revisions_per_work,
+        limits.max_local_aborts_per_revision,
+    )
+    let attempts: Vec<AgentAttemptRow> = []
+    {
+        defer { let _ = try s.stmts.sel_attempts_agent.reset(mut s.db) }
+        try { s.stmts.sel_attempts_agent.bind(1u32, bsqlite.OwnedVal.text(w.work_id))? } catch { e => fail bsql_err("bind sel_attempts_agent", e) }
+        loop {
+            let sr = try { s.stmts.sel_attempts_agent.step(mut s.db)? } catch { e => fail bsql_err("step sel_attempts_agent", e) }
+            if sr is .Done { break }
+            let aref: str = stmt_str_req(s.stmts.sel_attempts_agent, 0u32, "attempt_ref")?
+            let arev: u32 = stmt_u32_req(s.stmts.sel_attempts_agent, 1u32, "intent_revision")?
+            let raw_st: str = stmt_str_req(s.stmts.sel_attempts_agent, 2u32, "state")?
+            let .Some(raw_kind) = bspent.core.work.AttemptStateKind.parse(raw_st) else {
+                fail StorageError { msg: "corrupt attempt state in SQLite: ${raw_st}" }
+            }
+            let eff_kind = effective_attempt_state_kind(aref, raw_kind, failed_evidence_attempts)
+            let eff_str: str = if (raw_kind is .Admitted) && (eff_kind is .Unknown) {
+                "unknown"
+            } else {
+                raw_st
+            }
+            sum = bspent.core.work.fold_attempt_into_summary(sum, w.current_revision, arev, eff_kind)
+            attempts.push(AgentAttemptRow {
+                attempt_ref: aref,
+                intent_revision: arev,
+                state_str: eff_str,
+                receipt_json: stmt_str_opt(s.stmts.sel_attempts_agent, 3u32, "receipt_json")?,
+                acceptance_id: stmt_str_opt(s.stmts.sel_attempts_agent, 4u32, "acceptance_id")?,
+                lookup_count: stmt_u32_req(s.stmts.sel_attempts_agent, 5u32, "lookup_count")?,
+                created_at_unix: stmt_i64_req(s.stmts.sel_attempts_agent, 6u32, "created_at_unix")?,
+                updated_at_unix: stmt_i64_req(s.stmts.sel_attempts_agent, 7u32, "updated_at_unix")?,
+            })
+        }
+    }
+    let disp = bspent.core.work.evaluate_work_disposition(sum)
+    .Some(AgentWorkInspect { work: w, disposition: disp, attempts })
+}
+
+pub fn AuthorityStore.find_attempt(mut s: AuthorityStore, attempt_ref: str) -> Option<(WorkRow, AttemptRow, Vec<AttemptRow>)> needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    let rs = try {
+        s.db.query_params(
+            "SELECT attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix FROM attempts WHERE attempt_ref = ?1",
+            [bsqlite.OwnedVal.text(attempt_ref)],
+        )?
+    } catch {
+        e => fail bsql_err("find_attempt", e),
+    }
+    if rs.len() == 0 { return .None }
+    let att = read_attempt_row(rs, 0)?
+    s.db_ops_count += 1
+    let wrs = try {
+        s.db.query_params(
+            "SELECT work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix FROM works WHERE work_id = ?1",
+            [bsqlite.OwnedVal.text(att.work_id)],
+        )?
+    } catch {
+        e => fail bsql_err("find_attempt work", e),
+    }
+    if wrs.len() == 0 { fail StorageError { msg: "orphan attempt references missing work" } }
+    let w = WorkRow {
+        work_id: cell_str_req(wrs, 0, 0, "work_id")?,
+        work_key: cell_str_req(wrs, 0, 1, "work_key")?,
+        route_name: cell_str_req(wrs, 0, 2, "route_name")?,
+        binding_fp: cell_str_req(wrs, 0, 3, "binding_fp")?,
+        intent_digest: cell_str_req(wrs, 0, 4, "intent_digest")?,
+        current_revision: cell_u32_req(wrs, 0, 5, "current_revision")?,
+        revisions_used: cell_u32_req(wrs, 0, 6, "revisions_used")?,
+        caller_uid: cell_u32_req(wrs, 0, 7, "caller_uid")?,
+        created_at_unix: cell_i64_req(wrs, 0, 8, "created_at_unix")?,
+        updated_at_unix: cell_i64_req(wrs, 0, 9, "updated_at_unix")?,
+    }
+    s.db_ops_count += 1
+    let all_atts = load_attempts_for_work_prepared(mut s.stmts.sel_attempts_full, mut s.db, w.work_id)?
+    .Some((w, att, all_atts))
+}
+
+pub fn AuthorityStore.load_evidence(mut s: AuthorityStore, attempt_ref: str) -> Vec<EvidenceRow> needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    defer { let _ = try s.stmts.sel_evidence.reset(mut s.db) }
+    try { s.stmts.sel_evidence.bind(1u32, bsqlite.OwnedVal.text(attempt_ref))? } catch { e => fail bsql_err("bind load_evidence", e) }
+    let out: Vec<EvidenceRow> = []
+    loop {
+        let sr = try { s.stmts.sel_evidence.step(mut s.db)? } catch { e => fail bsql_err("step load_evidence", e) }
+        match sr {
+            .Row => out.push(EvidenceRow {
+                id: stmt_i64_req(s.stmts.sel_evidence, 0u32, "id")?,
+                attempt_ref: stmt_str_req(s.stmts.sel_evidence, 1u32, "attempt_ref")?,
+                kind: stmt_str_req(s.stmts.sel_evidence, 2u32, "kind")?,
+                value_id: stmt_str_opt(s.stmts.sel_evidence, 3u32, "value_id")?,
+                source: stmt_str_req(s.stmts.sel_evidence, 4u32, "source")?,
+                provenance: stmt_str_req(s.stmts.sel_evidence, 5u32, "provenance")?,
+                operator_uid: stmt_u32_opt(s.stmts.sel_evidence, 6u32, "operator_uid")?,
+                reason: stmt_str_opt(s.stmts.sel_evidence, 7u32, "reason")?,
+                observed_at_unix: stmt_i64_req(s.stmts.sel_evidence, 8u32, "observed_at_unix")?,
+                metadata_json: stmt_str_req(s.stmts.sel_evidence, 9u32, "metadata_json")?,
+            }),
+            .Done => break,
+        }
+    }
+    out
+}
+
+/// Atomically admits a mutation attempt in SQLite (`BEGIN IMMEDIATE`), advances the durable
+/// external witness (`fsync` + atomic `renameat` + dir `fsync`), and ONLY THEN mints a sealed
+/// linear `AuthorizedDispatch` inside `Admission.Admitted`!
+pub fn AuthorityStore.admit_for_wire(
+    mut s: AuthorityStore,
+    req: AdmitRequest,
+    now_unix: i64,
+) -> Admission needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { StorageError } {
+    let auth: AuthorityRow = s.verify_continuity()?
+    s.admit_for_wire_verified(auth.authority_uuid, auth.dispatch_seq, req, now_unix)?
+}
+
+/// Non-linear result of read-only admission probing when outbound lanes are saturated: lets
+/// settled replays, conflicts, blocked works, and in-flight waiter registrations complete
+/// immediately without waiting for an outbound lane or minting a `WriteTicket`.
+pub enum ExistingAdmitProbe {
+    EligibleNew,
+    EligibleExisting {
+        work_id: str,
+        revision: u32,
+    },
+    AlreadySettled {
+        work_id: str,
+        attempt_ref: str,
+        revision: u32,
+        disposition: bspent.core.work.WorkDisposition,
+        receipt_json: Option<str>,
+        acceptance_id: Option<str>,
+    },
+    InFlight {
+        work_id: str,
+        attempt_ref: str,
+        revision: u32,
+    },
+    Conflict {
+        reason: str,
+    },
+    Blocked {
+        status: str,
+        disposition: bspent.core.work.WorkDisposition,
+        reason: str,
+    },
+}
+
+/// Read-only pre-check for `admit_for_wire_verified`: inspects existing `work_key` state via
+/// prepared statements without opening a write transaction or consuming entropy.
+pub fn AuthorityStore.probe_existing_admit(
+    mut s: AuthorityStore,
+    req: AdmitRequest,
+) -> ExistingAdmitProbe needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    let work_hit: Option<(str, str, str, str, u32, u32, u32)> = {
+        defer { let _ = try s.stmts.sel_work_admit.reset(mut s.db) }
+        try { s.stmts.sel_work_admit.bind(1u32, bsqlite.OwnedVal.text(req.work_key))? } catch { e => fail bsql_err("bind admit_lookup", e) }
+        let sr = try { s.stmts.sel_work_admit.step(mut s.db)? } catch { e => fail bsql_err("step admit_lookup", e) }
+        if !(sr is .Row) {
+            .None
+        } else {
+            .Some((
+                stmt_str_req(s.stmts.sel_work_admit, 0u32, "work_id")?,
+                stmt_str_req(s.stmts.sel_work_admit, 1u32, "route_name")?,
+                stmt_str_req(s.stmts.sel_work_admit, 2u32, "binding_fp")?,
+                stmt_str_req(s.stmts.sel_work_admit, 3u32, "intent_digest")?,
+                stmt_u32_req(s.stmts.sel_work_admit, 4u32, "current_revision")?,
+                stmt_u32_req(s.stmts.sel_work_admit, 5u32, "revisions_used")?,
+                stmt_u32_req(s.stmts.sel_work_admit, 6u32, "caller_uid")?,
+            ))
+        }
+    }
+    let .Some((w_id, r_name, w_bfp, w_idig, cur_rev, rev_used, owner_uid)) = work_hit else {
+        return .EligibleNew
+    }
+    if !req.is_admin && owner_uid != req.caller_uid {
+        return .Conflict {
+            reason: "work_key '${req.work_key}' is permanently bound to a different caller",
+        }
+    }
+    if r_name != req.route_name || w_idig != req.intent_digest || w_bfp != req.binding_fp {
+        return .Conflict {
+            reason: "work_key '${req.work_key}' is permanently bound to a different route, binding, or payload",
+        }
+    }
+
+    s.db_ops_count += 1
+    let sum = bspent.core.work.empty_work_summary(
+        true,
+        rev_used,
+        req.max_attempts_per_work,
+        req.max_revisions_per_work,
+        req.max_local_aborts_per_revision,
+    )
+    let last_pos_ref: Option<str> = .None
+    let last_pos_rec: Option<str> = .None
+    let last_pos_acc: Option<str> = .None
+    let last_inf_ref: Option<str> = .None
+    {
+        defer { let _ = try s.stmts.sel_attempts_admit.reset(mut s.db) }
+        try { s.stmts.sel_attempts_admit.bind(1u32, bsqlite.OwnedVal.text(w_id))? } catch { e => fail bsql_err("bind admit_attempts", e) }
+        loop {
+            let sr = try { s.stmts.sel_attempts_admit.step(mut s.db)? } catch { e => fail bsql_err("step admit_attempts", e) }
+            if sr is .Done { break }
+            let aref: str = stmt_str_req(s.stmts.sel_attempts_admit, 0u32, "attempt_ref")?
+            let arev: u32 = stmt_u32_req(s.stmts.sel_attempts_admit, 1u32, "intent_revision")?
+            let st_s: str = stmt_str_req(s.stmts.sel_attempts_admit, 2u32, "state")?
+            let raw_kind: bspent.core.work.AttemptStateKind = if st_s == "admitted" {
+                .Admitted
+            } else if st_s == "aborted_local" {
+                .AbortedLocal
+            } else if st_s == "unknown" {
+                .Unknown
+            } else if st_s == "dispatched_unverified" {
+                last_pos_ref = .Some(aref.clone())
+                last_pos_rec = stmt_str_opt(s.stmts.sel_attempts_admit, 3u32, "receipt_json")?
+                last_pos_acc = stmt_str_opt(s.stmts.sel_attempts_admit, 4u32, "acceptance_id")?
+                .DispatchedUnverified
+            } else if st_s == "accepted" {
+                last_pos_ref = .Some(aref.clone())
+                last_pos_rec = stmt_str_opt(s.stmts.sel_attempts_admit, 3u32, "receipt_json")?
+                last_pos_acc = stmt_str_opt(s.stmts.sel_attempts_admit, 4u32, "acceptance_id")?
+                .Accepted
+            } else if st_s == "not_executed" {
+                .NotExecuted
+            } else if st_s == "disputed" {
+                .Disputed
+            } else {
+                fail StorageError { msg: "corrupt attempt state in SQLite: ${st_s}" }
+            }
+            let kind = effective_attempt_state_kind(aref, raw_kind, req.failed_evidence_attempts.view_of())
+            if kind is .Admitted {
+                last_inf_ref = .Some(aref.clone())
+            }
+            sum = bspent.core.work.fold_attempt_into_summary(sum, cur_rev, arev, kind)
+        }
+    }
+    let disp = bspent.core.work.evaluate_work_disposition(sum)
+    match disp {
+        .Accepted | .DispatchedUnverified => .AlreadySettled {
+            work_id: w_id,
+            attempt_ref: last_pos_ref ?? "",
+            revision: cur_rev,
+            disposition: disp,
+            receipt_json: last_pos_rec,
+            acceptance_id: last_pos_acc,
+        },
+        .InFlight => .InFlight {
+            work_id: w_id,
+            attempt_ref: last_inf_ref ?? "",
+            revision: cur_rev,
+        },
+        .Eligible | .Unseen => .EligibleExisting { work_id: w_id, revision: cur_rev },
+        .Unknown => .Blocked { status: "unknown", disposition: disp, reason: "attempt outcome is unknown; operator reconciliation required" },
+        .Disputed => .Blocked { status: "disputed", disposition: disp, reason: "contradictory evidence permanently disputed this work" },
+        .ReplacementRequired => .Blocked { status: "replacement_required", disposition: disp, reason: "non-execution confirmed; run resolve --replace to authorize a new revision" },
+        .LocalAbortLimit => .Blocked { status: "local_abort_limit", disposition: disp, reason: "local abort limit reached for this revision" },
+        .BlockedCapacity => .Blocked { status: "capacity_exceeded", disposition: disp, reason: "work attempt or revision capacity exhausted" },
+    }
+}
+
+/// Same as `admit_for_wire`, using already-verified `(authority_uuid, cur_dispatch_seq)` from the
+/// same ownership hold, prepared statements, committed O(1) capacity counters, guarded
+/// `dispatch_seq` increment, and unified admission transaction tail.
+pub fn AuthorityStore.admit_for_wire_verified(
+    mut s: AuthorityStore,
+    authority_uuid: str,
+    cur_dispatch_seq: u64,
+    req: AdmitRequest,
+    now_unix: i64,
+) -> Admission needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { StorageError } {
+    // Fast read-only pre-check using pre-compiled `sel_work_admit` + `sel_attempts_admit`:
+    // replays (`AlreadySettled`), `InFlight`, `Conflict`, and `Blocked` return immediately with
+    // zero SQL parsing, zero write lock, and zero UUID entropy!
+    let existing_opt: Option<(str, u32)> = match s.probe_existing_admit(req)? {
+        .EligibleNew => .None,
+        .EligibleExisting { work_id, revision } => .Some((work_id, revision)),
+        .AlreadySettled { work_id, attempt_ref, revision, disposition, receipt_json, acceptance_id } => {
+            return Admission.AlreadySettled { work_id, attempt_ref, revision, disposition, receipt_json, acceptance_id }
+        },
+        .InFlight { work_id, attempt_ref, revision } => {
+            return Admission.InFlight { work_id, attempt_ref, revision }
+        },
+        .Conflict { reason } => return Admission.Conflict { reason },
+        .Blocked { status, disposition, reason } => return Admission.Blocked { status, disposition, reason },
+    }
+
+    // Check representable SQLite signed-integer boundary before incrementing dispatch_seq.
+    if cur_dispatch_seq >= std.i64.MAX.to_u64() {
+        fail StorageError { msg: "dispatch_seq reached SQLite i64 maximum" }
+    }
+    let next_seq: u64 = cur_dispatch_seq + 1
+
+    // O(1) committed capacity check before acquiring write lock or CSPRNG entropy.
+    let is_new_work: bool = existing_opt is .None
+    let cur_works: u64 = s.count_works()?
+    if is_new_work && cur_works >= req.max_work_keys {
+        return Admission.Blocked { status: "max_work_keys_reached", disposition: .BlockedCapacity, reason: "Work key capacity limit reached; operator action required." }
+    }
+    let cur_unres: u32 = s.count_unresolved_unknowns()? + s.count_failed_still_admitted(req.failed_evidence_attempts.view_of())?
+    if cur_unres >= req.max_unresolved_attempts {
+        return Admission.Blocked { status: "max_unresolved_attempts_reached", disposition: .BlockedCapacity, reason: "Unresolved attempt limit reached; inspect `bspent list --admin --unresolved` and reconcile before admitting new work." }
+    }
+
+    // Derive exact revision-matched idempotency key ONCE from authoritative revision.
+    let auth_rev: u32 = match existing_opt {
+        .Some((_, r)) => r,
+        .None => 0u32,
+    }
+    let final_idem_key: Option<str> = if req.derive_idempotency_key {
+        .Some(bspent.config.route.derive_idempotency_key(req.origin, req.route_name, req.work_key, auth_rev))
+    } else {
+        req.idempotency_key.clone()
+    }
+
+    let new_attempt_ref: str = try { bspent.runtime.os.random_uuid_v4()? } catch {
+        e => fail StorageError { msg: e.msg },
+    }
+    let work_id_final: str = match existing_opt {
+        .Some((w_id, _)) => w_id,
+        .None => try { bspent.runtime.os.random_uuid_v4()? } catch {
+            e => fail StorageError { msg: e.msg },
+        },
+    }
+
+    // Unified prepared admission transaction tail (guarded dispatch_seq + work insert/touch + attempt insert).
+    s.db_ops_count += 1
+    let tx_res = try {
+        s.db.transaction_immediate<()> { mut tx =>
+            // Guarded sequence update requires exact continuity match (`tx.changes() == 1`).
+            s.stmts.upd_dispatch_seq_guarded.bind(1u32, bsqlite.OwnedVal.Int(next_seq.to_i64()))?
+            s.stmts.upd_dispatch_seq_guarded.bind(2u32, bsqlite.OwnedVal.Int(cur_dispatch_seq.to_i64()))?
+            exec_prepared_tx(mut s.stmts.upd_dispatch_seq_guarded, mut tx, false)?
+            if tx.changes() != 1i64 {
+                fail bsqlite.Error.Corrupt
+            }
+
+            if is_new_work {
+                s.stmts.ins_work.bind(1u32, bsqlite.OwnedVal.text(work_id_final.clone()))?
+                s.stmts.ins_work.bind(2u32, bsqlite.OwnedVal.text(req.work_key.clone()))?
+                s.stmts.ins_work.bind(3u32, bsqlite.OwnedVal.text(req.route_name.clone()))?
+                s.stmts.ins_work.bind(4u32, bsqlite.OwnedVal.text(req.binding_fp.clone()))?
+                s.stmts.ins_work.bind(5u32, bsqlite.OwnedVal.text(req.intent_digest.clone()))?
+                s.stmts.ins_work.bind(6u32, bsqlite.OwnedVal.Int(req.caller_uid.to_i64()))?
+                s.stmts.ins_work.bind(7u32, bsqlite.OwnedVal.Int(now_unix))?
+                exec_prepared_tx(mut s.stmts.ins_work, mut tx, false)?
+            } else {
+                s.stmts.upd_work_ts.bind(1u32, bsqlite.OwnedVal.Int(now_unix))?
+                s.stmts.upd_work_ts.bind(2u32, bsqlite.OwnedVal.text(work_id_final.clone()))?
+                exec_prepared_tx(mut s.stmts.upd_work_ts, mut tx, false)?
+            }
+
+            {
+                defer {
+                    let _ = try s.stmts.ins_attempt.reset(mut tx)
+                    let _ = try s.stmts.ins_attempt.clear_bindings()
+                }
+                s.stmts.ins_attempt.bind(1u32, bsqlite.OwnedVal.text(new_attempt_ref.clone()))?
+                s.stmts.ins_attempt.bind(2u32, bsqlite.OwnedVal.text(work_id_final.clone()))?
+                s.stmts.ins_attempt.bind(3u32, bsqlite.OwnedVal.Int(auth_rev.to_i64()))?
+                s.stmts.ins_attempt.bind(4u32, bsqlite.OwnedVal.Int(next_seq.to_i64()))?
+                s.stmts.ins_attempt.bind(5u32, bsqlite.OwnedVal.text(req.route_snapshot_json.clone()))?
+                s.stmts.ins_attempt.bind(6u32, bsqlite.OwnedVal.text(req.request_canonical_json.clone()))?
+                s.stmts.ins_attempt.bind(7u32, bsqlite.OwnedVal.text(req.resolved_path.clone()))?
+                s.stmts.ins_attempt.bind(8u32, bsqlite.OwnedVal.text(req.method.clone()))?
+                s.stmts.ins_attempt.bind(9u32, opt_text(final_idem_key.clone()))?
+                s.stmts.ins_attempt.bind(10u32, bsqlite.OwnedVal.Int(now_unix))?
+                step_prepared_to_done(mut s.stmts.ins_attempt, mut tx)?
+            }
+            ()
+        }?
+    }
+    if tx_res is .Err(e) {
+        // Post-commit checkpoint errors in bsqlite can fail AFTER committing the snapshot;
+        // invalidate derived counters and mark ambiguous_commit so callers latch a storage fault.
+        s.counters_valid = false
+        fail bsql_commit_err("admit_for_wire", e)
+    }
+
+    // Update committed work count immediately after SQLite commit (even if witness sync fails,
+    // the new work row is durably committed in SQLite).
+    if is_new_work && s.counters_valid {
+        s.committed_works += 1
+    }
+
+    let wit = bspent.runtime.witness.WitnessRecord {
+        schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+        authority_uuid: authority_uuid.clone(),
+        dispatch_seq: next_seq,
+    }
+    let wit_res = try bspent.runtime.witness.write_witness_atomic(s.anchor_dir, s.witness_filename, wit)
+    if wit_res is .Err(we) {
+        let abort_res = try s.record_evidence(EvidenceWriteInput {
+            attempt_ref: new_attempt_ref.clone(),
+            evidence: .LocalAbort,
+            kind_label: "local_abort",
+            value_id: .None,
+            receipt_json: .None,
+            source: "witness_sync_failed",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .Some(we.msg.clone()),
+            metadata_json: "{}",
+        }, now_unix)
+        match abort_res {
+            .Ok(_) => fail StorageError { msg: "witness sync failed before wire dispatch: ${we.msg}" },
+            .Err(se) => fail StorageError {
+                msg: "witness sync failed (${we.msg}); local_abort evidence persist also failed (${se.msg})",
+                evidence_persist_failed: true,
+            },
+        }
+    }
+    let ticket = bspent.core.work.WriteTicket.admit(next_seq, auth_rev)
+    Admission.Admitted(AuthorizedDispatch {
+        ticket: move ticket,
+        work_id: work_id_final,
+        attempt_ref: new_attempt_ref,
+        revision: auth_rev,
+        dispatch_seq: next_seq,
+        idempotency_key: final_idem_key,
+    })
+}
+
+/// Applies typed evidence to an attempt inside `BEGIN IMMEDIATE` through `bspent.core.work.apply_evidence`
+/// using the narrow 6-column prepared settlement query and pre-compiled UPDATE/INSERT statements,
+/// maintaining committed unresolved counts accurately on commit.
+pub fn AuthorityStore.record_evidence(
+    mut s: AuthorityStore,
+    input: EvidenceWriteInput,
+    now_unix: i64,
+) -> bspent.core.work.AttemptState needs { std.sys.Fs } fails { StorageError } {
+    s.db_ops_count += 1
+    let tx_res = try {
+        s.db.transaction_immediate<(bspent.core.work.AttemptState, bspent.core.work.AttemptState)> { mut tx =>
+            let (wid, st_s, cur_rfp, cur_rjson, cur_acc, cur_ne): (str, str, Option<u64>, Option<str>, Option<str>, Option<str>) = {
+                defer { let _ = try s.stmts.sel_attempt_settle.reset(mut tx) }
+                s.stmts.sel_attempt_settle.bind(1u32, bsqlite.OwnedVal.text(input.attempt_ref.clone()))?
+                let sr = s.stmts.sel_attempt_settle.step(mut tx)?
+                if !(sr is .Row) { fail bsqlite.Error.NotFound }
+                let wid_v = s.stmts.sel_attempt_settle.column(0u32)?
+                let st_v = s.stmts.sel_attempt_settle.column(1u32)?
+                let rfp_v = s.stmts.sel_attempt_settle.column(2u32)?
+                let rjson_v = s.stmts.sel_attempt_settle.column(3u32)?
+                let acc_v = s.stmts.sel_attempt_settle.column(4u32)?
+                let ne_v = s.stmts.sel_attempt_settle.column(5u32)?
+                let .Some(wid_s) = wid_v.as_str() else { fail bsqlite.Error.Corrupt }
+                let .Some(state_str) = st_v.as_str() else { fail bsqlite.Error.Corrupt }
+                let rfp_opt: Option<u64> = if rfp_v.is_null() { .None } else { match rfp_v.as_i64() { .Some(n) => .Some(n.to_u64()), .None => fail bsqlite.Error.Corrupt } }
+                let rjson_opt: Option<str> = if rjson_v.is_null() { .None } else { match rjson_v.as_str() { .Some(txt) => .Some(txt), .None => fail bsqlite.Error.Corrupt } }
+                let acc_opt: Option<str> = if acc_v.is_null() { .None } else { match acc_v.as_str() { .Some(txt) => .Some(txt), .None => fail bsqlite.Error.Corrupt } }
+                let ne_opt: Option<str> = if ne_v.is_null() { .None } else { match ne_v.as_str() { .Some(txt) => .Some(txt), .None => fail bsqlite.Error.Corrupt } }
+                (wid_s, state_str, rfp_opt, rjson_opt, acc_opt, ne_opt)
+            }
+
+            let cur_state: bspent.core.work.AttemptState = if st_s == "admitted" {
+                .Admitted
+            } else if st_s == "aborted_local" {
+                .AbortedLocal
+            } else if st_s == "unknown" {
+                .Unknown
+            } else if st_s == "dispatched_unverified" {
+                .DispatchedUnverified { receipt_fp: cur_rfp }
+            } else if st_s == "accepted" {
+                let afp: Option<u64> = match cur_acc { .Some(a) => .Some(bspent.core.redact.canonical_acceptance_id_fp(a)), .None => .None }
+                .Accepted { acceptance_id: afp, receipt_fp: cur_rfp }
+            } else if st_s == "not_executed" {
+                let nfp: u64 = match cur_ne { .Some(n) => bspent.core.redact.canonical_acceptance_id_fp(n), .None => 0u64 }
+                .NotExecuted { nonexec_id: nfp }
+            } else if st_s == "disputed" {
+                .Disputed
+            } else {
+                fail bsqlite.Error.Corrupt
+            }
+
+            let next_state = bspent.core.work.apply_evidence(cur_state, input.evidence, input.route_allows_lookup)
+            let new_rfp: Option<u64> = match next_state {
+                .DispatchedUnverified { receipt_fp } => receipt_fp,
+                .Accepted { receipt_fp, .. } => receipt_fp,
+                _ => cur_rfp,
+            }
+            let new_rjson: Option<str> = match input.receipt_json {
+                .Some(rj) => .Some(rj.clone()),
+                .None => cur_rjson,
+            }
+            let new_acc: Option<str> = match input.evidence {
+                .Accepted { .. } => match input.value_id { .Some(v) => .Some(v.clone()), .None => cur_acc },
+                _ => cur_acc,
+            }
+            let new_ne: Option<str> = match input.evidence {
+                .NotExecuted { .. } => match input.value_id { .Some(v) => .Some(v.clone()), .None => cur_ne },
+                _ => cur_ne,
+            }
+
+            {
+                defer {
+                    let _ = try s.stmts.upd_attempt_evidence.reset(mut tx)
+                    let _ = try s.stmts.upd_attempt_evidence.clear_bindings()
+                }
+                s.stmts.upd_attempt_evidence.bind(1u32, bsqlite.OwnedVal.text(next_state.as_str()))?
+                s.stmts.upd_attempt_evidence.bind(2u32, opt_u64_bits(new_rfp))?
+                s.stmts.upd_attempt_evidence.bind(3u32, opt_text(new_rjson))?
+                s.stmts.upd_attempt_evidence.bind(4u32, opt_text(new_acc))?
+                s.stmts.upd_attempt_evidence.bind(5u32, opt_text(new_ne))?
+                s.stmts.upd_attempt_evidence.bind(6u32, bsqlite.OwnedVal.Int(now_unix))?
+                s.stmts.upd_attempt_evidence.bind(7u32, bsqlite.OwnedVal.text(input.attempt_ref.clone()))?
+                step_prepared_to_done(mut s.stmts.upd_attempt_evidence, mut tx)?
+            }
+
+            {
+                defer {
+                    let _ = try s.stmts.ins_evidence.reset(mut tx)
+                    let _ = try s.stmts.ins_evidence.clear_bindings()
+                }
+                s.stmts.ins_evidence.bind(1u32, bsqlite.OwnedVal.text(input.attempt_ref.clone()))?
+                s.stmts.ins_evidence.bind(2u32, bsqlite.OwnedVal.text(input.kind_label.clone()))?
+                s.stmts.ins_evidence.bind(3u32, opt_text(input.value_id.clone()))?
+                s.stmts.ins_evidence.bind(4u32, bsqlite.OwnedVal.text(input.source.clone()))?
+                s.stmts.ins_evidence.bind(5u32, bsqlite.OwnedVal.text(input.provenance.clone()))?
+                s.stmts.ins_evidence.bind(6u32, opt_u32(input.operator_uid))?
+                s.stmts.ins_evidence.bind(7u32, opt_text(input.reason.clone()))?
+                s.stmts.ins_evidence.bind(8u32, bsqlite.OwnedVal.Int(now_unix))?
+                s.stmts.ins_evidence.bind(9u32, bsqlite.OwnedVal.text(input.metadata_json.clone()))?
+                step_prepared_to_done(mut s.stmts.ins_evidence, mut tx)?
+            }
+
+            s.stmts.upd_work_ts.bind(1u32, bsqlite.OwnedVal.Int(now_unix))?
+            s.stmts.upd_work_ts.bind(2u32, bsqlite.OwnedVal.text(wid))?
+            exec_prepared_tx(mut s.stmts.upd_work_ts, mut tx, false)?
+            (cur_state, next_state)
+        }?
+    }
+    match tx_res {
+        .Ok((old_state, next_state)) => {
+            if s.counters_valid {
+                let was_u: bool = state_is_unresolved(old_state)
+                let now_u: bool = state_is_unresolved(next_state)
+                if !was_u && now_u {
+                    s.committed_unresolved += 1
+                } else if was_u && !now_u && s.committed_unresolved > 0 {
+                    s.committed_unresolved -= 1
+                }
+            }
+            next_state
+        },
+        .Err(bsqlite.Error.NotFound) => fail StorageError { msg: "unknown attempt_ref '${input.attempt_ref}'", not_found: true, business_refusal: true },
+        .Err(e) => {
+            s.counters_valid = false
+            fail bsql_commit_err("record_evidence", e)
+        },
+    }
+}
+
+/// Atomically consumes one lookup budget slot before sending a positive lookup HTTP request.
+pub fn AuthorityStore.reserve_lookup_budget(
+    mut s: AuthorityStore,
+    attempt_ref: str,
+    max_lookups: u32,
+    now_unix: i64,
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    try {
+        s.db.transaction_immediate<u32> { mut tx =>
+            let rs = tx.query_params(
+                "SELECT lookup_count, state FROM attempts WHERE attempt_ref = ?1",
+                [bsqlite.OwnedVal.text(attempt_ref.clone())],
+            )?
+            if rs.len() == 0 { fail bsqlite.Error.NotFound }
+            let .Some(cv) = rs.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+            let .Some(sv) = rs.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+            let .Some(cnt_i) = cv.as_i64() else { fail bsqlite.Error.Corrupt }
+            let .Some(st_s) = sv.as_str() else { fail bsqlite.Error.Corrupt }
+            if st_s != "unknown" {
+                fail bsqlite.Error.Usage
+            }
+            let cnt: u32 = cnt_i.to_u32()
+            if cnt >= max_lookups {
+                fail bsqlite.Error.ResourceLimit
+            }
+            let next_cnt: u32 = cnt + 1
+            let _ = tx.exec_params(
+                "UPDATE attempts SET lookup_count = ?1, updated_at_unix = ?2 WHERE attempt_ref = ?3",
+                [
+                    bsqlite.OwnedVal.Int(next_cnt.to_i64()),
+                    bsqlite.OwnedVal.Int(now_unix),
+                    bsqlite.OwnedVal.text(attempt_ref.clone()),
+                ],
+            )?
+            next_cnt
+        }?
+    } catch {
+        bsqlite.Error.NotFound => fail StorageError { msg: "unknown attempt_ref '${attempt_ref}'", not_found: true, business_refusal: true },
+        bsqlite.Error.ResourceLimit => fail StorageError { msg: "lookup_limit_reached", business_refusal: true },
+        bsqlite.Error.Usage => fail StorageError { msg: "attempt is not in unknown state", business_refusal: true },
+        e => fail bsql_commit_err("reserve_lookup_budget", e),
+    }
+}
+
+/// Authorizes a replacement revision after confirmed non-execution (`resolve --replace`),
+/// enforcing transactionally that the referenced `attempt_ref` belongs to `current_revision` and
+/// is in `not_executed` state before incrementing `current_revision`/`revisions_used` and writing
+/// a durable operator audit evidence record linking the prior attempt to the replacement revision.
+pub fn AuthorityStore.authorize_replacement_audited(
+    mut s: AuthorityStore,
+    work_id: str,
+    expected_attempt_ref: str,
+    expected_revision: u32,
+    new_intent_digest: str,
+    max_revisions: u32,
+    operator_uid: Option<u32>,
+    now_unix: i64,
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    try {
+        s.db.transaction_immediate<u32> { mut tx =>
+            let rs = tx.query_params(
+                "SELECT current_revision, revisions_used FROM works WHERE work_id = ?1",
+                [bsqlite.OwnedVal.text(work_id.clone())],
+            )?
+            if rs.len() == 0 { fail bsqlite.Error.NotFound }
+            let .Some(cv) = rs.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+            let .Some(rv) = rs.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+            let .Some(cur_i) = cv.as_i64() else { fail bsqlite.Error.Corrupt }
+            let .Some(used_i) = rv.as_i64() else { fail bsqlite.Error.Corrupt }
+            let cur_rev: u32 = cur_i.to_u32()
+            let used: u32 = used_i.to_u32()
+            if cur_rev != expected_revision {
+                fail bsqlite.Error.Usage
+            }
+            let ars = tx.query_params(
+                "SELECT intent_revision, state FROM attempts WHERE attempt_ref = ?1 AND work_id = ?2",
+                [bsqlite.OwnedVal.text(expected_attempt_ref.clone()), bsqlite.OwnedVal.text(work_id.clone())],
+            )?
+            if ars.len() != 1 { fail bsqlite.Error.Usage }
+            let .Some(arev_v) = ars.cell(0, 0) else { fail bsqlite.Error.Corrupt }
+            let .Some(ast_v) = ars.cell(0, 1) else { fail bsqlite.Error.Corrupt }
+            let .Some(arev_i) = arev_v.as_i64() else { fail bsqlite.Error.Corrupt }
+            let .Some(ast_s) = ast_v.as_str() else { fail bsqlite.Error.Corrupt }
+            if arev_i.to_u32() != cur_rev || ast_s != "not_executed" {
+                fail bsqlite.Error.Usage
+            }
+            if used >= max_revisions {
+                fail bsqlite.Error.ResourceLimit
+            }
+            let next_rev: u32 = cur_rev + 1
+            let next_used: u32 = used + 1
+            let _ = tx.exec_params(
+                "UPDATE works SET current_revision = ?1, revisions_used = ?2, intent_digest = ?3, updated_at_unix = ?4 WHERE work_id = ?5",
+                [
+                    bsqlite.OwnedVal.Int(next_rev.to_i64()),
+                    bsqlite.OwnedVal.Int(next_used.to_i64()),
+                    bsqlite.OwnedVal.text(new_intent_digest.clone()),
+                    bsqlite.OwnedVal.Int(now_unix),
+                    bsqlite.OwnedVal.text(work_id.clone()),
+                ],
+            )?
+            let _ = tx.exec_params(
+                "INSERT INTO evidence (attempt_ref, kind, value_id, source, provenance, operator_uid, reason, observed_at_unix, metadata_json) VALUES (?1, 'replacement_authorized', ?2, 'operator_replace', 'operator', ?3, ?4, ?5, ?6)",
+                [
+                    bsqlite.OwnedVal.text(expected_attempt_ref.clone()),
+                    bsqlite.OwnedVal.text("rev:${next_rev}"),
+                    opt_u32(operator_uid),
+                    bsqlite.OwnedVal.text("authorized_replacement_rev_${next_rev}"),
+                    bsqlite.OwnedVal.Int(now_unix),
+                    bsqlite.OwnedVal.text("{\"new_revision\":${next_rev}}"),
+                ],
+            )?
+            next_rev
+        }?
+    } catch {
+        bsqlite.Error.NotFound => fail StorageError { msg: "unknown work_id '${work_id}'", not_found: true, business_refusal: true },
+        bsqlite.Error.ResourceLimit => fail StorageError { msg: "max_revisions_per_work reached", business_refusal: true },
+        bsqlite.Error.Usage => fail StorageError { msg: "referenced attempt is not a confirmed not_executed attempt on current_revision", business_refusal: true },
+        e => fail bsql_commit_err("authorize_replacement", e),
+    }
+}
+
+pub fn AuthorityStore.authorize_replacement(
+    mut s: AuthorityStore,
+    work_id: str,
+    expected_attempt_ref: str,
+    expected_revision: u32,
+    new_intent_digest: str,
+    max_revisions: u32,
+    now_unix: i64,
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    s.authorize_replacement_audited(work_id, expected_attempt_ref, expected_revision, new_intent_digest, max_revisions, .None, now_unix)?
+}
+
+pub fn summarize_work_attempts_effective(
+    w: WorkRow,
+    atts: [AttemptRow],
+    limits: bspent.config.target.TargetLimits,
+    failed_evidence_attempts: [str],
+) -> bspent.core.work.WorkDisposition {
+    let sum = bspent.core.work.empty_work_summary(
+        true,
+        w.revisions_used,
+        limits.max_attempts_per_work,
+        limits.max_revisions_per_work,
+        limits.max_local_aborts_per_revision,
+    )
+    for i in 0..atts.len() {
+        let eff_kind = effective_attempt_state_kind(atts[i].attempt_ref, atts[i].state.kind(), failed_evidence_attempts)
+        sum = bspent.core.work.fold_attempt_into_summary(
+            sum,
+            w.current_revision,
+            atts[i].intent_revision,
+            eff_kind,
+        )
+    }
+    bspent.core.work.evaluate_work_disposition(sum)
+}
+
+pub fn summarize_work_attempts(
+    w: WorkRow,
+    atts: [AttemptRow],
+    limits: bspent.config.target.TargetLimits,
+) -> bspent.core.work.WorkDisposition {
+    summarize_work_attempts_effective(w, atts, limits, [])
+}
+
+pub struct ListWorksQuery {
+    pub caller_uid: u32,
+    pub is_admin: bool,
+    pub route_filter: Option<str>,
+    pub since_unix: Option<i64>,
+    pub limit: u64,
+    pub unresolved_only: bool,
+    pub failed_evidence_attempts: Vec<str> = [],
+}
+
+priv fn stream_list_works_stmt(
+    mut st: bsqlite.Statement,
+    mut db: bsqlite.Database,
+    limit: u64,
+    limits: bspent.config.target.TargetLimits,
+    failed_evidence_attempts: [str],
+) -> Vec<WorkListItem> needs { std.sys.Fs } fails { StorageError } {
+    defer { let _ = try st.reset(mut db) }
+    let out: Vec<WorkListItem> = Vec.with_capacity(limit)
+    let has_cur: bool = false
+    let cur_wid: str = ""
+    let cur_wkey: str = ""
+    let cur_route: str = ""
+    let cur_rev: u32 = 0u32
+    let cur_uid: u32 = 0u32
+    let cur_created: i64 = 0i64
+    let cur_updated: i64 = 0i64
+    let sum = bspent.core.work.empty_work_summary(
+        true,
+        1u32,
+        limits.max_attempts_per_work,
+        limits.max_revisions_per_work,
+        limits.max_local_aborts_per_revision,
+    )
+    let att_count: u64 = 0u64
+    let latest_ref: Option<str> = .None
+
+    loop {
+        let sr = try { st.step(mut db)? } catch { e => fail bsql_err("step list_works", e) }
+        if sr is .Done { break }
+        let row_wid: str = stmt_str_req(st, 0u32, "work_id")?
+        if !has_cur || row_wid != cur_wid {
+            if has_cur {
+                let disp = bspent.core.work.evaluate_work_disposition(sum)
+                out.push(WorkListItem {
+                    work_key: cur_wkey,
+                    route_name: cur_route,
+                    revision: cur_rev,
+                    disposition: disp,
+                    next: bspent.core.work.next_action_for_disposition(disp),
+                    caller_uid: cur_uid,
+                    attempt_count: att_count,
+                    latest_attempt_ref: latest_ref,
+                    created_at_unix: cur_created,
+                    updated_at_unix: cur_updated,
+                })
+                if out.len() >= limit { return out }
+            }
+            has_cur = true
+            cur_wid = row_wid
+            cur_wkey = stmt_str_req(st, 1u32, "work_key")?
+            cur_route = stmt_str_req(st, 2u32, "route_name")?
+            cur_rev = stmt_u32_req(st, 3u32, "current_revision")?
+            let cur_revs_used: u32 = stmt_u32_req(st, 4u32, "revisions_used")?
+            cur_uid = stmt_u32_req(st, 5u32, "caller_uid")?
+            cur_created = stmt_i64_req(st, 6u32, "created_at_unix")?
+            cur_updated = stmt_i64_req(st, 7u32, "updated_at_unix")?
+            sum = bspent.core.work.empty_work_summary(
+                true,
+                cur_revs_used,
+                limits.max_attempts_per_work,
+                limits.max_revisions_per_work,
+                limits.max_local_aborts_per_revision,
+            )
+            att_count = 0u64
+            latest_ref = .None
+        }
+        if stmt_str_opt(st, 8u32, "attempt_ref")? is .Some(aref) {
+            let arev: u32 = stmt_u32_req(st, 9u32, "intent_revision")?
+            let st_s: str = stmt_str_req(st, 10u32, "state")?
+            let .Some(raw_kind) = bspent.core.work.AttemptStateKind.parse(st_s) else {
+                fail StorageError { msg: "corrupt attempt state in SQLite: ${st_s}" }
+            }
+            let kind = effective_attempt_state_kind(aref, raw_kind, failed_evidence_attempts)
+            sum = bspent.core.work.fold_attempt_into_summary(sum, cur_rev, arev, kind)
+            att_count += 1
+            latest_ref = .Some(aref)
+        }
+    }
+    if has_cur && out.len() < limit {
+        let disp = bspent.core.work.evaluate_work_disposition(sum)
+        out.push(WorkListItem {
+            work_key: cur_wkey,
+            route_name: cur_route,
+            revision: cur_rev,
+            disposition: disp,
+            next: bspent.core.work.next_action_for_disposition(disp),
+            caller_uid: cur_uid,
+            attempt_count: att_count,
+            latest_attempt_ref: latest_ref,
+            created_at_unix: cur_created,
+            updated_at_unix: cur_updated,
+        })
+    }
+    out
+}
+
+/// Bounded 1-query narrow work listing: uses pre-compiled streaming statements (`sel_list_admin` /
+/// `sel_list_agent`) for the common unfiltered path (zero SQL parsing and zero `RowSet`
+/// materialization) and a 1-query derived-table `LEFT JOIN` with exact unresolved SQL predicate for
+/// filtered listings.
+pub fn AuthorityStore.list_works(
+    mut s: AuthorityStore,
+    query: ListWorksQuery,
+    limits: bspent.config.target.TargetLimits,
+) -> Vec<WorkListItem> needs { std.sys.Fs } fails { StorageError } {
+    if query.limit == 0 { return [] }
+    if query.route_filter is .None && query.since_unix is .None && !query.unresolved_only {
+        s.db_ops_count += 1
+        if query.is_admin {
+            try { s.stmts.sel_list_admin.bind(1u32, bsqlite.OwnedVal.Int(query.limit.to_i64()))? } catch { e => fail bsql_err("bind sel_list_admin", e) }
+            return stream_list_works_stmt(mut s.stmts.sel_list_admin, mut s.db, query.limit, limits, query.failed_evidence_attempts.view_of())?
+        }
+        try {
+            s.stmts.sel_list_agent.bind(1u32, bsqlite.OwnedVal.Int(query.caller_uid.to_i64()))?
+            s.stmts.sel_list_agent.bind(2u32, bsqlite.OwnedVal.Int(query.limit.to_i64()))?
+        } catch { e => fail bsql_err("bind sel_list_agent", e) }
+        return stream_list_works_stmt(mut s.stmts.sel_list_agent, mut s.db, query.limit, limits, query.failed_evidence_attempts.view_of())?
+    }
+    let inner_where: str = "1=1"
+    let params: Vec<bsqlite.OwnedVal> = []
+    let p_idx: u64 = 1u64
+    if !query.is_admin {
+        inner_where.push(" AND caller_uid = ?${p_idx}")
+        params.push(bsqlite.OwnedVal.Int(query.caller_uid.to_i64()))
+        p_idx += 1
+    }
+    if query.route_filter is .Some(rf) {
+        inner_where.push(" AND route_name = ?${p_idx}")
+        params.push(bsqlite.OwnedVal.text(rf))
+        p_idx += 1
+    }
+    if query.since_unix is .Some(su) {
+        inner_where.push(" AND updated_at_unix >= ?${p_idx}")
+        params.push(bsqlite.OwnedVal.Int(su))
+        p_idx += 1
+    }
+    if query.unresolved_only {
+        if query.failed_evidence_attempts.len() == 0 {
+            inner_where.push(" AND (EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'disputed') OR (EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'unknown') AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'admitted')))")
+        } else {
+            // Select failed-evidence admitted rows BEFORE `LIMIT` using bound placeholders!
+            let in_list: str = ""
+            for fi in 0..query.failed_evidence_attempts.len() {
+                if fi > 0 { in_list.push(",") }
+                in_list.push("?${p_idx}")
+                params.push(bsqlite.OwnedVal.text(query.failed_evidence_attempts[fi].clone()))
+                p_idx += 1
+            }
+            inner_where.push(" AND (EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'disputed') OR ((EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'unknown') OR EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'admitted' AND a.attempt_ref IN (${in_list}))) AND NOT EXISTS (SELECT 1 FROM attempts a WHERE a.work_id = works.work_id AND a.state = 'admitted' AND a.attempt_ref NOT IN (${in_list}))))")
+        }
+    }
+    params.push(bsqlite.OwnedVal.Int(query.limit.to_i64()))
+
+    let sql: str = "SELECT w.work_id, w.work_key, w.route_name, w.current_revision, w.revisions_used, w.caller_uid, w.created_at_unix, w.updated_at_unix, a.attempt_ref, a.intent_revision, a.state FROM (SELECT work_id, work_key, route_name, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix FROM works WHERE ${inner_where} ORDER BY updated_at_unix DESC, work_id ASC LIMIT ?${p_idx}) AS w LEFT JOIN attempts AS a ON a.work_id = w.work_id ORDER BY w.updated_at_unix DESC, w.work_id ASC, a.dispatch_seq ASC"
+
+    s.db_ops_count += 1
+    let rs = try {
+        s.db.query_params(sql, params.view_of())?
+    } catch {
+        e => fail bsql_err("list_works", e),
+    }
+
+    let out: Vec<WorkListItem> = Vec.with_capacity(query.limit)
+    let i: u64 = 0u64
+    let n: u64 = rs.len()
+    while i < n {
+        let cur_wid: str = cell_str_req(rs, i, 0, "work_id")?
+        let cur_wkey: str = cell_str_req(rs, i, 1, "work_key")?
+        let cur_route: str = cell_str_req(rs, i, 2, "route_name")?
+        let cur_rev: u32 = cell_u32_req(rs, i, 3, "current_revision")?
+        let cur_revs_used: u32 = cell_u32_req(rs, i, 4, "revisions_used")?
+        let cur_uid: u32 = cell_u32_req(rs, i, 5, "caller_uid")?
+        let cur_created: i64 = cell_i64_req(rs, i, 6, "created_at_unix")?
+        let cur_updated: i64 = cell_i64_req(rs, i, 7, "updated_at_unix")?
+
+        let sum = bspent.core.work.empty_work_summary(
+            true,
+            cur_revs_used,
+            limits.max_attempts_per_work,
+            limits.max_revisions_per_work,
+            limits.max_local_aborts_per_revision,
+        )
+        let att_count: u64 = 0u64
+        let latest_ref: Option<str> = .None
+
+        while i < n {
+            let row_wid: str = cell_str_req(rs, i, 0, "work_id")?
+            if row_wid != cur_wid { break }
+            if cell_str_opt(rs, i, 8, "attempt_ref")? is .Some(aref) {
+                let arev: u32 = cell_u32_req(rs, i, 9, "intent_revision")?
+                let st_s: str = cell_str_req(rs, i, 10, "state")?
+                let .Some(raw_kind) = bspent.core.work.AttemptStateKind.parse(st_s) else {
+                    fail StorageError { msg: "corrupt attempt state in SQLite: ${st_s}" }
+                }
+                let kind = effective_attempt_state_kind(aref, raw_kind, query.failed_evidence_attempts.view_of())
+                sum = bspent.core.work.fold_attempt_into_summary(sum, cur_rev, arev, kind)
+                att_count += 1
+                latest_ref = .Some(aref)
+            }
+            i += 1
+        }
+
+        let disp = bspent.core.work.evaluate_work_disposition(sum)
+        if query.unresolved_only && !(disp is .Unknown | .Disputed) {
+            continue
+        }
+        out.push(WorkListItem {
+            work_key: cur_wkey,
+            route_name: cur_route,
+            revision: cur_rev,
+            disposition: disp,
+            next: bspent.core.work.next_action_for_disposition(disp),
+            caller_uid: cur_uid,
+            attempt_count: att_count,
+            latest_attempt_ref: latest_ref,
+            created_at_unix: cur_created,
+            updated_at_unix: cur_updated,
+        })
+        if out.len() >= query.limit { break }
+    }
+    out
+}

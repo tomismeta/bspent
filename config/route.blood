@@ -1,0 +1,836 @@
+namespace bspent.config.route
+
+pub const MAX_WORK_KEY_LEN: u64 = 256
+
+@derive(Eq, Show)
+pub enum RouteError {
+    UnknownRoute(str),
+    WorkKeyRequired,
+    WorkKeyForbiddenOnRead,
+    InvalidWorkKey(str),
+    InvalidJson(str),
+    UnknownParameter(str),
+    MissingParameter(str),
+    InvalidParameter { key: str, why: str },
+    NonScalarFormField(str),
+}
+
+@derive(Eq, Show)
+pub struct ProjectedRequest {
+    pub route_name: str,
+    pub kind: bspent.config.target.RouteKind,
+    pub method: str,
+    pub resolved_path: str,
+    pub path_and_query: str,
+    pub content_type: Option<str>,
+    pub body_bytes: Vec<u8>,
+    pub canonical_body: str,
+    pub idempotency_header: Option<(str, str)>,
+    pub intent_digest: str,
+}
+
+@derive(Eq, Show)
+pub struct PreviewProjection {
+    pub route_name: str,
+    pub method: str,
+    pub url: str,
+    pub headers: Vec<(str, str)>,
+    pub body_encoding: bspent.core.policy.BodyEncoding,
+    pub body_text: Option<str>,
+    pub credential_transport_note: Option<str>,
+}
+
+@derive(Eq, Show)
+pub enum ResponseCheckError {
+    UnexpectedStatus { status: u16 },
+    InvalidJson(str),
+    AssertionFailed { pointer: str },
+    MissingReceiptPointer { pointer: str },
+    UnexpectedNonEmptyBody,
+}
+
+@derive(Eq, Show)
+pub struct ValidatedResponse {
+    pub status: u16,
+    pub receipt_json: Option<str>,
+    pub receipt_fp: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub struct LookupMatch {
+    pub acceptance_id_raw: str,
+    pub acceptance_id_fp: u64,
+    pub receipt_json: Option<str>,
+    pub receipt_fp: Option<u64>,
+}
+
+/// Validates `work_key`: 1..=256 UTF-8 bytes, containing non-whitespace, zero ASCII control chars.
+pub fn validate_work_key(work_key: str) fails { RouteError } {
+    let bs: [u8] = work_key
+    if bs.len() == 0 || bs.len() > MAX_WORK_KEY_LEN {
+        fail RouteError.InvalidWorkKey("work_key length must be 1..=256 bytes")
+    }
+    let has_non_ws: bool = false
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < 32u8 || b == 127u8 {
+            fail RouteError.InvalidWorkKey("work_key must not contain control characters")
+        }
+        if b != ' ' {
+            has_non_ws = true
+        }
+    }
+    if !has_non_ws {
+        fail RouteError.InvalidWorkKey("work_key must contain non-whitespace characters")
+    }
+}
+
+priv fn validate_positive_integer(key: str, val: std.json.Value) -> str fails { RouteError } {
+    let text: str = match val {
+        std.json.Value.Number { .. } => val.encode(),
+        _ => fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer" },
+    }
+    let bs: [u8] = text
+    if bs.len() == 0 || bs[0] == '0' {
+        fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer > 0" }
+    }
+    for i in 0..bs.len() {
+        if bs[i] < '0' || bs[i] > '9' {
+            fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer digits only" }
+        }
+    }
+    text
+}
+
+priv fn validate_safe_segment(key: str, val: std.json.Value) -> str fails { RouteError } {
+    let std.json.Value.Str { value: s } = val else {
+        fail RouteError.InvalidParameter { key: key.clone(), why: "expected string safe_segment" }
+    }
+    let bs: [u8] = s
+    if bs.len() == 0 || bs.len() > 256 || s == "." || s == ".." || s.contains("..") {
+        fail RouteError.InvalidParameter { key: key.clone(), why: "unsafe path segment" }
+    }
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '.' || b == '_' || b == '~'
+        if !ok {
+            fail RouteError.InvalidParameter { key: key.clone(), why: "disallowed character in safe_segment" }
+        }
+    }
+    s.clone()
+}
+
+priv fn validate_workflow_filename(key: str, val: std.json.Value) -> str fails { RouteError } {
+    let seg: str = validate_safe_segment(key, val)?
+    if !(seg.ends_with(".yml") || seg.ends_with(".yaml")) || seg.len() <= 4 {
+        fail RouteError.InvalidParameter { key: key.clone(), why: "workflow_filename must end with .yml or .yaml" }
+    }
+    seg
+}
+
+priv fn validate_path_param(key: str, val: std.json.Value, ty: bspent.config.target.ParamType) -> str fails { RouteError } {
+    match ty {
+        .PositiveInteger => validate_positive_integer(key, val)?,
+        .SafeSegment => validate_safe_segment(key, val)?,
+        .WorkflowFilename => validate_workflow_filename(key, val)?,
+        .NonEmpty => {
+            let std.json.Value.Str { value: s } = val else {
+                fail RouteError.InvalidParameter { key: key.clone(), why: "expected non-empty string" }
+            }
+            if s.len() == 0 {
+                fail RouteError.InvalidParameter { key: key.clone(), why: "expected non-empty string" }
+            }
+            s.clone()
+        },
+    }
+}
+
+priv fn validate_query_rule(key: str, val: std.json.Value, rule: bspent.config.target.QueryRule) -> str fails { RouteError } {
+    match rule {
+        .PositiveInteger => validate_positive_integer(key, val)?,
+        .SafeSegment => validate_safe_segment(key, val)?,
+        .Boolean => match val {
+            std.json.Value.Bool { value: b } => if b { "true" } else { "false" },
+            _ => fail RouteError.InvalidParameter { key: key.clone(), why: "expected boolean" },
+        },
+        .Enum(choices) => {
+            let std.json.Value.Str { value: s } = val else {
+                fail RouteError.InvalidParameter { key: key.clone(), why: "expected string enum value" }
+            }
+            let ok: bool = for c in choices {
+                if c == s { break true }
+            } else {
+                false
+            }
+            if !ok {
+                fail RouteError.InvalidParameter { key: key.clone(), why: "value not in allowed enum" }
+            }
+            s.clone()
+        },
+    }
+}
+
+priv fn find_path_param_type(list: [(str, bspent.config.target.ParamType)], key: str) -> Option<bspent.config.target.ParamType> {
+    for i in 0..list.len() {
+        if list[i].0 == key { return .Some(list[i].1) }
+    }
+    .None
+}
+
+priv fn find_query_rule(list: [(str, bspent.config.target.QueryRule)], key: str) -> Option<bspent.config.target.QueryRule> {
+    for i in 0..list.len() {
+        if list[i].0 == key { return .Some(list[i].1.clone()) }
+    }
+    .None
+}
+
+priv fn str_list_contains(list: [str], key: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == key { return true }
+    }
+    false
+}
+
+priv fn sort_pairs(mut pairs: Vec<(str, str)>) {
+    if pairs.len() > 1u64 {
+        std.sort.sort_by_key(mut pairs.items.slice_mut(0u64, pairs.len()), |p| p.0.clone())
+    }
+}
+
+/// Derives a brand-neutral deterministic `Idempotency-Key` bound to `(origin, route, work_key, revision)`.
+pub fn derive_idempotency_key(origin: str, route_name: str, work_key: str, revision: u32) -> str {
+    let digest: str = bspent.core.json_strict.sha256_hex_str(
+        "wf-idem-v1\n${origin}\n${route_name}\n${work_key}\n${revision}"
+    )
+    "wf-${digest[0..32]}"
+}
+
+/// Derives the `(header_name, idempotency_key)` pair for an authoritative revision without
+/// re-parsing caller parameters.
+pub fn derive_idempotency_header(
+    origin: str,
+    route: bspent.config.target.RouteConfig,
+    work_key: str,
+    revision: u32,
+) -> Option<(str, str)> {
+    match route.idempotency_key_header {
+        .Some(hname) => .Some((hname.clone(), derive_idempotency_key(origin, route.name, work_key, revision))),
+        .None => .None,
+    }
+}
+
+/// Projects an already-resolved `RouteConfig` without repeating linear route lookup or computing
+/// an unused provisional idempotency header when `derive_idem == false`.
+pub fn project_request_for_route(
+    origin: str,
+    route: bspent.config.target.RouteConfig,
+    work_key: Option<str>,
+    revision: u32,
+    params_json: str,
+    derive_idem: bool,
+) -> ProjectedRequest fails { RouteError } {
+    match route.kind {
+        .Mutation => {
+            let .Some(wk) = work_key else { fail .WorkKeyRequired }
+            validate_work_key(wk)?
+        },
+        .Read => {
+            if work_key is .Some(_) { fail .WorkKeyForbiddenOnRead }
+        },
+    }
+
+    let obj: std.json.Value = try {
+        bspent.core.json_strict.parse_strict_object(params_json)?
+    } catch {
+        e => fail RouteError.InvalidJson("${e}"),
+    }
+
+    let std.json.Value.Object { keys, values } = obj else {
+        fail RouteError.InvalidJson("params must be a JSON object")
+    }
+
+    for i in 0..keys.len() {
+        let k: str = keys[i]
+        let known: bool = (find_path_param_type(route.path_params.view_of(), k) is .Some(_))
+            || (find_query_rule(route.query_params.view_of(), k) is .Some(_))
+            || str_list_contains(route.body_allowed.view_of(), k)
+        if !known {
+            fail RouteError.UnknownParameter(k.clone())
+        }
+    }
+
+    let resolved_path: str = route.path.clone()
+    for i in 0..route.path_params.len() {
+        let pk: str = route.path_params[i].0
+        let pty: bspent.config.target.ParamType = route.path_params[i].1
+        let .Some(v) = obj.get_view(pk) else {
+            fail RouteError.MissingParameter(pk.clone())
+        }
+        let validated: str = validate_path_param(pk, v.to_owned(), pty)?
+        resolved_path = resolved_path.replace("{${pk}}", validated)
+    }
+
+    for req_q in route.query_required {
+        if obj.get_view(req_q) is .None {
+            fail RouteError.MissingParameter(req_q.clone())
+        }
+    }
+
+    let q_pairs: Vec<(str, str)> = []
+    for i in 0..route.static_query.len() {
+        q_pairs.push((route.static_query[i].0.clone(), route.static_query[i].1.clone()))
+    }
+    for i in 0..route.query_params.len() {
+        let qk: str = route.query_params[i].0
+        if obj.get_view(qk) is .Some(v) {
+            let validated: str = validate_query_rule(qk, v.to_owned(), route.query_params[i].1.clone())?
+            q_pairs.push((qk.clone(), validated))
+        }
+    }
+    sort_pairs(mut q_pairs)
+    let path_and_query: str = if q_pairs.len() == 0 {
+        resolved_path.clone()
+    } else {
+        let qs: str = bspent.core.redact.encode_form_pairs(q_pairs.view_of())
+        "${resolved_path}?${qs}"
+    }
+
+    for req_k in route.body_required {
+        if obj.get_view(req_k) is .None {
+            fail RouteError.MissingParameter(req_k.clone())
+        }
+    }
+
+    let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
+    let content_type: Option<str> = entity_plan.content_type()
+    let body_bytes: Vec<u8> = []
+    let canonical_body: str = ""
+
+    match entity_plan {
+        .NoBody => (),
+        .JsonEntity => {
+            let bkeys: Vec<str> = []
+            let bvals: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if str_list_contains(route.body_allowed.view_of(), keys[i]) {
+                    bkeys.push(keys[i].clone())
+                    bvals.push(values[i].clone())
+                }
+            }
+            canonical_body = bspent.core.json_strict.canonical_json_object(bkeys.view_of(), bvals.view_of())
+            let cb: [u8] = canonical_body
+            for i in 0..cb.len() { body_bytes.push(cb[i]) }
+        },
+        .FormUrlencodedEntity => {
+            let f_pairs: Vec<(str, str)> = []
+            for i in 0..keys.len() {
+                let k: str = keys[i]
+                if str_list_contains(route.body_allowed.view_of(), k) {
+                    if values[i].is_object() || values[i].is_array() {
+                        fail RouteError.NonScalarFormField(k.clone())
+                    }
+                    if bspent.core.json_strict.scalar_to_form_text(values[i]) is .Some(txt) {
+                        f_pairs.push((k.clone(), txt))
+                    }
+                }
+            }
+            sort_pairs(mut f_pairs)
+            canonical_body = bspent.core.redact.encode_form_pairs(f_pairs.view_of())
+            let cb: [u8] = canonical_body
+            for i in 0..cb.len() { body_bytes.push(cb[i]) }
+        },
+    }
+
+    let idem_hdr: Option<(str, str)> = if derive_idem {
+        match (route.idempotency_key_header, work_key) {
+            (.Some(hname), .Some(wk)) => .Some((hname.clone(), derive_idempotency_key(origin, route.name, wk, revision))),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+
+    let intent_digest: str = bspent.core.json_strict.sha256_hex_str(
+        "${route.name}\n${route.method}\n${path_and_query}\n${canonical_body}"
+    )
+
+    ProjectedRequest {
+        route_name: route.name.clone(),
+        kind: route.kind,
+        method: route.method.clone(),
+        resolved_path,
+        path_and_query,
+        content_type,
+        body_bytes,
+        canonical_body,
+        idempotency_header: idem_hdr,
+        intent_digest,
+    }
+}
+
+/// Offline request projection (`preview` & tests): looks up `route_name` and computes full
+/// projection including `Idempotency-Key` for `revision`.
+pub fn project_request(
+    cfg: bspent.config.target.TargetConfig,
+    route_name: str,
+    work_key: Option<str>,
+    revision: u32,
+    params_json: str,
+) -> ProjectedRequest fails { RouteError } {
+    let .Some(route) = cfg.find_route(route_name) else {
+        fail RouteError.UnknownRoute(route_name.clone())
+    }
+    project_request_for_route(cfg.origin.raw, route, work_key, revision, params_json, true)?
+}
+
+/// Offline dry-run preview projection (`preview <route>`): zero credentials, SQLite, or network.
+pub fn project_preview(
+    cfg: bspent.config.target.TargetConfig,
+    route_name: str,
+    params_json: str,
+) -> PreviewProjection fails { RouteError } {
+    let .Some(route) = cfg.find_route(route_name) else {
+        fail RouteError.UnknownRoute(route_name.clone())
+    }
+    let dummy_wk: Option<str> = match route.kind {
+        .Mutation => .Some("preview-key"),
+        .Read => .None,
+    }
+    let proj: ProjectedRequest = project_request(cfg, route_name, dummy_wk, 0u32, params_json)?
+    let url: str = "${cfg.effective_base_url()}${proj.path_and_query}"
+    let headers: Vec<(str, str)> = []
+    for i in 0..cfg.headers.len() {
+        headers.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
+    }
+    let has_cred: bool = !(cfg.auth.source is .None)
+    if has_cred {
+        match cfg.auth.scheme {
+            .Header => headers.push((cfg.auth.header_name.clone(), "${cfg.auth.header_prefix}<redacted>")),
+            .Basic => headers.push(("Authorization", "Basic <redacted>")),
+            .QueryParam => {
+                if cfg.auth.query_param_name is .Some(qn) {
+                    let sep: str = if proj.path_and_query.contains("?") { "&" } else { "?" }
+                    url = "${url}${sep}${qn}=<redacted>"
+                }
+            },
+        }
+    }
+    if route.kind is .Mutation {
+        if proj.content_type is .Some(ct) {
+            headers.push(("Content-Type", ct))
+        }
+    }
+    if route.idempotency_key_header is .Some(ih) {
+        headers.push((ih, "<derived-at-dispatch>"))
+    }
+    if route.lookup is .Some(lk) {
+        headers.push((lk.correlation_header, "<attempt-ref-at-dispatch>"))
+    }
+    let body_text: Option<str> = match route.body_encoding {
+        .None => .None,
+        .Json | .FormUrlencoded => .Some(proj.canonical_body),
+    }
+    let tp = cfg.credential_transport_projection()
+    PreviewProjection {
+        route_name: route.name.clone(),
+        method: proj.method,
+        url,
+        headers,
+        body_encoding: route.body_encoding,
+        body_text,
+        credential_transport_note: tp.credential_transport_note,
+    }
+}
+
+/// Resolves a route's frozen positive-lookup path and query against `attempt_ref`.
+pub fn resolve_lookup_target(
+    lookup: bspent.config.target.PositiveLookupConfig,
+    attempt_ref: str,
+) -> str fails { RouteError } {
+    let bs: [u8] = attempt_ref
+    if bs.len() == 0 {
+        fail RouteError.InvalidParameter { key: "attempt_ref", why: "empty attempt_ref" }
+    }
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.'
+        if !ok {
+            fail RouteError.InvalidParameter { key: "attempt_ref", why: "invalid attempt_ref character" }
+        }
+    }
+    let target: str = lookup.path.replace("{attempt_ref}", attempt_ref)
+    if lookup.query.len() == 0 {
+        return target
+    }
+    let q_pairs: Vec<(str, str)> = []
+    for i in 0..lookup.query.len() {
+        let k: str = lookup.query[i].0.clone()
+        let raw_v: str = lookup.query[i].1
+        let v: str = if raw_v == "{attempt_ref}" {
+            attempt_ref.clone()
+        } else if raw_v.contains("{") || raw_v.contains("}") {
+            fail RouteError.InvalidParameter { key: k, why: "invalid placeholder in lookup.query" }
+        } else {
+            raw_v.clone()
+        }
+        q_pairs.push((k, v))
+    }
+    sort_pairs(mut q_pairs)
+    let qs: str = bspent.core.redact.encode_form_pairs(q_pairs.view_of())
+    "${target}?${qs}"
+}
+
+/// Validates a strictly blind positive-only lookup HTTP response: requires HTTP 200 strict JSON,
+/// exact `match_attempt_ref_pointer` match, non-null `acceptance_id_pointer`, and optional receipt.
+/// Any mismatch, 404, null, duplicate key, or malformed JSON fails (inconclusive — never proves non-execution).
+pub fn validate_lookup_response(
+    lookup: bspent.config.target.PositiveLookupConfig,
+    expected_attempt_ref: str,
+    status: u16,
+    body: [u8],
+) -> LookupMatch fails { ResponseCheckError } {
+    if status != 200u16 {
+        fail ResponseCheckError.UnexpectedStatus { status }
+    }
+    let txt: str = try { std.text.from_utf8_slice(body)? } catch {
+        _ => fail ResponseCheckError.InvalidJson("lookup body is not valid UTF-8"),
+    }
+    let doc: std.json.Value = try { bspent.core.json_strict.parse_strict(txt)? } catch {
+        e => fail ResponseCheckError.InvalidJson("${e}"),
+    }
+    let matched_opt: Option<std.json.Value> = try {
+        bspent.core.json_strict.pointer_get(doc, lookup.match_attempt_ref_pointer)?
+    } catch {
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.match_attempt_ref_pointer.clone() },
+    }
+    let .Some(matched_val) = matched_opt else {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.match_attempt_ref_pointer.clone() }
+    }
+    let matched_str: str = match matched_val {
+        std.json.Value.Str { value: s } => s,
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.match_attempt_ref_pointer.clone() },
+    }
+    if matched_str != expected_attempt_ref {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.match_attempt_ref_pointer.clone() }
+    }
+
+    let acc_opt: Option<std.json.Value> = try {
+        bspent.core.json_strict.pointer_get(doc, lookup.acceptance_id_pointer)?
+    } catch {
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() },
+    }
+    let .Some(acc_val) = acc_opt else {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    }
+    if acc_val is std.json.Value.Null {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    }
+    let acc_raw: str = match acc_val {
+        std.json.Value.Str { value: s } => s.trim(),
+        std.json.Value.Number { .. } => bspent.core.json_strict.canonical_json(acc_val),
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() },
+    }
+    if acc_raw.len() == 0 || acc_raw.len() > 512 || acc_raw.starts_with("operator-attestation:") {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    }
+    let acc_bytes: [u8] = acc_raw
+    for i in 0..acc_bytes.len() {
+        let b: u8 = acc_bytes[i]
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+        }
+    }
+    let acc_fp: u64 = bspent.core.redact.canonical_acceptance_id_fp(acc_raw)
+
+    let (rec_json, rec_fp): (Option<str>, Option<u64>) = match lookup.receipt_pointer {
+        .None => (.None, .None),
+        .Some(rp) => {
+            let r_opt: Option<std.json.Value> = try {
+                bspent.core.json_strict.pointer_get(doc, rp)?
+            } catch {
+                _ => fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() },
+            }
+            let .Some(rv) = r_opt else {
+                fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() }
+            }
+            if rv is std.json.Value.Null {
+                fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() }
+            }
+            (.Some(bspent.core.json_strict.canonical_json(rv)), .Some(bspent.core.json_strict.receipt_fingerprint_u64(rv)))
+        },
+    }
+
+    LookupMatch {
+        acceptance_id_raw: acc_raw,
+        acceptance_id_fp: acc_fp,
+        receipt_json: rec_json,
+        receipt_fp: rec_fp,
+    }
+}
+
+/// Single-pass strict response validation returning `(parsed_doc_opt, receipt_val_opt)` so reads
+/// enforce `route.receipt_pointer` identically to mutations without parsing JSON twice.
+pub fn validate_read_response(
+    route: bspent.config.target.RouteConfig,
+    status: u16,
+    body: [u8],
+) -> (Option<std.json.Value>, Option<std.json.Value>) fails { ResponseCheckError } {
+    let status_ok: bool = for sc in route.success_statuses {
+        if sc == status { break true }
+    } else {
+        false
+    }
+    if !status_ok {
+        fail ResponseCheckError.UnexpectedStatus { status }
+    }
+    match route.response {
+        .Empty => {
+            if body.len() != 0 {
+                fail .UnexpectedNonEmptyBody
+            }
+            (.None, .None)
+        },
+        .Json => {
+            let txt: str = try { std.text.from_utf8_slice(body)? } catch {
+                _ => fail ResponseCheckError.InvalidJson("response body is not valid UTF-8"),
+            }
+            let doc: std.json.Value = try { bspent.core.json_strict.parse_strict(txt)? } catch {
+                e => fail ResponseCheckError.InvalidJson("${e}"),
+            }
+            for i in 0..route.assert_json.len() {
+                let ptr: str = route.assert_json[i].pointer
+                let exp: str = route.assert_json[i].expected_canonical
+                let got_opt: Option<std.json.Value> = try {
+                    bspent.core.json_strict.pointer_get(doc, ptr)?
+                } catch {
+                    _ => fail ResponseCheckError.AssertionFailed { pointer: ptr.clone() },
+                }
+                let .Some(got) = got_opt else {
+                    fail ResponseCheckError.AssertionFailed { pointer: ptr.clone() }
+                }
+                if bspent.core.json_strict.canonical_json(got) != exp {
+                    fail ResponseCheckError.AssertionFailed { pointer: ptr.clone() }
+                }
+            }
+            let receipt_val_opt: Option<std.json.Value> = match route.receipt_pointer {
+                .Some(rp) => {
+                    let r_opt: Option<std.json.Value> = try {
+                        bspent.core.json_strict.pointer_get(doc, rp)?
+                    } catch {
+                        _ => fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() },
+                    }
+                    let .Some(rv) = r_opt else {
+                        fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() }
+                    }
+                    .Some(rv)
+                },
+                .None => .None,
+            }
+            (.Some(doc), receipt_val_opt)
+        },
+    }
+}
+
+/// Validates an upstream HTTP response against a route's `success_statuses`, `response` kind,
+/// `assert_json` pointers, and optional `receipt_pointer`.
+pub fn validate_response(
+    route: bspent.config.target.RouteConfig,
+    status: u16,
+    body: [u8],
+) -> ValidatedResponse fails { ResponseCheckError } {
+    let (_, receipt_val_opt) = validate_read_response(route, status, body)?
+    match receipt_val_opt {
+        .Some(rv) => ValidatedResponse {
+            status,
+            receipt_json: .Some(bspent.core.json_strict.canonical_json(rv)),
+            receipt_fp: .Some(bspent.core.json_strict.receipt_fingerprint_u64(rv)),
+        },
+        .None => ValidatedResponse { status, receipt_json: .None, receipt_fp: .None },
+    }
+}
+
+pub const HISTORICAL_CONTRACT_VERSION: u32 = 1u32
+
+/// Decoded persisted historical lookup contract stored in `attempts.route_snapshot_json`.
+/// Ensures reconciliation and lookup budget calculations honor the contract active at admission
+/// rather than silently substituting later `target.toml` edits.
+@derive(Eq, Show)
+pub enum HistoricalLookupContract {
+    Configured(bspent.config.target.PositiveLookupConfig),
+    NoneAuthorized,
+    LegacyUnavailable,
+    Malformed(str),
+}
+
+priv fn push_json_escaped(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Encodes a compact, versioned, non-secret historical lookup contract JSON once at config parse.
+pub fn encode_historical_route_contract_parts(
+    route_name: str,
+    lookup: Option<bspent.config.target.PositiveLookupConfig>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"v\":1,\"route\":")
+    push_json_escaped(mut out, route_name)
+    out.push_str(",\"lookup\":")
+    match lookup {
+        .None => out.push_str("null"),
+        .Some(lk) => {
+            out.push_str("{\"path\":")
+            push_json_escaped(mut out, lk.path)
+            out.push_str(",\"query\":[")
+            for i in 0..lk.query.len() {
+                if i > 0 { out.push_byte(',') }
+                out.push_byte('[')
+                push_json_escaped(mut out, lk.query[i].0)
+                out.push_byte(',')
+                push_json_escaped(mut out, lk.query[i].1)
+                out.push_byte(']')
+            }
+            out.push_str("],\"correlation_header\":")
+            push_json_escaped(mut out, lk.correlation_header)
+            out.push_str(",\"match_attempt_ref_pointer\":")
+            push_json_escaped(mut out, lk.match_attempt_ref_pointer)
+            out.push_str(",\"acceptance_id_pointer\":")
+            push_json_escaped(mut out, lk.acceptance_id_pointer)
+            out.push_str(",\"receipt_pointer\":")
+            match lk.receipt_pointer {
+                .Some(rp) => push_json_escaped(mut out, rp),
+                .None => out.push_str("null"),
+            }
+            out.push_str(",\"max_lookups\":")
+            out.push_u64(lk.max_lookups.to_u64())
+            out.push_byte('}')
+        },
+    }
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"v\":1,\"route\":\"\",\"lookup\":null}" }
+}
+
+pub fn encode_historical_route_contract(route: bspent.config.target.RouteConfig) -> str {
+    if route.historical_contract_json.len() > 0 {
+        return route.historical_contract_json.clone()
+    }
+    encode_historical_route_contract_parts(route.name, route.lookup)
+}
+
+priv fn obj_req_str(obj: std.json.Value, key: str) -> Result<str, str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.to_owned() {
+            std.json.Value.Str { value: s } => .Ok(s),
+            _ => .Err("field '${key}' must be a string"),
+        },
+        .None => .Err("missing required field '${key}'"),
+    }
+}
+
+priv fn obj_opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    match obj.get_view(key) {
+        .None => .Ok(.None),
+        .Some(v) => match v.to_owned() {
+            std.json.Value.Null => .Ok(.None),
+            std.json.Value.Str { value: s } => .Ok(.Some(s)),
+            _ => .Err("field '${key}' must be string or null"),
+        },
+    }
+}
+
+priv fn obj_req_u32(obj: std.json.Value, key: str) -> Result<u32, str> {
+    match obj.get_view(key) {
+        .Some(v) => {
+            let owned = v.to_owned()
+            if !(owned is std.json.Value.Number { .. }) {
+                return .Err("field '${key}' must be an integer")
+            }
+            let raw: str = owned.encode()
+            let parsed: Option<u64> = try std.num.parse_u64(raw)
+            match parsed {
+                .Some(n) => {
+                    if n > std.u32.MAX.to_u64() {
+                        .Err("field '${key}' out of u32 range")
+                    } else {
+                        .Ok(n.to_u32())
+                    }
+                },
+                .None => .Err("field '${key}' must be a non-negative integer"),
+            }
+        },
+        .None => .Err("missing required field '${key}'"),
+    }
+}
+
+/// Strictly decodes and validates a persisted historical lookup contract from `route_snapshot_json`.
+/// Legacy `"{}"` placeholders return `.LegacyUnavailable` (never substituting live config!).
+pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
+    let trimmed: str = raw.trim()
+    if trimmed == "{}" {
+        return .LegacyUnavailable
+    }
+    let obj: std.json.Value = match try bspent.core.json_strict.parse_strict_object(trimmed) {
+        .Ok(v) => v,
+        .Err(e) => return .Malformed("invalid JSON: ${e}"),
+    }
+    let ver: u32 = match obj_req_u32(obj, "v") {
+        .Ok(v) => v,
+        .Err(e) => return .Malformed(e),
+    }
+    if ver != HISTORICAL_CONTRACT_VERSION {
+        return .Malformed("unsupported contract version ${ver}")
+    }
+    let .Some(lk_view) = obj.get_view("lookup") else {
+        return .Malformed("missing lookup field")
+    }
+    let lk_val: std.json.Value = lk_view.to_owned()
+    if lk_val is std.json.Value.Null {
+        return .NoneAuthorized
+    }
+    if !(lk_val is std.json.Value.Object { .. }) {
+        return .Malformed("lookup field must be object or null")
+    }
+    let path: str = match obj_req_str(lk_val, "path") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let corr: str = match obj_req_str(lk_val, "correlation_header") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let match_ptr: str = match obj_req_str(lk_val, "match_attempt_ref_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let acc_ptr: str = match obj_req_str(lk_val, "acceptance_id_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let rec_ptr: Option<str> = match obj_opt_str(lk_val, "receipt_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let max_lookups: u32 = match obj_req_u32(lk_val, "max_lookups") { .Ok(n) => n, .Err(e) => return .Malformed(e) }
+    let query: Vec<(str, str)> = []
+    if lk_val.get_view("query") is .Some(qv) {
+        match qv.to_owned() {
+            std.json.Value.List { items } => {
+                for i in 0..items.len() {
+                    match items[i] {
+                        std.json.Value.List { items: pair } if pair.len() == 2u64 => {
+                            match (pair[0], pair[1]) {
+                                (std.json.Value.Str { value: k }, std.json.Value.Str { value: v }) => query.push((k.clone(), v.clone())),
+                                _ => return .Malformed("query entry must be [string, string]"),
+                            }
+                        },
+                        _ => return .Malformed("query entry must be 2-element array"),
+                    }
+                }
+            },
+            _ => return .Malformed("query must be an array"),
+        }
+    }
+    let lk = bspent.config.target.PositiveLookupConfig {
+        path,
+        query,
+        correlation_header: corr,
+        match_attempt_ref_pointer: match_ptr,
+        acceptance_id_pointer: acc_ptr,
+        receipt_pointer: rec_ptr,
+        max_lookups,
+    }
+    if (try bspent.config.target.validate_positive_lookup_config("historical.lookup", lk)) is .Err(ce) {
+        return .Malformed("${ce}")
+    }
+    .Configured(lk)
+}

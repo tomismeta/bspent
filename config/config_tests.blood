@@ -1,0 +1,520 @@
+namespace bspent.config.tests
+
+priv const STRIPE_TOML: str = r#"
+schema = 1
+
+[target]
+origin = "https://api.stripe.com"
+identity_path = "/v1/account"
+identity_pointer = "/id"
+
+[target.auth]
+scheme = "basic"
+credential_file = "credential"
+rotation_mode = "pause"
+
+[target.headers]
+Accept = "application/json"
+User-Agent = "bspent"
+
+[routes.create_payment_intent]
+kind = "mutation"
+method = "POST"
+path = "/v1/payment_intents"
+body_encoding = "form_urlencoded"
+body_required = ["amount", "currency"]
+body_allowed = [
+    "amount",
+    "currency",
+    "customer",
+    "description",
+    "metadata[order_id]",
+]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "payment_intent" }
+receipt_pointer = "/id"
+work_key_guidance = "Authority-wide account + mode + order + payment generation"
+example = '{"amount":2500,"currency":"usd","metadata[order_id]":"order-42"}'
+
+[routes.get_payment_intent]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/v1/payment_intents/{payment_intent}"
+path_params = { payment_intent = "safe_segment" }
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "payment_intent" }
+example = '{"payment_intent":"pi_example"}'
+
+[routes.list_payment_intents]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/v1/payment_intents"
+success_statuses = [200]
+response = "json"
+assert_json = { "/object" = "list" }
+example = '{"limit":10}'
+
+[routes.list_payment_intents.query_params]
+limit = "positive_integer"
+customer = "safe_segment"
+starting_after = "safe_segment"
+"#
+
+priv const GITHUB_TOML: str = r#"
+schema = 1
+
+[target]
+origin = "https://api.github.com"
+traffic = "github"
+identity_path = "/user"
+identity_pointer = "/id"
+
+[target.auth]
+credential_file = "credential"
+
+[target.headers]
+Accept = "application/vnd.github+json"
+User-Agent = "bspent"
+X-GitHub-Api-Version = "2022-11-28"
+
+[routes.get_issue]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/repos/OWNER/REPO/issues/{number}"
+path_params = { number = "positive_integer" }
+success_statuses = [200]
+response = "json"
+example = '{"number":42}'
+
+[routes.create_issue]
+kind = "mutation"
+method = "POST"
+path = "/repos/OWNER/REPO/issues"
+body_required = ["title"]
+body_allowed = ["title", "body"]
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+example = '{"title":"Release checklist","body":"Created via bspent"}'
+
+[routes.merge_pr]
+kind = "mutation"
+method = "PUT"
+path = "/repos/OWNER/REPO/pulls/{number}/merge"
+path_params = { number = "positive_integer" }
+body_required = ["sha"]
+body_allowed = ["sha", "merge_method"]
+success_statuses = [200]
+response = "json"
+assert_json = { "/merged" = true }
+receipt_pointer = "/sha"
+example = '{"number":12,"sha":"0123456789abcdef0123456789abcdef01234567","merge_method":"squash"}'
+
+[routes.dispatch_workflow]
+kind = "mutation"
+method = "POST"
+path = "/repos/OWNER/REPO/actions/workflows/{workflow_file}/dispatches"
+path_params = { workflow_file = "workflow_filename" }
+body_required = ["ref"]
+body_allowed = ["ref", "inputs"]
+success_statuses = [204]
+response = "empty"
+example = '{"workflow_file":"release.yml","ref":"main"}'
+"#
+
+test "Stripe target.toml parses, projects form_urlencoded, rejects nested objects, and validates responses" {
+    let cfg = bspent.config.target.parse_target_toml(STRIPE_TOML)?
+    assert cfg.origin.host == "api.stripe.com"
+    assert cfg.origin.port == 443u16
+    assert cfg.auth.scheme is bspent.core.policy.AuthScheme.Basic
+    assert cfg.routes.len() == 3
+
+    let p1 = bspent.config.route.project_request(
+        cfg,
+        "create_payment_intent",
+        .Some("stripe:acct:test:order-42:g1"),
+        0u32,
+        "{\"amount\":2500,\"currency\":\"usd\",\"metadata[order_id]\":\"order-42\"}",
+    )?
+    let p2 = bspent.config.route.project_request(
+        cfg,
+        "create_payment_intent",
+        .Some("stripe:acct:test:order-42:g1"),
+        0u32,
+        "{\"metadata[order_id]\":\"order-42\",\"currency\":\"usd\",\"amount\":2500}",
+    )?
+    assert p1.content_type == .Some("application/x-www-form-urlencoded")
+    assert p1.canonical_body == "amount=2500&currency=usd&metadata%5Border_id%5D=order-42"
+    assert p1.intent_digest == p2.intent_digest
+    let .Some((ih_k, ih_v)) = p1.idempotency_header else { assert false; return }
+    assert ih_k == "Idempotency-Key"
+    assert ih_v.starts_with("wf-")
+
+    let p_diff = bspent.config.route.project_request(
+        cfg,
+        "create_payment_intent",
+        .Some("stripe:acct:test:order-42:g1"),
+        0u32,
+        "{\"amount\":9999,\"currency\":\"usd\"}",
+    )?
+    assert p_diff.intent_digest != p1.intent_digest
+
+    let bad_nested = try bspent.config.route.project_request(
+        cfg,
+        "create_payment_intent",
+        .Some("stripe:acct:test:order-42:g1"),
+        0u32,
+        "{\"amount\":2500,\"currency\":\"usd\",\"description\":{\"nested\":1}}",
+    )
+    assert bad_nested is Result.Err(bspent.config.route.RouteError.NonScalarFormField(_))
+
+    let bad_read_wk = try bspent.config.route.project_request(
+        cfg,
+        "list_payment_intents",
+        .Some("should-fail"),
+        0u32,
+        "{\"limit\":10}",
+    )
+    assert bad_read_wk is Result.Err(bspent.config.route.RouteError.WorkKeyForbiddenOnRead)
+
+    let ok_read = bspent.config.route.project_request(cfg, "list_payment_intents", .None, 0u32, "{\"limit\":10,\"customer\":\"cus_123\"}")?
+    assert ok_read.path_and_query == "/v1/payment_intents?customer=cus_123&limit=10"
+
+    let bad_path = try bspent.config.route.project_request(cfg, "get_payment_intent", .None, 0u32, "{\"payment_intent\":\"../secret\"}")
+    assert bad_path is Result.Err(bspent.config.route.RouteError.InvalidParameter { .. })
+
+    let .Some(route) = cfg.find_route("create_payment_intent") else { assert false; return }
+    let ok_body: [u8] = "{\"id\":\"pi_42\",\"object\":\"payment_intent\"}"
+    let vresp = bspent.config.route.validate_response(route, 200u16, ok_body)?
+    assert vresp.receipt_json == .Some("\"pi_42\"")
+    assert vresp.receipt_fp is .Some(_)
+
+    let bad_obj: [u8] = "{\"id\":\"pi_42\",\"object\":\"charge\"}"
+    assert (try bspent.config.route.validate_response(route, 200u16, bad_obj)) is Result.Err(bspent.config.route.ResponseCheckError.AssertionFailed { .. })
+
+    let prev = bspent.config.route.project_preview(cfg, "create_payment_intent", "{\"amount\":2500,\"currency\":\"usd\"}")?
+    assert prev.url == "https://api.stripe.com/v1/payment_intents"
+    assert prev.body_text == .Some("amount=2500&currency=usd")
+}
+
+test "GitHub target.toml parses workflow_filename, projects JSON/204, and enforces strict v0.2 config rules" {
+    let cfg = bspent.config.target.parse_target_toml(GITHUB_TOML)?
+    assert cfg.traffic is bspent.config.target.TrafficProfile.Github
+    assert cfg.routes.len() == 4
+    assert cfg.has_safe_probe_route()
+
+    let pr = bspent.config.route.project_request(
+        cfg,
+        "merge_pr",
+        .Some("gh:repo:merge:12"),
+        0u32,
+        "{\"number\":12,\"sha\":\"0123456789abcdef\",\"merge_method\":\"squash\"}",
+    )?
+    assert pr.resolved_path == "/repos/OWNER/REPO/pulls/12/merge"
+    assert pr.canonical_body == "{\"merge_method\":\"squash\",\"sha\":\"0123456789abcdef\"}"
+
+    let wf_proj = bspent.config.route.project_request(
+        cfg,
+        "dispatch_workflow",
+        .Some("gh:repo:wf:1"),
+        0u32,
+        "{\"workflow_file\":\"release.yml\",\"ref\":\"main\"}",
+    )?
+    assert wf_proj.resolved_path == "/repos/OWNER/REPO/actions/workflows/release.yml/dispatches"
+    assert (try bspent.config.route.project_request(
+        cfg,
+        "dispatch_workflow",
+        .Some("gh:repo:wf:2"),
+        0u32,
+        "{\"workflow_file\":\"bad.sh\",\"ref\":\"main\"}",
+    )) is Result.Err(bspent.config.route.RouteError.InvalidParameter { .. })
+
+    let .Some(wf) = cfg.find_route("dispatch_workflow") else { assert false; return }
+    let empty_ok = bspent.config.route.validate_response(wf, 204u16, [])?
+    assert empty_ok.receipt_json is .None
+    let non_empty: [u8] = "{}"
+    assert (try bspent.config.route.validate_response(wf, 204u16, non_empty)) is Result.Err(bspent.config.route.ResponseCheckError.UnexpectedNonEmptyBody)
+
+    assert (try bspent.config.target.parse_canonical_origin("http://api.example.com")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://user@api.example.com")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://api.example.com/v1")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    // Blood v0.0.22 RFC 9525 §6.1 alignment: reject ambiguous numeric IPv4 spellings offline!
+    assert (try bspent.config.target.parse_canonical_origin("https://0177.0.0.1")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://0x7f000001")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://2130706433")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://127.1")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://192.0.2.07")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://1.2.3.4.")) is Result.Err(bspent.config.target.ConfigError.InvalidOrigin(_))
+    assert (try bspent.config.target.parse_canonical_origin("https://1.2.3.4")) is Result.Ok(_)
+    assert (try bspent.config.target.parse_canonical_origin("https://[2001:db8::1]:8443")) is Result.Ok(_)
+
+    // Unknown field rejected (deny_unknown_fields)
+    let bad_unknown = r#"
+schema = 1
+[target]
+origin = "https://api.example.com"
+bogus_key = true
+[routes.ping]
+kind = "read"
+method = "GET"
+path = "/ping"
+success_statuses = [200]
+response = "json"
+"#
+    assert (try bspent.config.target.parse_target_toml(bad_unknown)) is Result.Err(bspent.config.target.ConfigError.UnknownField { .. })
+
+    // Auth header collision rejected case-insensitively
+    let bad_hdr_collide = r#"
+schema = 1
+[target]
+origin = "https://api.example.com"
+[target.auth]
+credential_file = "cred"
+[target.headers]
+authorization = "Bearer hardcoded"
+[routes.ping]
+kind = "read"
+method = "GET"
+path = "/ping"
+success_statuses = [200]
+response = "json"
+"#
+    assert (try bspent.config.target.parse_target_toml(bad_hdr_collide)) is Result.Err(bspent.config.target.ConfigError.InvalidHeader(_))
+}
+
+test "lookup correlation, typed query enum/boolean, static_query, query_required, and limits parse and validate" {
+    let raw = r#"
+schema = 1
+[target]
+origin = "https://api.example.com"
+operator_uid = 501
+loopback_relay = "http://127.0.0.1:18080"
+
+[target.limits]
+max_unresolved_attempts = 7
+max_attempts_per_work = 10
+max_revisions_per_work = 4
+max_local_aborts_per_revision = 2
+max_work_keys = 500
+min_free_disk_bytes = 1024
+min_spacing_ms = 50
+max_connections = 16
+max_frame_bytes = 65536
+request_timeout_ms = 5000
+shutdown_grace_ms = 4000
+
+[routes.fire]
+kind = "mutation"
+method = "POST"
+path = "/fire"
+body_encoding = "none"
+query_required = ["mode", "dry"]
+static_query = { api_version = "2026" }
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [201]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.fire.query_params]
+mode = { enum = ["fast", "safe"] }
+dry = "boolean"
+
+[routes.fire.lookup]
+path = "/lookup/{attempt_ref}"
+query = { include = "full", ref = "{attempt_ref}" }
+correlation_header = "X-Attempt-Ref"
+match_attempt_ref_pointer = "/attempt_ref"
+acceptance_id_pointer = "/acceptance_id"
+receipt_pointer = "/receipt"
+max_lookups = 4
+"#
+    let cfg = bspent.config.target.parse_target_toml(raw)?
+    assert cfg.operator_uid == .Some(501u32)
+    assert cfg.limits.max_unresolved_attempts == 7u32
+    assert cfg.limits.effective_shutdown_grace_ms() == 4000u64
+
+    let p = bspent.config.route.project_request(cfg, "fire", .Some("k1"), 0u32, "{\"mode\":\"fast\",\"dry\":true}")?
+    assert p.path_and_query == "/fire?api_version=2026&dry=true&mode=fast"
+    assert (try bspent.config.route.project_request(cfg, "fire", .Some("k1"), 0u32, "{\"mode\":\"invalid\",\"dry\":true}")) is Result.Err(bspent.config.route.RouteError.InvalidParameter { .. })
+    assert (try bspent.config.route.project_request(cfg, "fire", .Some("k1"), 0u32, "{\"mode\":\"fast\"}")) is Result.Err(bspent.config.route.RouteError.MissingParameter(_))
+
+    let .Some(r) = cfg.find_route("fire") else { assert false; return }
+    let .Some(lk) = r.lookup else { assert false; return }
+    let lk_target = bspent.config.route.resolve_lookup_target(lk, "att-42")?
+    assert lk_target == "/lookup/att-42?include=full&ref=att-42"
+
+    let ok_lk_body: [u8] = "{\"attempt_ref\":\"att-42\",\"acceptance_id\":\"acc-9\",\"receipt\":1001}"
+    let m = bspent.config.route.validate_lookup_response(lk, "att-42", 200u16, ok_lk_body)?
+    assert m.acceptance_id_raw == "acc-9"
+    assert m.receipt_json == .Some("1001")
+
+    // Wrong attempt_ref or 404 or null acceptance_id must fail (never prove non-execution)
+    let wrong_ref: [u8] = "{\"attempt_ref\":\"att-99\",\"acceptance_id\":\"acc-9\",\"receipt\":1001}"
+    assert (try bspent.config.route.validate_lookup_response(lk, "att-42", 200u16, wrong_ref)) is Result.Err(_)
+    assert (try bspent.config.route.validate_lookup_response(lk, "att-42", 404u16, ok_lk_body)) is Result.Err(_)
+    let null_acc: [u8] = "{\"attempt_ref\":\"att-42\",\"acceptance_id\":null,\"receipt\":1001}"
+    assert (try bspent.config.route.validate_lookup_response(lk, "att-42", 200u16, null_acc)) is Result.Err(_)
+}
+
+test "config: strict typed TOML fields reject wrong types and complete header collision matrix" {
+    // Wrong types on optional fields MUST fail with ConfigError instead of falling back to defaults!
+    let wrong_types: Vec<str> = [
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\noperator_uid = \"501\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\ntraffic = 123\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.limits]\nmax_connections = \"32\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nallow_query_secret = \"true\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.p]\nkind = \"read\"\nsafe_read = \"yes\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\nwork_key_guidance = 42\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\nexample = 99\n",
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/lk/{attempt_ref}\"\ncorrelation_header = \"X-Ref\"\nmatch_attempt_ref_pointer = \"/r\"\nacceptance_id_pointer = \"/a\"\nmax_lookups = \"3\"\n",
+    ]
+    for raw in wrong_types {
+        assert (try bspent.config.target.parse_target_toml(raw)) is Result.Err(bspent.config.target.ConfigError.InvalidSchema(_))
+    }
+
+    // Complete header collision matrix: duplicate target.headers, Content-Type on body routes,
+    // auth.header reserved, idempotency_key_header vs target.headers / Content-Type / lookup.correlation_header!
+    let bad_headers: Vec<str> = [
+        // Case-insensitive duplicate in target.headers
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nAccept = \"application/json\"\naccept = \"text/plain\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        // target.headers Content-Type on body-bearing route
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nContent-Type = \"application/json\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nbody_allowed = [\"x\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        // target.auth.header reserved transport header
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"cred\"\nheader = \"Content-Length\"\n[routes.p]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        // idempotency_key_header colliding with target.headers
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nIdempotency-Key = \"fixed\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nidempotency_key_header = \"idempotency-key\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+        // lookup.correlation_header colliding with idempotency_key_header
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nidempotency_key_header = \"X-Same\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/lk/{attempt_ref}\"\ncorrelation_header = \"x-same\"\nmatch_attempt_ref_pointer = \"/r\"\nacceptance_id_pointer = \"/a\"\n",
+        // lookup.correlation_header colliding with target.headers
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.headers]\nX-Ref = \"static\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.m.lookup]\npath = \"/lk/{attempt_ref}\"\ncorrelation_header = \"x-ref\"\nmatch_attempt_ref_pointer = \"/r\"\nacceptance_id_pointer = \"/a\"\n",
+        // idempotency_key_header = Content-Type on body-bearing route
+        "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.m]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/m\"\nidempotency_key_header = \"Content-Type\"\nsuccess_statuses = [200]\nresponse = \"json\"\n",
+    ]
+    for raw in bad_headers {
+        assert (try bspent.config.target.parse_target_toml(raw)) is Result.Err(bspent.config.target.ConfigError.InvalidHeader(_))
+    }
+}
+
+test "fuzz: route projection canonical intent equivalence & idempotency determinism" (seed: u64) {
+    let cfg = bspent.config.target.parse_target_toml(STRIPE_TOML)?
+    let amt: u64 = 100u64 + (seed % 99_999u64)
+    let oid: u64 = (seed / 7u64) % 10_000u64
+    let wk: str = "wk-fuzz-${seed}"
+    let j1: str = "{\"amount\":${amt},\"currency\":\"usd\",\"metadata[order_id]\":\"o-${oid}\"}"
+    let j2: str = "{\"metadata[order_id]\":\"o-${oid}\",\"currency\":\"usd\",\"amount\":${amt}}"
+    let p1 = bspent.config.route.project_request(cfg, "create_payment_intent", .Some(wk.clone()), 0u32, j1)?
+    let p2 = bspent.config.route.project_request(cfg, "create_payment_intent", .Some(wk.clone()), 0u32, j2)?
+    assert p1.canonical_body == p2.canonical_body
+    assert p1.intent_digest == p2.intent_digest
+    assert p1.idempotency_header == p2.idempotency_header
+    let p_rev1 = bspent.config.route.project_request(cfg, "create_payment_intent", .Some(wk), 1u32, j1)?
+    assert p_rev1.idempotency_header != p1.idempotency_header
+}
+
+test "config: single-pass validate_read_response enforces optional receipt_pointer on JSON read routes" {
+    let raw = r#"
+schema = 1
+[target]
+origin = "https://api.example.com"
+[routes.read_item]
+kind = "read"
+safe_read = true
+method = "GET"
+path = "/item"
+success_statuses = [200]
+response = "json"
+receipt_pointer = "/meta/id"
+"#
+    let cfg = bspent.config.target.parse_target_toml(raw)?
+    let .Some(r) = cfg.find_route("read_item") else { assert false; return }
+
+    // Present pointer succeeds in a single parse and returns both doc and resolved receipt value
+    let ok_b: [u8] = "{\"meta\":{\"id\":\"itm_1\"},\"ok\":true}"
+    let (doc_opt, rv_opt) = bspent.config.route.validate_read_response(r, 200u16, ok_b)?
+    assert doc_opt is .Some(_)
+    assert rv_opt is .Some(std.json.Value.Str { value: "itm_1" })
+
+    // Missing pointer fails MissingReceiptPointer
+    let miss_b: [u8] = "{\"ok\":true}"
+    assert (try bspent.config.route.validate_read_response(r, 200u16, miss_b)) is Result.Err(bspent.config.route.ResponseCheckError.MissingReceiptPointer { .. })
+
+    // Invalid traversal (indexing through a scalar) fails MissingReceiptPointer
+    let bad_b: [u8] = "{\"meta\":42}"
+    assert (try bspent.config.route.validate_read_response(r, 200u16, bad_b)) is Result.Err(bspent.config.route.ResponseCheckError.MissingReceiptPointer { .. })
+}
+
+test "config: historical lookup contract encode/decode roundtrip, legacy '{}' refusal & strict validation" {
+    let raw = r#"
+schema = 1
+[target]
+origin = "https://api.example.com"
+[routes.with_lk]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+success_statuses = [200]
+response = "json"
+[routes.with_lk.lookup]
+path = "/orders/{attempt_ref}"
+query = { expand = "receipt" }
+correlation_header = "X-Attempt-Ref"
+match_attempt_ref_pointer = "/attempt_ref"
+acceptance_id_pointer = "/id"
+receipt_pointer = "/receipt"
+max_lookups = 4
+
+[routes.no_lk]
+kind = "mutation"
+method = "POST"
+path = "/send"
+success_statuses = [200]
+response = "json"
+"#
+    let cfg = bspent.config.target.parse_target_toml(raw)?
+    let .Some(r_lk) = cfg.find_route("with_lk") else { assert false; return }
+    let .Some(r_no) = cfg.find_route("no_lk") else { assert false; return }
+
+    // Pre-encoded once at parse_target_toml and round-trips to identical PositiveLookupConfig!
+    assert r_lk.historical_contract_json.len() > 10u64
+    let enc_lk: str = bspent.config.route.encode_historical_route_contract(r_lk)
+    assert enc_lk == r_lk.historical_contract_json
+    match bspent.config.route.decode_historical_route_contract(enc_lk) {
+        .Configured(lk) => assert Option.Some(lk) == r_lk.lookup,
+        _ => assert false,
+    }
+
+    // Route without lookup encodes to lookup:null -> NoneAuthorized
+    let enc_no: str = bspent.config.route.encode_historical_route_contract(r_no)
+    assert bspent.config.route.decode_historical_route_contract(enc_no) is .NoneAuthorized
+
+    // Legacy placeholder '{}' returns LegacyUnavailable (never substituting live config!)
+    assert bspent.config.route.decode_historical_route_contract("{}") is .LegacyUnavailable
+    assert bspent.config.route.decode_historical_route_contract("  {}  ") is .LegacyUnavailable
+
+    // Malformed / invalid contracts are rejected fail-closed
+    let bad_contracts: [str] = [
+        "not json",
+        "{\"v\":2,\"route\":\"x\",\"lookup\":null}",
+        "{\"v\":1,\"route\":\"x\"}",
+        "{\"v\":1,\"route\":\"x\",\"lookup\":{\"path\":\"/no-placeholder\",\"query\":[],\"correlation_header\":\"X-Ref\",\"match_attempt_ref_pointer\":\"/a\",\"acceptance_id_pointer\":\"/b\",\"receipt_pointer\":null,\"max_lookups\":3}}",
+        "{\"v\":1,\"route\":\"x\",\"lookup\":{\"path\":\"/lk/{attempt_ref}\",\"query\":[],\"correlation_header\":\"Host\",\"match_attempt_ref_pointer\":\"/a\",\"acceptance_id_pointer\":\"/b\",\"receipt_pointer\":null,\"max_lookups\":3}}",
+        "{\"v\":1,\"route\":\"x\",\"lookup\":{\"path\":\"/lk/{attempt_ref}\",\"query\":[],\"correlation_header\":\"X-Ref\",\"match_attempt_ref_pointer\":\"/a\",\"acceptance_id_pointer\":\"/b\",\"receipt_pointer\":null,\"max_lookups\":0}}",
+        "{\"v\":1,\"route\":\"x\",\"lookup\":{\"path\":\"/lk/{attempt_ref}\",\"query\":[],\"correlation_header\":\"X-Ref\",\"match_attempt_ref_pointer\":\"/a\",\"acceptance_id_pointer\":\"/b\",\"receipt_pointer\":null,\"max_lookups\":101}}",
+        "{\"v\":1,\"route\":\"x\",\"lookup\":{\"path\":\"/lk/{attempt_ref}\",\"query\":\"bad\",\"correlation_header\":\"X-Ref\",\"match_attempt_ref_pointer\":\"/a\",\"acceptance_id_pointer\":\"/b\",\"receipt_pointer\":null,\"max_lookups\":3}}",
+    ]
+    for bc in bad_contracts {
+        assert bspent.config.route.decode_historical_route_contract(bc) is .Malformed(_)
+    }
+
+    // project_request_for_route with derive_idem=false skips provisional idempotency key derivation
+    let p_no_idem = bspent.config.route.project_request_for_route(cfg.origin.raw, r_lk, .Some("wk-1"), 0u32, "{}", false)?
+    let p_with_idem = bspent.config.route.project_request_for_route(cfg.origin.raw, r_lk, .Some("wk-1"), 0u32, "{}", true)?
+    assert p_no_idem.idempotency_header is .None
+    assert p_no_idem.intent_digest == p_with_idem.intent_digest
+}

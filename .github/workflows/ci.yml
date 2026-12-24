@@ -1,0 +1,184 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 11 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: '0.0.22'
+  BLOOD_SHA256_LINUX_X64: 'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b'
+  BLOOD_SHA256_MACOS_ARM64: 'c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4'
+  BLOOD_TOOLCHAIN_AUTO: '0'
+
+jobs:
+  blood-linux:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install SHA-verified Blood 0.0.22
+        run: |
+          VER="$BLOOD_VERSION"
+          URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
+          curl -fsSL -o /tmp/blood.tar.gz "$URL"
+          echo "${BLOOD_SHA256_LINUX_X64}  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${VER}"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+
+      - name: Fetch locked packages, check, lint, and verify capability boundaries
+        run: |
+          blood pkg fetch
+          blood check --all-errors
+          blood lint core/ config/ runtime/ cli/
+          grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' core/package.blood
+          grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' config/package.blood
+          if grep -rn 'std\.Unsafe' core/ config/ runtime/ cli/; then
+            echo "ERROR: std.Unsafe found in workspace source" >&2
+            exit 1
+          fi
+          VER="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"/\1/p' runtime/version.blood | head -n 1)"
+          test -n "$VER"
+          for pkg in core/package.blood config/package.blood runtime/package.blood cli/package.blood; do
+            PVER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)"/\1/p' "$pkg" | head -n 1)"
+            if [ "$PVER" != "$VER" ]; then
+              echo "ERROR: version mismatch in $pkg ('$PVER' != '$VER')" >&2
+              exit 1
+            fi
+          done
+
+      - name: Run full uncached Blood test suite, fuzzing, and underflow guard
+        run: |
+          set -o pipefail
+          BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
+          grep -Fq "executed=54 passed=54 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          blood test -k "fuzz:" --seeds 0:250
+          blood test --guard=underflow
+
+      - name: Build release binary and verify minimal dynamic linkage
+        run: |
+          blood build bspent.cli.main --opt z --lto full -o ./bspent
+          ./bspent --version
+          ldd ./bspent
+          if ldd ./bspent | grep -Ei 'sqlite|ssl|crypto|curl'; then
+            echo "ERROR: unexpected external database/TLS/HTTP library linkage" >&2
+            exit 1
+          fi
+          rm -f ./bspent
+
+  blood-linux-sanitizers:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install SHA-verified Blood 0.0.22
+        run: |
+          VER="$BLOOD_VERSION"
+          URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
+          curl -fsSL -o /tmp/blood.tar.gz "$URL"
+          echo "${BLOOD_SHA256_LINUX_X64}  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${VER}"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+
+      - name: Run formal proof verification and ThreadSanitizer suites
+        run: |
+          blood pkg fetch
+          BLOOD_NO_VERDICT_CACHE=1 blood test -k "write_fence_spec"
+          blood test -k "transport: vectored" --tsan
+          blood test -k "clock & rate-limit:" --tsan
+          blood test -k "barrier-held" --tsan
+
+  blood-macos:
+    runs-on: macos-15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install SHA-verified Blood 0.0.22
+        run: |
+          VER="$BLOOD_VERSION"
+          URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-macos-arm64.tar.gz"
+          curl -fsSL -o /tmp/blood.tar.gz "$URL"
+          echo "${BLOOD_SHA256_MACOS_ARM64}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${VER}"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/pkgs
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+
+      - name: Check, lint, test, and build on macOS arm64
+        run: |
+          set -o pipefail
+          blood pkg fetch
+          blood check --all-errors
+          blood lint core/ config/ runtime/ cli/
+          BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test-macos.log
+          grep -Fq "executed=54 passed=54 failed=0 skipped=0 refused=0" /tmp/blood-test-macos.log
+          blood build bspent.cli.main --opt z --lto full -o ./bspent
+          ./bspent --version
+          test "$(lipo -archs ./bspent)" = "arm64"
+          otool -L ./bspent
+          if otool -L ./bspent | grep -Ei 'sqlite|ssl|crypto|homebrew|opt/homebrew'; then
+            echo "ERROR: unexpected non-system library linkage on macOS" >&2
+            exit 1
+          fi
+          rm -f ./bspent

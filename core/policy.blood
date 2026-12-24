@@ -1,0 +1,230 @@
+namespace bspent.core.policy
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum IpcCallKind {
+    ReadOnly,
+    AdminStateChange,
+    WriteSubmission,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum IpcPrefaceCode {
+    Ready,
+    ConnectionLimit,
+    ShuttingDown,
+    Unauthorized,
+    PeerAuthFailed,
+    InvalidOrMismatch,
+    TransportClosed,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum IpcPrefaceDecision {
+    ProceedToSubmit,
+    RetryableExit2,
+    RefusedExit3,
+}
+
+pub fn classify_preface_decision(code: IpcPrefaceCode) -> IpcPrefaceDecision {
+    match code {
+        IpcPrefaceCode.Ready => IpcPrefaceDecision.ProceedToSubmit,
+        IpcPrefaceCode.ConnectionLimit
+        | IpcPrefaceCode.ShuttingDown
+        | IpcPrefaceCode.TransportClosed => IpcPrefaceDecision.RetryableExit2,
+        IpcPrefaceCode.Unauthorized
+        | IpcPrefaceCode.PeerAuthFailed
+        | IpcPrefaceCode.InvalidOrMismatch => IpcPrefaceDecision.RefusedExit3,
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum PostSubmitOutcome {
+    RetryableExit2,
+    UncertainExit4,
+}
+
+pub fn classify_post_submit_loss(kind: IpcCallKind) -> PostSubmitOutcome {
+    match kind {
+        IpcCallKind.ReadOnly => PostSubmitOutcome.RetryableExit2,
+        IpcCallKind.AdminStateChange | IpcCallKind.WriteSubmission => PostSubmitOutcome.UncertainExit4,
+    }
+}
+
+pub fn drain_allows_new_admission(is_draining: bool) -> bool {
+    !is_draining
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum BodyEncoding {
+    Json,
+    None,
+    FormUrlencoded,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum RequestEntityPlan {
+    NoBody,
+    JsonEntity,
+    FormUrlencodedEntity,
+}
+
+pub fn RequestEntityPlan.content_type(p: RequestEntityPlan) -> Option<str> {
+    match p {
+        RequestEntityPlan.NoBody => .None,
+        RequestEntityPlan.JsonEntity => .Some("application/json"),
+        RequestEntityPlan.FormUrlencodedEntity => .Some("application/x-www-form-urlencoded"),
+    }
+}
+
+pub fn plan_mutation_entity(encoding: BodyEncoding) -> RequestEntityPlan {
+    match encoding {
+        BodyEncoding.None => RequestEntityPlan.NoBody,
+        BodyEncoding.Json => RequestEntityPlan.JsonEntity,
+        BodyEncoding.FormUrlencoded => RequestEntityPlan.FormUrlencodedEntity,
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum AuthScheme {
+    Header,
+    Basic,
+    QueryParam,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum AuthSelectionDecision {
+    Header,
+    Basic,
+    QueryParam,
+    Unauthenticated,
+    Rejected,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct AuthTransportInput {
+    pub scheme: AuthScheme,
+    pub has_credential_source: bool,
+    pub allow_query_secret: bool,
+    pub has_query_param_name: bool,
+    pub loopback_relay: bool,
+}
+
+pub fn select_auth_transport(input: AuthTransportInput) -> AuthSelectionDecision {
+    if input.loopback_relay {
+        if input.has_credential_source
+            || !(input.scheme is AuthScheme.Header)
+            || input.allow_query_secret
+            || input.has_query_param_name
+        {
+            return AuthSelectionDecision.Rejected
+        }
+        return AuthSelectionDecision.Unauthenticated
+    }
+    match input.scheme {
+        AuthScheme.Header => {
+            if input.allow_query_secret || input.has_query_param_name {
+                AuthSelectionDecision.Rejected
+            } else if input.has_credential_source {
+                AuthSelectionDecision.Header
+            } else {
+                AuthSelectionDecision.Unauthenticated
+            }
+        },
+        AuthScheme.Basic => {
+            if input.has_credential_source && !input.allow_query_secret && !input.has_query_param_name {
+                AuthSelectionDecision.Basic
+            } else {
+                AuthSelectionDecision.Rejected
+            }
+        },
+        AuthScheme.QueryParam => {
+            if input.has_credential_source && input.allow_query_secret && input.has_query_param_name {
+                AuthSelectionDecision.QueryParam
+            } else {
+                AuthSelectionDecision.Rejected
+            }
+        },
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum VerificationPurpose {
+    InitialBind,
+    Boot,
+    Rotation,
+    Resume,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum Lifecycle {
+    Unbound,
+    Paused,
+    Running,
+}
+
+pub fn Lifecycle.as_str(l: Lifecycle) -> str {
+    match l {
+        Lifecycle.Unbound => "unbound",
+        Lifecycle.Paused => "paused",
+        Lifecycle.Running => "running",
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ActivationCheckInput {
+    pub purpose: VerificationPurpose,
+    pub ticket_matches: bool,
+    pub epoch_matches: bool,
+    pub draining: bool,
+    pub storage_fault: bool,
+    pub authority_uuid_matches: bool,
+    pub origin_matches: bool,
+    pub principal_matches: bool,
+    pub prior_binding_matches: bool,
+    pub prior_credential_matches: bool,
+    pub candidate_generation_matches: bool,
+    pub file_stamp_matches: bool,
+    pub current_lifecycle: Lifecycle,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ActivationDecision {
+    ActivateKeepRunning,
+    ActivatePromoteRunning,
+    ActivateInitialPaused,
+    Discard,
+}
+
+pub fn evaluate_binding_activation(input: ActivationCheckInput) -> ActivationDecision {
+    if !input.ticket_matches
+        || !input.epoch_matches
+        || input.draining
+        || input.storage_fault
+        || !input.authority_uuid_matches
+        || !input.origin_matches
+        || !input.principal_matches
+        || !input.prior_binding_matches
+        || !input.prior_credential_matches
+        || !input.candidate_generation_matches
+        || !input.file_stamp_matches
+    {
+        return ActivationDecision.Discard
+    }
+    match input.purpose {
+        VerificationPurpose.Boot | VerificationPurpose.Rotation => {
+            if input.current_lifecycle is Lifecycle.Running {
+                ActivationDecision.ActivateKeepRunning
+            } else {
+                ActivationDecision.Discard
+            }
+        },
+        VerificationPurpose.Resume => ActivationDecision.ActivatePromoteRunning,
+        VerificationPurpose.InitialBind => {
+            if input.current_lifecycle is Lifecycle.Unbound {
+                ActivationDecision.ActivateInitialPaused
+            } else {
+                ActivationDecision.ActivateKeepRunning
+            }
+        },
+    }
+}

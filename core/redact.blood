@@ -1,0 +1,265 @@
+namespace bspent.core.redact
+
+pub const MIN_SECRET_LEN: u64 = 4
+pub const MAX_SECRET_LEN: u64 = 8192
+
+@derive(Eq, Show, Copy)
+pub enum SecretError {
+    TooShort,
+    TooLong,
+    ControlCharacter,
+    MultipleTrailingNewlines,
+    SecretEchoDetected,
+}
+
+/// Validates and trims at most one trailing LF or CRLF from raw credential bytes, rejecting
+/// control bytes (< 0x20 or 0x7F) and secrets shorter than 4 bytes or larger than 8 KiB.
+pub fn normalize_secret_bytes(raw: [u8]) -> Vec<u8> fails { SecretError } {
+    if raw.len() > MAX_SECRET_LEN {
+        fail .TooLong
+    }
+    let end: u64 = raw.len()
+    if end >= 2 && raw[end - 2] == '\r' && raw[end - 1] == '\n' {
+        end -= 2
+    } else if end >= 1 && raw[end - 1] == '\n' {
+        end -= 1
+    }
+    if end >= 1 && (raw[end - 1] == '\n' || raw[end - 1] == '\r') {
+        fail .MultipleTrailingNewlines
+    }
+    if end < MIN_SECRET_LEN {
+        fail .TooShort
+    }
+    let out: Vec<u8> = Vec.with_capacity(end)
+    for i in 0..end {
+        let b: u8 = raw[i]
+        if b < 32u8 || b == 127u8 {
+            fail .ControlCharacter
+        }
+        out.push(b)
+    }
+    out
+}
+
+/// Standard RFC 4648 Base64 encoder backed by Blood `std.enc`.
+pub fn base64_encode(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// RFC 3986 percent-encoding (uppercase hex) backed by Blood `std.enc`.
+pub fn percent_encode(bytes: [u8]) -> str {
+    let out: str = ""
+    std.enc.push_percent_bytes(mut out, bytes, .Component)
+    out
+}
+
+priv fn ascii_upper_hex(b: u8) -> u8 {
+    if b >= 'a' && b <= 'f' { b - 32u8 } else { b }
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` (RFC 3986 percent-encoded).
+pub fn encode_form_pairs(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        let kb: [u8] = pairs[i].0
+        let vb: [u8] = pairs[i].1
+        std.enc.push_percent_bytes(mut out, kb, .Component)
+        out.push("=")
+        std.enc.push_percent_bytes(mut out, vb, .Component)
+    }
+    out
+}
+
+priv fn contains_bytes(haystack: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || needle.len() > haystack.len() { return false }
+    std.bytes.find(haystack, 0u64, haystack.len(), needle) < haystack.len()
+}
+
+/// Zero-allocation percent-encoded substring search: compares `%XX` escape hex digits
+/// case-insensitively per escape (catching arbitrary mixed combinations like `AB%2fCD%2BEF`)
+/// while preserving exact case sensitivity for literal characters (`AB` != `ab`).
+priv fn contains_percent_ci(haystack: [u8], needle_upper: [u8]) -> bool {
+    let nlen: u64 = needle_upper.len()
+    if nlen == 0 || nlen > haystack.len() { return false }
+    let limit: u64 = haystack.len() - nlen
+    let start: u64 = 0
+    while start <= limit {
+        let j: u64 = 0
+        let ok: bool = true
+        while j < nlen {
+            if needle_upper[j] == '%' && j + 2 < nlen {
+                if haystack[start + j] != '%'
+                    || ascii_upper_hex(haystack[start + j + 1]) != needle_upper[j + 1]
+                    || ascii_upper_hex(haystack[start + j + 2]) != needle_upper[j + 2]
+                {
+                    ok = false
+                    break
+                }
+                j += 3
+            } else {
+                if haystack[start + j] != needle_upper[j] {
+                    ok = false
+                    break
+                }
+                j += 1
+            }
+        }
+        if ok { return true }
+        start += 1
+    }
+    false
+}
+
+priv fn match_precomputed_echo(
+    haystack: [u8],
+    secret: [u8],
+    scheme: bspent.core.policy.AuthScheme,
+    aux_encoded: [u8],
+    min_len: u64,
+) -> bool {
+    if haystack.len() < min_len { return false }
+    if contains_bytes(haystack, secret) { return true }
+    match scheme {
+        .Basic => {
+            if aux_encoded.len() > 0 && contains_bytes(haystack, aux_encoded) { return true }
+            if secret.len() > MIN_SECRET_LEN && secret[secret.len() - 1] == ':' {
+                let prefix: [u8] = secret[0..(secret.len() - 1)]
+                if contains_bytes(haystack, prefix) { return true }
+            }
+            false
+        },
+        .QueryParam => aux_encoded.len() > 0 && contains_percent_ci(haystack, aux_encoded),
+        .Header => false,
+    }
+}
+
+/// Checks whether `haystack` echoes a loaded secret in raw form, HTTP Basic base64 form, or
+/// URL percent-encoded form (handling independent per-escape mixed hex case).
+pub fn contains_secret_echo(
+    haystack: [u8],
+    secret: [u8],
+    scheme: bspent.core.policy.AuthScheme,
+) -> bool {
+    if secret.len() < MIN_SECRET_LEN { return false }
+    let min_basic: u64 = if (scheme is .Basic) && secret.len() > MIN_SECRET_LEN && secret[secret.len() - 1] == ':' {
+        secret.len() - 1
+    } else {
+        secret.len()
+    }
+    if haystack.len() < min_basic { return false }
+    if contains_bytes(haystack, secret) { return true }
+    match scheme {
+        .Basic => {
+            let b64: str = base64_encode(secret)
+            defer std.text.zeroize(mut b64)
+            let b64_bytes: [u8] = b64
+            if contains_bytes(haystack, b64_bytes) { return true }
+            if secret.len() > MIN_SECRET_LEN && secret[secret.len() - 1] == ':' {
+                let prefix: [u8] = secret[0..(secret.len() - 1)]
+                if contains_bytes(haystack, prefix) { return true }
+            }
+            false
+        },
+        .QueryParam => {
+            let enc_up: str = percent_encode(secret)
+            defer std.text.zeroize(mut enc_up)
+            let up_b: [u8] = enc_up
+            contains_percent_ci(haystack, up_b)
+        },
+        .Header => false,
+    }
+}
+
+priv fn walk_json_for_echo(
+    v: std.json.Value,
+    secret: [u8],
+    scheme: bspent.core.policy.AuthScheme,
+    aux_encoded: [u8],
+    min_len: u64,
+) -> bool {
+    match v {
+        std.json.Value.Str { value: s } => {
+            let sb: [u8] = s
+            match_precomputed_echo(sb, secret, scheme, aux_encoded, min_len)
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                if walk_json_for_echo(items[i], secret, scheme, aux_encoded, min_len) {
+                    return true
+                }
+            }
+            false
+        },
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let kb: [u8] = keys[i]
+                if match_precomputed_echo(kb, secret, scheme, aux_encoded, min_len) {
+                    return true
+                }
+                if walk_json_for_echo(values[i], secret, scheme, aux_encoded, min_len) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+/// Recursively inspects every decoded JSON string value and object key so Unicode `\uXXXX` or
+/// JSON-escaped echoes (including `"` and `\`) cannot evade raw wire-byte inspection.
+/// Precomputes any Base64 or percent-encoded secret needle ONCE per document and zeroizes it on exit.
+pub fn contains_secret_echo_in_json(
+    v: std.json.Value,
+    secret: [u8],
+    scheme: bspent.core.policy.AuthScheme,
+) -> bool {
+    if secret.len() < MIN_SECRET_LEN { return false }
+    let min_len: u64 = if (scheme is .Basic) && secret.len() > MIN_SECRET_LEN && secret[secret.len() - 1] == ':' {
+        secret.len() - 1
+    } else {
+        secret.len()
+    }
+    match scheme {
+        .Header => walk_json_for_echo(v, secret, scheme, b"", min_len),
+        .Basic => {
+            let b64: str = base64_encode(secret)
+            defer std.text.zeroize(mut b64)
+            let b64_b: [u8] = b64
+            let eff_min: u64 = if b64_b.len() < min_len { b64_b.len() } else { min_len }
+            walk_json_for_echo(v, secret, scheme, b64_b, eff_min)
+        },
+        .QueryParam => {
+            let enc_up: str = percent_encode(secret)
+            defer std.text.zeroize(mut enc_up)
+            let up_b: [u8] = enc_up
+            walk_json_for_echo(v, secret, scheme, up_b, min_len)
+        },
+    }
+}
+
+pub fn reject_secret_echo(
+    haystack: [u8],
+    secret: [u8],
+    scheme: bspent.core.policy.AuthScheme,
+) fails { SecretError } {
+    if contains_secret_echo(haystack, secret, scheme) {
+        fail .SecretEchoDetected
+    }
+}
+
+/// Canonicalizes an acceptance identifier string (`trim` + deterministic 64-bit hash) so operator
+/// `--acceptance-id` and lookup acceptance IDs share one canonical representation.
+pub fn canonical_acceptance_id_fp(raw: str) -> u64 {
+    let trimmed: str = raw.trim()
+    let tb: [u8] = trimmed
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    h.update(tb)
+    let digest: [u8; 32] = h.finish()
+    let acc: u64 = 0
+    for i in 0..8 {
+        acc = (acc << 8) | digest[i].to_u64()
+    }
+    acc
+}

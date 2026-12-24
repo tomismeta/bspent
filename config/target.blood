@@ -1,0 +1,1350 @@
+namespace bspent.config.target
+
+pub const DEFAULT_MAX_UNRESOLVED_ATTEMPTS: u32 = 5
+pub const DEFAULT_MAX_ATTEMPTS_PER_WORK: u32 = 8
+pub const DEFAULT_MAX_REVISIONS_PER_WORK: u32 = 3
+pub const DEFAULT_MAX_LOCAL_ABORTS_PER_REVISION: u32 = 3
+pub const DEFAULT_MAX_WORK_KEYS: u64 = 100_000
+pub const DEFAULT_MIN_FREE_DISK_BYTES: u64 = 16 * 1024 * 1024
+pub const DEFAULT_MIN_SPACING_MS: u64 = 0
+pub const DEFAULT_MAX_CONNECTIONS: u64 = 32
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 256 * 1024
+pub const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000
+pub const DEFAULT_MAX_LOOKUPS: u32 = 3
+
+@derive(Eq, Show)
+pub enum ConfigError {
+    TomlParse(str),
+    InvalidSchema(str),
+    InvalidOrigin(str),
+    InvalidAuth(str),
+    InvalidLimits(str),
+    InvalidRoute(str),
+    InvalidHeader(str),
+    UnknownField { section: str, field: str },
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum TrafficProfile {
+    Generic,
+    Github,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum RotationMode {
+    Pause,
+    VerifyOnChange,
+}
+
+@derive(Eq, Show)
+pub enum CredentialSource {
+    None,
+    File(str),
+    Systemd(str),
+}
+
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub scheme: bspent.core.policy.AuthScheme,
+    pub source: CredentialSource,
+    pub header_name: str,
+    pub header_prefix: str,
+    pub allow_query_secret: bool,
+    pub query_param_name: Option<str>,
+    pub rotation_mode: RotationMode,
+}
+
+@derive(Eq, Show)
+pub struct TargetLimits {
+    pub max_unresolved_attempts: u32 = DEFAULT_MAX_UNRESOLVED_ATTEMPTS,
+    pub max_attempts_per_work: u32 = DEFAULT_MAX_ATTEMPTS_PER_WORK,
+    pub max_revisions_per_work: u32 = DEFAULT_MAX_REVISIONS_PER_WORK,
+    pub max_local_aborts_per_revision: u32 = DEFAULT_MAX_LOCAL_ABORTS_PER_REVISION,
+    pub max_work_keys: u64 = DEFAULT_MAX_WORK_KEYS,
+    pub min_free_disk_bytes: u64 = DEFAULT_MIN_FREE_DISK_BYTES,
+    pub min_spacing_ms: u64 = DEFAULT_MIN_SPACING_MS,
+    pub max_connections: u64 = DEFAULT_MAX_CONNECTIONS,
+    pub max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES,
+    pub request_timeout_ms: u64 = DEFAULT_REQUEST_TIMEOUT_MS,
+    pub shutdown_grace_ms: Option<u64> = .None,
+}
+
+pub fn TargetLimits.effective_shutdown_grace_ms(l: TargetLimits) -> u64 {
+    match l.shutdown_grace_ms {
+        .Some(v) => v,
+        .None => {
+            let plus: u64 = if l.request_timeout_ms > std.u64.MAX - 2_000 { std.u64.MAX } else { l.request_timeout_ms + 2_000 }
+            if plus > 25_000 { 25_000 } else { plus }
+        },
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum RouteKind {
+    Read,
+    Mutation,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum ParamType {
+    SafeSegment,
+    PositiveInteger,
+    WorkflowFilename,
+    NonEmpty,
+}
+
+@derive(Eq, Show)
+pub enum QueryRule {
+    PositiveInteger,
+    SafeSegment,
+    Boolean,
+    Enum(Vec<str>),
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum ResponseKind {
+    Json,
+    Empty,
+}
+
+@derive(Eq, Show)
+pub struct JsonAssertion {
+    pub pointer: str,
+    pub expected_canonical: str,
+}
+
+@derive(Eq, Show)
+pub struct PositiveLookupConfig {
+    pub path: str,
+    pub query: Vec<(str, str)>,
+    pub correlation_header: str,
+    pub match_attempt_ref_pointer: str,
+    pub acceptance_id_pointer: str,
+    pub receipt_pointer: Option<str>,
+    pub max_lookups: u32,
+}
+
+@derive(Eq, Show)
+pub struct RouteConfig {
+    pub name: str,
+    pub kind: RouteKind,
+    pub safe_read: bool,
+    pub method: str,
+    pub path: str,
+    pub path_params: Vec<(str, ParamType)>,
+    pub query_params: Vec<(str, QueryRule)>,
+    pub query_required: Vec<str>,
+    pub static_query: Vec<(str, str)>,
+    pub body_encoding: bspent.core.policy.BodyEncoding,
+    pub body_required: Vec<str>,
+    pub body_allowed: Vec<str>,
+    pub idempotency_key_header: Option<str>,
+    pub success_statuses: Vec<u16>,
+    pub response: ResponseKind,
+    pub assert_json: Vec<JsonAssertion>,
+    pub receipt_pointer: Option<str>,
+    pub lookup: Option<PositiveLookupConfig>,
+    pub historical_contract_json: str = "",
+    pub work_key_guidance: Option<str>,
+    pub example: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ParsedOrigin {
+    pub raw: str,
+    pub host: str,
+    pub port: u16,
+    pub host_header: str,
+}
+
+@derive(Eq, Show)
+pub struct CredentialTransportProjection {
+    pub credential_source: str,
+    pub credential_transport: str,
+    pub rotation_mode: str,
+    pub credential_transport_note: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct TargetConfig {
+    pub schema: u32,
+    pub origin: ParsedOrigin,
+    pub loopback_relay: Option<str>,
+    pub operator_uid: Option<u32>,
+    pub traffic: TrafficProfile,
+    pub identity_path: Option<str>,
+    pub identity_pointer: Option<str>,
+    pub auth: AuthConfig,
+    pub limits: TargetLimits,
+    pub headers: Vec<(str, str)>,
+    pub routes: Vec<RouteConfig>,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn table_lookup_raw(tbl: toml.Value, key: str) -> Option<toml.Value> {
+    let toml.Value.Table { entries } = tbl else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn opt_str_field(section: str, tbl: toml.Value, key: str) -> Option<str> fails { ConfigError } {
+    match table_lookup_raw(tbl, key) {
+        .None => .None,
+        .Some(toml.Value.Str { v }) => .Some(v),
+        .Some(_) => fail ConfigError.InvalidSchema("${section}.${key} must be a string"),
+    }
+}
+
+priv fn req_str_field(section: str, tbl: toml.Value, key: str) -> str fails { ConfigError } {
+    match opt_str_field(section, tbl, key)? {
+        .Some(s) => s,
+        .None => fail ConfigError.InvalidSchema("${section} missing required string '${key}'"),
+    }
+}
+
+priv fn opt_int_field(section: str, tbl: toml.Value, key: str) -> Option<i64> fails { ConfigError } {
+    match table_lookup_raw(tbl, key) {
+        .None => .None,
+        .Some(toml.Value.Int { v }) => .Some(v),
+        .Some(_) => fail ConfigError.InvalidSchema("${section}.${key} must be an integer"),
+    }
+}
+
+priv fn opt_bool_field(section: str, tbl: toml.Value, key: str) -> Option<bool> fails { ConfigError } {
+    match table_lookup_raw(tbl, key) {
+        .None => .None,
+        .Some(toml.Value.Bool { v }) => .Some(v),
+        .Some(_) => fail ConfigError.InvalidSchema("${section}.${key} must be a boolean"),
+    }
+}
+
+priv fn opt_table_field(section: str, tbl: toml.Value, key: str) -> Option<toml.Value> fails { ConfigError } {
+    match table_lookup_raw(tbl, key) {
+        .None => .None,
+        .Some(v) => {
+            if !(v is toml.Value.Table { .. }) {
+                fail ConfigError.InvalidSchema("${section}.${key} must be a table")
+            }
+            .Some(v)
+        },
+    }
+}
+
+priv fn opt_array_field(section: str, tbl: toml.Value, key: str) -> Option<Vec<toml.Value>> fails { ConfigError } {
+    match table_lookup_raw(tbl, key) {
+        .None => .None,
+        .Some(toml.Value.Array { items }) => .Some(items),
+        .Some(_) => fail ConfigError.InvalidSchema("${section}.${key} must be an array"),
+    }
+}
+
+priv fn opt_bounded_u32(section: str, tbl: toml.Value, key: str, lo: i64, hi: i64, default: u32) -> u32 fails { ConfigError } {
+    match opt_int_field(section, tbl, key)? {
+        .None => default,
+        .Some(v) => {
+            if v < lo || v > hi {
+                fail ConfigError.InvalidLimits("${section}.${key} must be in ${lo}..=${hi}")
+            }
+            v.to_u32()
+        },
+    }
+}
+
+priv fn opt_bounded_u64(section: str, tbl: toml.Value, key: str, lo: i64, hi: i64, default: u64) -> u64 fails { ConfigError } {
+    match opt_int_field(section, tbl, key)? {
+        .None => default,
+        .Some(v) => {
+            if v < lo || v > hi {
+                fail ConfigError.InvalidLimits("${section}.${key} must be in ${lo}..=${hi}")
+            }
+            v.to_u64()
+        },
+    }
+}
+
+priv fn is_reserved_transport_header(low: str) -> bool {
+    low == "host"
+        || low == "content-length"
+        || low == "transfer-encoding"
+        || low == "connection"
+        || low == "accept-encoding"
+}
+
+priv fn check_allowed_keys(section: str, tbl: toml.Value, allowed: [str]) fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError.InvalidSchema("section '${section}' must be a table")
+    }
+    for i in 0..entries.len() {
+        let k: str = entries[i].key
+        let ok: bool = for a in allowed {
+            if a == k { break true }
+        } else {
+            false
+        }
+        if !ok {
+            fail ConfigError.UnknownField { section: section.clone(), field: k.clone() }
+        }
+    }
+}
+
+priv fn parse_u16_strict(s: str) -> Option<u16> {
+    let bs: [u8] = s
+    if bs.len() == 0 || bs.len() > 5 { return .None }
+    if bs.len() > 1 && bs[0] == '0' { return .None }
+    let acc: u64 = 0
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        acc = acc * 10 + (b - '0').to_u64()
+    }
+    if acc == 0 || acc > 65535 { return .None }
+    .Some(acc.to_u16())
+}
+
+priv fn is_ascii_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ipv4_numeric_component(comp: [u8]) -> bool {
+    if comp.len() == 0 { return false }
+    if comp.len() >= 2 && comp[0] == '0' && (comp[1] == 'x' || comp[1] == 'X') {
+        for i in 2..comp.len() {
+            if !is_ascii_hex_digit(comp[i]) { return false }
+        }
+        return true
+    }
+    for i in 0..comp.len() {
+        if comp[i] < '0' || comp[i] > '9' { return false }
+    }
+    true
+}
+
+priv fn is_strict_canonical_ipv4(host: [u8]) -> bool {
+    if host.len() == 0 || host[host.len() - 1] == '.' { return false }
+    let labels: u64 = 0
+    let at: u64 = 0
+    loop {
+        if at >= host.len() { break }
+        let end: u64 = for i in at..host.len() {
+            if host[i] == '.' { break i }
+        } else {
+            host.len()
+        }
+        let seg: [u8] = host[at..end]
+        if seg.len() == 0 || seg.len() > 3 { return false }
+        if seg.len() > 1 && seg[0] == '0' { return false }
+        let acc: u64 = 0
+        for i in 0..seg.len() {
+            if seg[i] < '0' || seg[i] > '9' { return false }
+            acc = acc * 10 + (seg[i] - '0').to_u64()
+        }
+        if acc > 255 { return false }
+        labels += 1
+        if end == host.len() { break }
+        at = end + 1
+    }
+    labels == 4
+}
+
+/// Matches Blood `v0.0.22` `tls.looks_like_ipv4` / RFC 9525 §6.1: detects ambiguous numeric IPv4
+/// spellings (1..=4 decimal/hex components, octal leading zeros, or all-digit final label) that
+/// must never be accepted as DNS names.
+priv fn is_ambiguous_numeric_ipv4_host(host: str) -> bool {
+    let bs: [u8] = host
+    if bs.len() == 0 || bs[0] == '[' { return false }
+    let trimmed: [u8] = if bs[bs.len() - 1] == '.' { bs[0..(bs.len() - 1)] } else { bs }
+    if trimmed.len() == 0 { return true }
+
+    let labels: u64 = 0
+    let all_ipv4_comp: bool = true
+    let last_all_digits: bool = false
+    let at: u64 = 0
+    loop {
+        if at >= trimmed.len() { break }
+        let end: u64 = for i in at..trimmed.len() {
+            if trimmed[i] == '.' { break i }
+        } else {
+            trimmed.len()
+        }
+        let seg: [u8] = trimmed[at..end]
+        if seg.len() == 0 { return true }
+        if !is_ipv4_numeric_component(seg) {
+            all_ipv4_comp = false
+        }
+        let seg_digits: bool = for i in 0..seg.len() {
+            if seg[i] < '0' || seg[i] > '9' { break false }
+        } else {
+            true
+        }
+        last_all_digits = seg_digits
+        labels += 1
+        if end == trimmed.len() { break }
+        at = end + 1
+    }
+    if (all_ipv4_comp && labels <= 4) || last_all_digits {
+        return !is_strict_canonical_ipv4(bs)
+    }
+    false
+}
+
+/// Parses canonical `https://host[:port]` with no userinfo, path, query, or fragment.
+pub fn parse_canonical_origin(raw: str) -> ParsedOrigin fails { ConfigError } {
+    if !raw.starts_with("https://") {
+        fail ConfigError.InvalidOrigin("origin must start with https://")
+    }
+    let rest: str = raw[8..raw.len()].clone()
+    if rest.len() == 0 {
+        fail ConfigError.InvalidOrigin("empty origin host")
+    }
+    let rb: [u8] = rest
+    for i in 0..rb.len() {
+        let b: u8 = rb[i]
+        if b == '/' || b == '?' || b == '#' || b == '@' || b <= 32u8 || b >= 127u8 {
+            fail ConfigError.InvalidOrigin("origin must be canonical https://host[:port] without userinfo, path, query, or fragment")
+        }
+    }
+    let colon_opt: Option<u64> = if rb[0] == '[' {
+        let close_opt: Option<u64> = for i in 1..rb.len() {
+            if rb[i] == ']' { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(close_i) = close_opt else { fail ConfigError.InvalidOrigin("unclosed IPv6 bracket in origin") }
+        if close_i + 1 == rb.len() {
+            .None
+        } else if rb[close_i + 1] == ':' {
+            .Some(close_i + 1)
+        } else {
+            fail ConfigError.InvalidOrigin("unexpected characters after IPv6 host")
+        }
+    } else {
+        for i in 0..rb.len() {
+            if rb[i] == ':' { break .Some(i) }
+        } else {
+            .None
+        }
+    }
+
+    let (host, port, host_header): (str, u16, str) = match colon_opt {
+        .None => (rest.clone(), 443u16, rest.clone()),
+        .Some(ci) => {
+            if ci == 0 || ci + 1 >= rest.len() {
+                fail ConfigError.InvalidOrigin("empty host or port in origin")
+            }
+            let h: str = rest[0..ci].clone()
+            let p_str: str = rest[(ci + 1)..rest.len()].clone()
+            let .Some(p) = parse_u16_strict(p_str) else {
+                fail ConfigError.InvalidOrigin("invalid port in origin")
+            }
+            let hh: str = if p == 443u16 { h.clone() } else { "${h}:${p}" }
+            (h, p, hh)
+        },
+    }
+    if is_ambiguous_numeric_ipv4_host(host) {
+        fail ConfigError.InvalidOrigin("origin host '${host}' is an ambiguous numeric IPv4 spelling; use a DNS name or canonical dotted-quad IPv4")
+    }
+    ParsedOrigin { raw: raw.clone(), host, port, host_header }
+}
+
+priv fn validate_loopback_relay(raw: str) fails { ConfigError } {
+    if !raw.starts_with("http://127.0.0.1:") && !raw.starts_with("http://[::1]:") {
+        fail ConfigError.InvalidOrigin("loopback_relay must be http://127.0.0.1:<port> or http://[::1]:<port>")
+    }
+    let prefix_len: u64 = if raw.starts_with("http://127.0.0.1:") { 17 } else { 13 }
+    let port_s: str = raw[prefix_len..raw.len()].clone()
+    if parse_u16_strict(port_s) is .None {
+        fail ConfigError.InvalidOrigin("loopback_relay requires a valid numeric port with no path")
+    }
+}
+
+priv fn validate_no_query_path(label: str, path: str) fails { ConfigError } {
+    if !path.starts_with("/") || path.contains("?") || path.contains("#") {
+        fail ConfigError.InvalidRoute("${label} must start with '/' and omit query/fragment")
+    }
+    let bs: [u8] = path
+    for i in 0..bs.len() {
+        if bs[i] <= 32u8 || bs[i] >= 127u8 {
+            fail ConfigError.InvalidRoute("${label} contains whitespace or control characters")
+        }
+    }
+}
+
+priv fn validate_header_name(label: str, name: str) fails { ConfigError } {
+    let bs: [u8] = name
+    if bs.len() == 0 {
+        fail ConfigError.InvalidHeader("${label} header name cannot be empty")
+    }
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        let ok: bool = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-' || b == '_'
+        if !ok {
+            fail ConfigError.InvalidHeader("${label} header name contains invalid character")
+        }
+    }
+}
+
+priv fn parse_path_param_type(s: str) -> ParamType fails { ConfigError } {
+    if s == "safe_segment" { return .SafeSegment }
+    if s == "positive_integer" { return .PositiveInteger }
+    if s == "workflow_filename" { return .WorkflowFilename }
+    if s == "nonempty" { return .NonEmpty }
+    fail ConfigError.InvalidRoute("unknown path_params type: ${s}")
+}
+
+priv fn parse_path_param_map(tbl: toml.Value) -> Vec<(str, ParamType)> fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError.InvalidRoute("path_params must be a table")
+    }
+    let out: Vec<(str, ParamType)> = []
+    for i in 0..entries.len() {
+        let toml.Value.Str { v: ty_str } = entries[i].value else {
+            fail ConfigError.InvalidRoute("path_params type must be a string")
+        }
+        out.push((entries[i].key.clone(), parse_path_param_type(ty_str)?))
+    }
+    out
+}
+
+priv fn parse_query_rule_map(tbl: toml.Value) -> Vec<(str, QueryRule)> fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError.InvalidRoute("query_params must be a table")
+    }
+    let out: Vec<(str, QueryRule)> = []
+    for i in 0..entries.len() {
+        let k: str = entries[i].key.clone()
+        match entries[i].value {
+            toml.Value.Str { v: s } => {
+                if s == "positive_integer" {
+                    out.push((k, .PositiveInteger))
+                } else if s == "safe_segment" {
+                    out.push((k, .SafeSegment))
+                } else if s == "boolean" {
+                    out.push((k, .Boolean))
+                } else {
+                    fail ConfigError.InvalidRoute("unknown query_params type: ${s}")
+                }
+            },
+            toml.Value.Table { .. } => {
+                let qsec: str = "query_params.${k}"
+                check_allowed_keys(qsec, entries[i].value, ["enum"])?
+                let .Some(arr) = opt_array_field(qsec, entries[i].value, "enum")? else {
+                    fail ConfigError.InvalidRoute("${qsec} table must define enum = [...]")
+                }
+                let choices: Vec<str> = parse_str_array(arr)?
+                if choices.len() == 0 {
+                    fail ConfigError.InvalidRoute("${qsec} enum choices cannot be empty")
+                }
+                out.push((k, .Enum(choices)))
+            },
+            _ => fail ConfigError.InvalidRoute("query_params.${k} must be a type string or { enum = [...] }"),
+        }
+    }
+    out
+}
+
+priv fn parse_str_array(arr: Vec<toml.Value>) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    for i in 0..arr.len() {
+        let toml.Value.Str { v: s } = arr[i] else {
+            fail ConfigError.InvalidRoute("expected array of strings")
+        }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn parse_str_map(section: str, tbl: toml.Value) -> Vec<(str, str)> fails { ConfigError } {
+    let toml.Value.Table { entries } = tbl else {
+        fail ConfigError.InvalidRoute("${section} must be a table")
+    }
+    let out: Vec<(str, str)> = []
+    for i in 0..entries.len() {
+        let toml.Value.Str { v: s } = entries[i].value else {
+            fail ConfigError.InvalidRoute("${section} values must be strings")
+        }
+        out.push((entries[i].key.clone(), s.clone()))
+    }
+    out
+}
+
+priv fn toml_val_to_canonical_json(v: toml.Value) -> str fails { ConfigError } {
+    match v {
+        toml.Value.Str { v: s } => std.json.Value.Str { value: s.clone() }.encode(),
+        toml.Value.Bool { v: b } => if b { "true" } else { "false" },
+        toml.Value.Int { v: n } => "${n}",
+        _ => fail ConfigError.InvalidRoute("assert_json expects string, bool, or integer literal"),
+    }
+}
+
+priv fn validate_basename(name: str) fails { ConfigError } {
+    if name.len() == 0 || name == "." || name == ".." {
+        fail ConfigError.InvalidAuth("credential basename must be a non-empty relative filename")
+    }
+    let bs: [u8] = name
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b == '/' || b == '\\' || b == 0u8 {
+            fail ConfigError.InvalidAuth("credential basename must not contain path separators or NUL")
+        }
+    }
+}
+
+/// Shared canonical validation for both live `target.toml` lookup declarations and persisted
+/// historical lookup contracts.
+pub fn validate_positive_lookup_config(sec: str, lk: PositiveLookupConfig) fails { ConfigError } {
+    validate_no_query_path("${sec}.path", lk.path)?
+    for i in 0..lk.query.len() {
+        let k: str = lk.query[i].0
+        if k.len() == 0 {
+            fail ConfigError.InvalidRoute("${sec}.query key cannot be empty")
+        }
+        let kb: [u8] = k
+        for j in 0..kb.len() {
+            if kb[j] <= 32u8 || kb[j] >= 127u8 {
+                fail ConfigError.InvalidRoute("${sec}.query key contains invalid character")
+            }
+        }
+    }
+    validate_header_name("lookup.correlation_header", lk.correlation_header)?
+    if is_reserved_transport_header(ascii_lower(lk.correlation_header)) {
+        fail ConfigError.InvalidHeader("${sec}.correlation_header cannot use reserved transport header '${lk.correlation_header}'")
+    }
+    if !lk.match_attempt_ref_pointer.starts_with("/") {
+        fail ConfigError.InvalidRoute("${sec}.match_attempt_ref_pointer must start with '/'")
+    }
+    if !lk.acceptance_id_pointer.starts_with("/") {
+        fail ConfigError.InvalidRoute("${sec}.acceptance_id_pointer must start with '/'")
+    }
+    if lk.receipt_pointer is .Some(rp) {
+        if !rp.starts_with("/") {
+            fail ConfigError.InvalidRoute("${sec}.receipt_pointer must start with '/'")
+        }
+    }
+    if lk.max_lookups < 1u32 || lk.max_lookups > 100u32 {
+        fail ConfigError.InvalidLimits("${sec}.max_lookups must be in 1..=100")
+    }
+    let has_placeholder: bool = lk.path.contains("{attempt_ref}") || (for i in 0..lk.query.len() {
+        if lk.query[i].1 == "{attempt_ref}" { break true }
+    } else {
+        false
+    })
+    if !has_placeholder {
+        fail ConfigError.InvalidRoute("${sec} must reference {attempt_ref} in path or query")
+    }
+}
+
+priv fn parse_lookup(route_name: str, val: toml.Value) -> PositiveLookupConfig fails { ConfigError } {
+    let sec: str = "routes.${route_name}.lookup"
+    check_allowed_keys(sec, val, [
+        "path",
+        "query",
+        "correlation_header",
+        "match_attempt_ref_pointer",
+        "acceptance_id_pointer",
+        "receipt_pointer",
+        "max_lookups",
+    ])?
+    let path: str = req_str_field(sec, val, "path")?
+    let query: Vec<(str, str)> = match opt_table_field(sec, val, "query")? {
+        .Some(qt) => parse_str_map("${sec}.query", qt)?,
+        .None => [],
+    }
+    let corr_hdr: str = req_str_field(sec, val, "correlation_header")?
+    let match_ptr: str = req_str_field(sec, val, "match_attempt_ref_pointer")?
+    let acc_ptr: str = req_str_field(sec, val, "acceptance_id_pointer")?
+    let rec_ptr: Option<str> = opt_str_field(sec, val, "receipt_pointer")?
+    let max_lookups: u32 = opt_bounded_u32(sec, val, "max_lookups", 1i64, 100i64, DEFAULT_MAX_LOOKUPS)?
+    let lk = PositiveLookupConfig {
+        path,
+        query,
+        correlation_header: corr_hdr,
+        match_attempt_ref_pointer: match_ptr,
+        acceptance_id_pointer: acc_ptr,
+        receipt_pointer: rec_ptr,
+        max_lookups,
+    }
+    validate_positive_lookup_config(sec, lk)?
+    lk
+}
+
+priv fn parse_limits(tbl: toml.Value) -> TargetLimits fails { ConfigError } {
+    let sec: str = "target.limits"
+    check_allowed_keys(sec, tbl, [
+        "max_unresolved_attempts",
+        "max_attempts_per_work",
+        "max_revisions_per_work",
+        "max_local_aborts_per_revision",
+        "max_work_keys",
+        "min_free_disk_bytes",
+        "min_spacing_ms",
+        "max_connections",
+        "max_frame_bytes",
+        "request_timeout_ms",
+        "shutdown_grace_ms",
+    ])?
+    let shutdown_grace_ms: Option<u64> = match opt_int_field(sec, tbl, "shutdown_grace_ms")? {
+        .None => .None,
+        .Some(v) => {
+            if v < 100i64 || v > 120_000i64 {
+                fail ConfigError.InvalidLimits("shutdown_grace_ms must be in 100..=120000")
+            }
+            .Some(v.to_u64())
+        },
+    }
+    TargetLimits {
+        max_unresolved_attempts: opt_bounded_u32(sec, tbl, "max_unresolved_attempts", 1i64, 100_000i64, DEFAULT_MAX_UNRESOLVED_ATTEMPTS)?,
+        max_attempts_per_work: opt_bounded_u32(sec, tbl, "max_attempts_per_work", 1i64, 1_000i64, DEFAULT_MAX_ATTEMPTS_PER_WORK)?,
+        max_revisions_per_work: opt_bounded_u32(sec, tbl, "max_revisions_per_work", 1i64, 100i64, DEFAULT_MAX_REVISIONS_PER_WORK)?,
+        max_local_aborts_per_revision: opt_bounded_u32(sec, tbl, "max_local_aborts_per_revision", 1i64, 100i64, DEFAULT_MAX_LOCAL_ABORTS_PER_REVISION)?,
+        max_work_keys: opt_bounded_u64(sec, tbl, "max_work_keys", 1i64, std.i64.MAX, DEFAULT_MAX_WORK_KEYS)?,
+        min_free_disk_bytes: opt_bounded_u64(sec, tbl, "min_free_disk_bytes", 0i64, std.i64.MAX, DEFAULT_MIN_FREE_DISK_BYTES)?,
+        min_spacing_ms: opt_bounded_u64(sec, tbl, "min_spacing_ms", 0i64, 60_000i64, DEFAULT_MIN_SPACING_MS)?,
+        max_connections: opt_bounded_u64(sec, tbl, "max_connections", 1i64, 1024i64, DEFAULT_MAX_CONNECTIONS)?,
+        max_frame_bytes: opt_bounded_u64(sec, tbl, "max_frame_bytes", 1024i64, 1024i64 * 1024i64, DEFAULT_MAX_FRAME_BYTES)?,
+        request_timeout_ms: opt_bounded_u64(sec, tbl, "request_timeout_ms", 100i64, 120_000i64, DEFAULT_REQUEST_TIMEOUT_MS)?,
+        shutdown_grace_ms,
+    }
+}
+
+priv fn parse_route(name: str, val: toml.Value) -> RouteConfig fails { ConfigError } {
+    let sec: str = "routes.${name}"
+    check_allowed_keys(sec, val, [
+        "kind",
+        "safe_read",
+        "method",
+        "path",
+        "path_params",
+        "body_encoding",
+        "query_params",
+        "query_required",
+        "static_query",
+        "body_required",
+        "body_allowed",
+        "idempotency_key_header",
+        "success_statuses",
+        "response",
+        "assert_json",
+        "receipt_pointer",
+        "lookup",
+        "work_key_guidance",
+        "example",
+    ])?
+    let kind_s: str = req_str_field(sec, val, "kind")?
+    let kind: RouteKind = if kind_s == "read" {
+        .Read
+    } else if kind_s == "mutation" {
+        .Mutation
+    } else {
+        fail ConfigError.InvalidRoute("route '${name}' invalid kind: ${kind_s}")
+    }
+
+    let safe_read: bool = opt_bool_field(sec, val, "safe_read")? ?? false
+    if safe_read && (kind is .Mutation) {
+        fail ConfigError.InvalidRoute("route '${name}' cannot mark mutation as safe_read")
+    }
+
+    let method: str = req_str_field(sec, val, "method")?
+    let method_ok: bool = method == "GET" || method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+    if !method_ok {
+        fail ConfigError.InvalidRoute("route '${name}' unsupported method: ${method}")
+    }
+    if (kind is .Read) && method != "GET" {
+        fail ConfigError.InvalidRoute("read route '${name}' must use GET")
+    }
+    if (kind is .Mutation) && method == "GET" {
+        fail ConfigError.InvalidRoute("mutation route '${name}' cannot use GET")
+    }
+
+    let path: str = req_str_field(sec, val, "path")?
+    validate_no_query_path("${sec}.path", path)?
+
+    let path_params: Vec<(str, ParamType)> = match opt_table_field(sec, val, "path_params")? {
+        .Some(t) => parse_path_param_map(t)?,
+        .None => [],
+    }
+    let query_params: Vec<(str, QueryRule)> = match opt_table_field(sec, val, "query_params")? {
+        .Some(t) => parse_query_rule_map(t)?,
+        .None => [],
+    }
+    let query_required: Vec<str> = match opt_array_field(sec, val, "query_required")? {
+        .Some(a) => parse_str_array(a)?,
+        .None => [],
+    }
+    for req_q in query_required {
+        let in_qp: bool = for i in 0..query_params.len() {
+            if query_params[i].0 == req_q { break true }
+        } else {
+            false
+        }
+        if !in_qp {
+            fail ConfigError.InvalidRoute("route '${name}' query_required '${req_q}' missing from query_params")
+        }
+    }
+    let static_query: Vec<(str, str)> = match opt_table_field(sec, val, "static_query")? {
+        .Some(t) => parse_str_map("${sec}.static_query", t)?,
+        .None => [],
+    }
+
+    let body_encoding: bspent.core.policy.BodyEncoding = match opt_str_field(sec, val, "body_encoding")? {
+        .None => if kind is .Read { .None } else { .Json },
+        .Some(s) => {
+            if kind is .Read {
+                if s != "none" {
+                    fail ConfigError.InvalidRoute("read route '${name}' cannot declare non-none body_encoding")
+                }
+            }
+            if s == "json" {
+                .Json
+            } else if s == "form_urlencoded" {
+                .FormUrlencoded
+            } else if s == "none" {
+                .None
+            } else {
+                fail ConfigError.InvalidRoute("route '${name}' invalid body_encoding: ${s}")
+            }
+        },
+    }
+
+    let body_required: Vec<str> = match opt_array_field(sec, val, "body_required")? {
+        .Some(a) => parse_str_array(a)?,
+        .None => [],
+    }
+    let body_allowed: Vec<str> = match opt_array_field(sec, val, "body_allowed")? {
+        .Some(a) => parse_str_array(a)?,
+        .None => [],
+    }
+    if (kind is .Read || body_encoding is .None) && (body_required.len() > 0 || body_allowed.len() > 0) {
+        fail ConfigError.InvalidRoute("route '${name}' with read kind or body_encoding=none cannot declare body fields")
+    }
+    for req_k in body_required {
+        let in_allowed: bool = for al_k in body_allowed {
+            if al_k == req_k { break true }
+        } else {
+            false
+        }
+        if !in_allowed {
+            fail ConfigError.InvalidRoute("route '${name}' body_required field '${req_k}' missing from body_allowed")
+        }
+    }
+
+    let idem_hdr: Option<str> = opt_str_field(sec, val, "idempotency_key_header")?
+    if idem_hdr is .Some(ih) {
+        if kind is .Read {
+            fail ConfigError.InvalidRoute("read route '${name}' cannot declare idempotency_key_header")
+        }
+        validate_header_name("idempotency_key_header", ih)?
+        let ih_low: str = ascii_lower(ih)
+        if is_reserved_transport_header(ih_low) {
+            fail ConfigError.InvalidHeader("route '${name}' idempotency_key_header cannot use reserved transport header '${ih}'")
+        }
+        if !(body_encoding is .None) && ih_low == "content-type" {
+            fail ConfigError.InvalidHeader("route '${name}' idempotency_key_header collides with managed Content-Type header")
+        }
+    }
+
+    let .Some(ss_arr) = opt_array_field(sec, val, "success_statuses")? else {
+        fail ConfigError.InvalidRoute("route '${name}' missing success_statuses")
+    }
+    if ss_arr.len() == 0 {
+        fail ConfigError.InvalidRoute("route '${name}' success_statuses cannot be empty")
+    }
+    let success_statuses: Vec<u16> = []
+    for i in 0..ss_arr.len() {
+        let toml.Value.Int { v: code } = ss_arr[i] else {
+            fail ConfigError.InvalidRoute("route '${name}' success_statuses must be integers")
+        }
+        if code < 200i64 || code > 299i64 {
+            fail ConfigError.InvalidRoute("route '${name}' success status must be 2xx")
+        }
+        success_statuses.push(code.to_u16())
+    }
+
+    let resp_s: str = req_str_field(sec, val, "response")?
+    let response: ResponseKind = if resp_s == "json" {
+        .Json
+    } else if resp_s == "empty" {
+        .Empty
+    } else {
+        fail ConfigError.InvalidRoute("route '${name}' invalid response kind: ${resp_s}")
+    }
+
+    let assert_json: Vec<JsonAssertion> = match opt_table_field(sec, val, "assert_json")? {
+        .None => [],
+        .Some(t) => {
+            if response is .Empty {
+                fail ConfigError.InvalidRoute("route '${name}' response=empty cannot declare assert_json")
+            }
+            let toml.Value.Table { entries } = t else {
+                fail ConfigError.InvalidRoute("route '${name}' assert_json must be a table")
+            }
+            let out: Vec<JsonAssertion> = []
+            for i in 0..entries.len() {
+                let ptr: str = entries[i].key.clone()
+                if !ptr.starts_with("/") {
+                    fail ConfigError.InvalidRoute("route '${name}' assert_json pointer must start with '/'")
+                }
+                let exp: str = toml_val_to_canonical_json(entries[i].value)?
+                out.push(JsonAssertion { pointer: ptr, expected_canonical: exp })
+            }
+            out
+        },
+    }
+
+    let receipt_pointer: Option<str> = opt_str_field(sec, val, "receipt_pointer")?
+    if receipt_pointer is .Some(rp) {
+        if !rp.starts_with("/") {
+            fail ConfigError.InvalidRoute("route '${name}' receipt_pointer must start with '/'")
+        }
+        if response is .Empty {
+            fail ConfigError.InvalidRoute("route '${name}' response=empty cannot set receipt_pointer")
+        }
+    }
+
+    let lookup: Option<PositiveLookupConfig> = match opt_table_field(sec, val, "lookup")? {
+        .None => .None,
+        .Some(lt) => {
+            if kind is .Read {
+                fail ConfigError.InvalidRoute("read route '${name}' cannot declare lookup")
+            }
+            let parsed_lk = parse_lookup(name, lt)?
+            let lk_low: str = ascii_lower(parsed_lk.correlation_header)
+            if !(body_encoding is .None) && lk_low == "content-type" {
+                fail ConfigError.InvalidHeader("route '${name}' lookup.correlation_header collides with managed Content-Type header")
+            }
+            if idem_hdr is .Some(ih) {
+                if lk_low == ascii_lower(ih) {
+                    fail ConfigError.InvalidHeader("route '${name}' lookup.correlation_header collides with idempotency_key_header")
+                }
+            }
+            .Some(parsed_lk)
+        },
+    }
+
+    let work_key_guidance: Option<str> = opt_str_field(sec, val, "work_key_guidance")?
+    let example: Option<str> = opt_str_field(sec, val, "example")?
+    if example is .Some(ex) {
+        let _ = try {
+            bspent.core.json_strict.parse_strict_object(ex)?
+        } catch {
+            e => fail ConfigError.InvalidRoute("route '${name}' example must be valid strict JSON object: ${e}"),
+        }
+    }
+
+    let historical_contract_json: str = bspent.config.route.encode_historical_route_contract_parts(name, lookup)
+
+    RouteConfig {
+        name: name.clone(),
+        kind,
+        safe_read,
+        method,
+        path,
+        path_params,
+        query_params,
+        query_required,
+        static_query,
+        body_encoding,
+        body_required,
+        body_allowed,
+        idempotency_key_header: idem_hdr,
+        success_statuses,
+        response,
+        assert_json,
+        receipt_pointer,
+        lookup,
+        historical_contract_json,
+        work_key_guidance,
+        example,
+    }
+}
+
+/// Parses and validates a `target.toml` strictly (`TOML 1.0`, `schema = 1`, `deny_unknown_fields`,
+/// strict value types on every field, and complete case-insensitive header collision checks).
+pub fn parse_target_toml(text: str) -> TargetConfig fails { ConfigError } {
+    let doc: toml.Value = try {
+        toml.parse_with(text, toml.Spec.V1_0)?
+    } catch {
+        e => fail ConfigError.TomlParse("${e.line}:${e.col}: ${e.msg}"),
+    }
+    check_allowed_keys("root", doc, ["schema", "target", "routes"])?
+    let .Some(schema_i) = opt_int_field("root", doc, "schema")? else {
+        fail ConfigError.InvalidSchema("missing integer schema = 1")
+    }
+    if schema_i != 1i64 {
+        fail ConfigError.InvalidSchema("unsupported schema version: ${schema_i}")
+    }
+
+    let .Some(target_tbl) = opt_table_field("root", doc, "target")? else {
+        fail ConfigError.InvalidSchema("missing [target] table")
+    }
+    check_allowed_keys("target", target_tbl, [
+        "origin",
+        "loopback_relay",
+        "operator_uid",
+        "traffic",
+        "identity_path",
+        "identity_pointer",
+        "auth",
+        "limits",
+        "headers",
+    ])?
+
+    let .Some(origin_s) = opt_str_field("target", target_tbl, "origin")? else {
+        fail ConfigError.InvalidOrigin("missing target.origin")
+    }
+    let origin: ParsedOrigin = parse_canonical_origin(origin_s)?
+    let loopback_relay: Option<str> = opt_str_field("target", target_tbl, "loopback_relay")?
+    if loopback_relay is .Some(lr) {
+        validate_loopback_relay(lr)?
+    }
+    let has_loopback: bool = loopback_relay is .Some(_)
+
+    let operator_uid: Option<u32> = match opt_int_field("target", target_tbl, "operator_uid")? {
+        .None => .None,
+        .Some(v) => {
+            if v < 0i64 || v > 4_294_967_295i64 {
+                fail ConfigError.InvalidSchema("target.operator_uid must fit in u32")
+            }
+            .Some(v.to_u32())
+        },
+    }
+
+    let traffic: TrafficProfile = match opt_str_field("target", target_tbl, "traffic")? {
+        .None => .Generic,
+        .Some(s) => if s == "github" {
+            .Github
+        } else if s == "generic" {
+            .Generic
+        } else {
+            fail ConfigError.InvalidSchema("unknown traffic profile: ${s}")
+        },
+    }
+
+    let identity_path: Option<str> = opt_str_field("target", target_tbl, "identity_path")?
+    let identity_pointer: Option<str> = opt_str_field("target", target_tbl, "identity_pointer")?
+    if identity_path is .Some(ip) {
+        validate_no_query_path("target.identity_path", ip)?
+        if identity_pointer is .None {
+            fail ConfigError.InvalidSchema("target.identity_path requires target.identity_pointer")
+        }
+    }
+    if identity_pointer is .Some(ptr) {
+        if !ptr.starts_with("/") {
+            fail ConfigError.InvalidSchema("target.identity_pointer must start with '/'")
+        }
+        if identity_path is .None {
+            fail ConfigError.InvalidSchema("target.identity_pointer requires target.identity_path")
+        }
+    }
+
+    let scheme: bspent.core.policy.AuthScheme = .Header
+    let cred_source: CredentialSource = .None
+    let header_name: str = "Authorization"
+    let header_prefix: str = "Bearer "
+    let allow_query_secret: bool = false
+    let query_param_name: Option<str> = .None
+    let rotation_mode: RotationMode = .Pause
+
+    if opt_table_field("target", target_tbl, "auth")? is .Some(at) {
+        let asec: str = "target.auth"
+        check_allowed_keys(asec, at, [
+            "scheme",
+            "credential_file",
+            "systemd_credential",
+            "header",
+            "prefix",
+            "allow_query_secret",
+            "query_param_name",
+            "rotation_mode",
+        ])?
+        if opt_str_field(asec, at, "scheme")? is .Some(sc) {
+            if sc == "header" {
+                scheme = .Header
+            } else if sc == "basic" {
+                scheme = .Basic
+            } else if sc == "query_param" {
+                scheme = .QueryParam
+            } else {
+                fail ConfigError.InvalidAuth("unknown auth scheme: ${sc}")
+            }
+        }
+        let cf: Option<str> = opt_str_field(asec, at, "credential_file")?
+        let scred: Option<str> = opt_str_field(asec, at, "systemd_credential")?
+        match (cf, scred) {
+            (.Some(_), .Some(_)) => fail ConfigError.InvalidAuth("credential_file and systemd_credential are mutually exclusive"),
+            (.Some(f), .None) => {
+                validate_basename(f)?
+                cred_source = .File(f)
+            },
+            (.None, .Some(s)) => {
+                validate_basename(s)?
+                cred_source = .Systemd(s)
+            },
+            (.None, .None) => (),
+        }
+        if opt_str_field(asec, at, "header")? is .Some(hn) {
+            validate_header_name("target.auth.header", hn)?
+            if is_reserved_transport_header(ascii_lower(hn)) {
+                fail ConfigError.InvalidHeader("target.auth.header cannot override reserved transport header '${hn}'")
+            }
+            header_name = hn
+        }
+        if opt_str_field(asec, at, "prefix")? is .Some(hp) { header_prefix = hp }
+        allow_query_secret = opt_bool_field(asec, at, "allow_query_secret")? ?? false
+        if opt_str_field(asec, at, "query_param_name")? is .Some(qpn) {
+            let qb: [u8] = qpn
+            if qb.len() == 0 {
+                fail ConfigError.InvalidAuth("target.auth.query_param_name must not be empty")
+            }
+            for i in 0..qb.len() {
+                let b: u8 = qb[i]
+                if b <= 32u8 || b >= 127u8 || b == '&' || b == '=' || b == '?' || b == '#' || b == '%' {
+                    fail ConfigError.InvalidAuth("target.auth.query_param_name contains invalid query-target character")
+                }
+            }
+            query_param_name = .Some(qpn)
+        }
+        if opt_str_field(asec, at, "rotation_mode")? is .Some(rm) {
+            if rm == "pause" {
+                rotation_mode = .Pause
+            } else if rm == "verify_on_change" {
+                rotation_mode = .VerifyOnChange
+            } else {
+                fail ConfigError.InvalidAuth("unknown rotation_mode: ${rm}")
+            }
+        }
+    }
+
+    let has_cred: bool = !(cred_source is .None)
+    let auth_dec = bspent.core.policy.select_auth_transport(bspent.core.policy.AuthTransportInput {
+        scheme,
+        has_credential_source: has_cred,
+        allow_query_secret,
+        has_query_param_name: query_param_name is .Some(_),
+        loopback_relay: has_loopback,
+    })
+    if auth_dec is .Rejected {
+        fail ConfigError.InvalidAuth("invalid auth scheme/credential/query_param/loopback_relay combination")
+    }
+    if (rotation_mode is .VerifyOnChange) && ((identity_path is .None) || (identity_pointer is .None)) {
+        fail ConfigError.InvalidAuth("rotation_mode = verify_on_change requires identity_path and identity_pointer")
+    }
+
+    let limits: TargetLimits = match opt_table_field("target", target_tbl, "limits")? {
+        .Some(lt) => parse_limits(lt)?,
+        .None => TargetLimits {},
+    }
+
+    let auth_hdr_lower: Option<str> = if has_cred {
+        match scheme {
+            .Header => .Some(ascii_lower(header_name)),
+            .Basic => .Some("authorization"),
+            .QueryParam => .None,
+        }
+    } else {
+        .None
+    }
+
+    let headers: Vec<(str, str)> = []
+    let header_lowers: Vec<str> = []
+    if opt_table_field("target", target_tbl, "headers")? is .Some(ht) {
+        let toml.Value.Table { entries } = ht else {
+            fail ConfigError.InvalidHeader("target.headers must be a table")
+        }
+        for i in 0..entries.len() {
+            let hk: str = entries[i].key
+            validate_header_name("target.headers", hk)?
+            let hk_low: str = ascii_lower(hk)
+            if is_reserved_transport_header(hk_low) {
+                fail ConfigError.InvalidHeader("target.headers cannot override transport header '${hk}'")
+            }
+            if auth_hdr_lower is .Some(ahl) {
+                if hk_low == ahl {
+                    fail ConfigError.InvalidHeader("target.headers collides with configured auth header '${hk}'")
+                }
+            }
+            for prev_low in header_lowers {
+                if prev_low == hk_low {
+                    fail ConfigError.InvalidHeader("target.headers contains duplicate case-insensitive header '${hk}'")
+                }
+            }
+            let toml.Value.Str { v: hv } = entries[i].value else {
+                fail ConfigError.InvalidHeader("header value must be a string")
+            }
+            let hvb: [u8] = hv
+            for j in 0..hvb.len() {
+                if hvb[j] == '\r' || hvb[j] == '\n' || hvb[j] == 0u8 {
+                    fail ConfigError.InvalidHeader("header value for '${hk}' contains CR/LF/NUL")
+                }
+            }
+            header_lowers.push(hk_low)
+            headers.push((hk.clone(), hv.clone()))
+        }
+    }
+
+    let .Some(routes_tbl) = opt_table_field("root", doc, "routes")? else {
+        fail ConfigError.InvalidRoute("missing [routes] table")
+    }
+    let toml.Value.Table { entries: route_entries } = routes_tbl else {
+        fail ConfigError.InvalidRoute("[routes] must be a table")
+    }
+    if route_entries.len() == 0 {
+        fail ConfigError.InvalidRoute("at least one route must be declared")
+    }
+    let any_route_has_body: bool = false
+    let routes: Vec<RouteConfig> = []
+    for i in 0..route_entries.len() {
+        let rc: RouteConfig = parse_route(route_entries[i].key, route_entries[i].value)?
+        if !(rc.body_encoding is .None) {
+            any_route_has_body = true
+        }
+        if rc.idempotency_key_header is .Some(ih) {
+            let ih_low: str = ascii_lower(ih)
+            if auth_hdr_lower is .Some(ahl) {
+                if ih_low == ahl {
+                    fail ConfigError.InvalidHeader("route '${rc.name}' idempotency_key_header collides with auth header")
+                }
+            }
+            for hl in header_lowers {
+                if ih_low == hl {
+                    fail ConfigError.InvalidHeader("route '${rc.name}' idempotency_key_header collides with target.headers '${ih}'")
+                }
+            }
+        }
+        if rc.lookup is .Some(lk) {
+            let lk_low: str = ascii_lower(lk.correlation_header)
+            if auth_hdr_lower is .Some(ahl) {
+                if lk_low == ahl {
+                    fail ConfigError.InvalidHeader("route '${rc.name}' lookup.correlation_header collides with auth header")
+                }
+            }
+            for hl in header_lowers {
+                if lk_low == hl {
+                    fail ConfigError.InvalidHeader("route '${rc.name}' lookup.correlation_header collides with target.headers '${lk.correlation_header}'")
+                }
+            }
+        }
+        routes.push(move rc)
+    }
+    if any_route_has_body {
+        if auth_hdr_lower is .Some(ahl) {
+            if ahl == "content-type" {
+                fail ConfigError.InvalidHeader("target.auth.header collides with managed Content-Type header on body-bearing routes")
+            }
+        }
+        for hl in header_lowers {
+            if hl == "content-type" {
+                fail ConfigError.InvalidHeader("target.headers cannot declare Content-Type when routes encode request bodies")
+            }
+        }
+    }
+
+    TargetConfig {
+        schema: 1u32,
+        origin,
+        loopback_relay,
+        operator_uid,
+        traffic,
+        identity_path,
+        identity_pointer,
+        auth: AuthConfig {
+            scheme,
+            source: cred_source,
+            header_name,
+            header_prefix,
+            allow_query_secret,
+            query_param_name,
+            rotation_mode,
+        },
+        limits,
+        headers,
+        routes,
+    }
+}
+
+pub fn TargetConfig.find_route(cfg: TargetConfig, name: str) -> Option<RouteConfig> {
+    for i in 0..cfg.routes.len() {
+        if cfg.routes[i].name == name {
+            return .Some(cfg.routes[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn TargetConfig.effective_base_url(cfg: TargetConfig) -> str {
+    match cfg.loopback_relay {
+        .Some(lr) => lr.clone(),
+        .None => cfg.origin.raw.clone(),
+    }
+}
+
+pub fn TargetConfig.has_safe_probe_route(cfg: TargetConfig) -> bool {
+    for i in 0..cfg.routes.len() {
+        if (cfg.routes[i].kind is .Read) && cfg.routes[i].safe_read {
+            return true
+        }
+    }
+    false
+}
+
+pub fn TargetConfig.credential_transport_projection(cfg: TargetConfig) -> CredentialTransportProjection {
+    let source_s: str = match cfg.auth.source {
+        .File(_) => "private_file",
+        .Systemd(_) => "systemd_credential",
+        .None => if cfg.loopback_relay is .Some(_) { "loopback_relay_passthrough" } else { "unauthenticated" },
+    }
+    let rot_s: str = match cfg.auth.rotation_mode {
+        .Pause => "pause",
+        .VerifyOnChange => "verify_on_change",
+    }
+    let (transport_s, note): (str, Option<str>) = match cfg.auth.source {
+        .None => ("none", .None),
+        _ => match cfg.auth.scheme {
+            .Header => ("header", .None),
+            .Basic => ("basic", .None),
+            .QueryParam => (
+                "query_param",
+                .Some("Query-parameter credentials are sent in the request URL and may appear in upstream proxy/access logs."),
+            ),
+        },
+    }
+    CredentialTransportProjection {
+        credential_source: source_s,
+        credential_transport: transport_s,
+        rotation_mode: rot_s,
+        credential_transport_note: note,
+    }
+}
+
+pub fn RouteConfig.guarantee_sentence(r: RouteConfig) -> str {
+    match r.kind {
+        .Read => if r.safe_read {
+            "Safe read route: pass-through with secret scrubbing, circuit-breaker probe eligible, zero ledger overhead."
+        } else {
+            "Read route: pass-through with secret scrubbing, zero ledger overhead."
+        },
+        .Mutation => match r.lookup {
+            .Some(_) => "At most one physical HTTP write per (work_key, revision); ambiguous outcomes fail closed with bounded positive-only lookup.",
+            .None => "At most one physical HTTP write per (work_key, revision); ambiguous outcomes fail closed until operator reconciliation.",
+        },
+    }
+}

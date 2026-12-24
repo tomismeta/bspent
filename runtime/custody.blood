@@ -1,0 +1,601 @@
+namespace bspent.runtime.custody
+
+@derive(Eq, Show, Copy)
+pub enum CustodyMode {
+    SingleUid,
+    TwoUid { agent_gid: u32 },
+}
+
+@derive(Eq, Show)
+pub struct CustodyReport {
+    pub mode: CustodyMode,
+    pub isolation_mode: str,
+    pub duplicate_fence: bool,
+    pub credential_custody: bool,
+    pub credential_custody_status: str,
+    pub operator_separation: bool,
+    pub operator_separation_status: str,
+    pub controller_uid: u32,
+    pub operator_uid: Option<u32>,
+    pub notes: Vec<str>,
+}
+
+priv fn file_is_private_to_uid(path: str, owner_uid: u32) -> Option<bool> needs { bspent.runtime.os.PosixHost } {
+    let .Ok(m) = (try bspent.runtime.os.lstat_meta(path)) else { return .None }
+    .Some(m.is_file && m.uid == owner_uid && (m.mode & 0o7077u32) == 0u32)
+}
+
+/// Inspects POSIX root ownership, permissions, and private files honestly (never claims isolation
+/// in single-UID mode or when `operator_uid` shares identity with agents).
+pub fn inspect_custody_mode(
+    canonical_root: str,
+    operator_uid: Option<u32>,
+    credential_file: Option<str>,
+) -> CustodyReport needs { bspent.runtime.os.PosixHost } {
+    let notes: Vec<str> = []
+    let uid: u32 = match try bspent.runtime.os.euid() {
+        .Ok(u) => u,
+        .Err(e) => {
+            return CustodyReport {
+                mode: .SingleUid,
+                isolation_mode: "single_uid",
+                duplicate_fence: false,
+                credential_custody: false,
+                credential_custody_status: "unverified",
+                operator_separation: false,
+                operator_separation_status: "unverified",
+                controller_uid: std.u32.MAX,
+                operator_uid,
+                notes: [e.msg],
+            }
+        },
+    }
+    let gid: u32 = match try bspent.runtime.os.egid() {
+        .Ok(g) => g,
+        .Err(e) => {
+            return CustodyReport {
+                mode: .SingleUid,
+                isolation_mode: "single_uid",
+                duplicate_fence: false,
+                credential_custody: false,
+                credential_custody_status: "unverified",
+                operator_separation: false,
+                operator_separation_status: "unverified",
+                controller_uid: uid,
+                operator_uid,
+                notes: [e.msg],
+            }
+        },
+    }
+    let meta_res = try bspent.runtime.os.lstat_meta(canonical_root)
+    let .Ok(root_meta) = meta_res else {
+        return CustodyReport {
+            mode: .SingleUid,
+            isolation_mode: "single_uid",
+            duplicate_fence: false,
+            credential_custody: false,
+            credential_custody_status: "unverified",
+            operator_separation: false,
+            operator_separation_status: "unverified",
+            controller_uid: uid,
+            operator_uid,
+            notes: ["cannot stat canonical root"],
+        }
+    }
+    let perm: u32 = root_meta.mode & 0o777u32
+    if root_meta.uid != uid {
+        notes.push("root owned by uid ${root_meta.uid}, current controller uid is ${uid}")
+    }
+    if (perm & 0o007u32) != 0u32 {
+        notes.push("root is world-accessible; tighten to 0710 or 0700")
+    }
+
+    let is_two_uid: bool = root_meta.is_dir && root_meta.uid == uid && perm == 0o710u32 && root_meta.gid != gid
+    if is_two_uid {
+        let sensitive_private: bool = true
+        for rel in ["target.toml", "effects.sqlite3"] {
+            if file_is_private_to_uid(std.path.join(canonical_root, rel), uid) is .Some(ok) {
+                if !ok {
+                    sensitive_private = false
+                    notes.push("${rel} is not strictly private to controller uid ${uid} (expected 0600/0400)")
+                }
+            }
+        }
+        if credential_file is .Some(cf) {
+            if file_is_private_to_uid(std.path.join(canonical_root, cf), uid) is .Some(ok) {
+                if !ok {
+                    sensitive_private = false
+                    notes.push("credential file '${cf}' is not strictly private to controller uid ${uid}")
+                }
+            }
+        }
+        let (cred_custody, cred_status): (bool, str) = if sensitive_private {
+            (true, "isolated")
+        } else {
+            (false, "unverified")
+        }
+        let (op_sep, op_status): (bool, str) = match operator_uid {
+            .Some(op) if op != uid => {
+                notes.push("admin.sock delegates operator access to uid ${op}; operator separation holds only if agents run under a different UID than ${op}")
+                (false, "operator_uid_delegated")
+            },
+            _ => {
+                notes.push("two-UID mode active (root 0710, agent group gid ${root_meta.gid}); agent UID cannot read effects.sqlite3, credentials, or admin.sock")
+                (sensitive_private, if sensitive_private { "isolated" } else { "unverified" })
+            },
+        }
+        CustodyReport {
+            mode: .TwoUid { agent_gid: root_meta.gid },
+            isolation_mode: "two_uid",
+            duplicate_fence: true,
+            credential_custody: cred_custody,
+            credential_custody_status: cred_status,
+            operator_separation: op_sep,
+            operator_separation_status: op_status,
+            controller_uid: uid,
+            operator_uid,
+            notes,
+        }
+    } else {
+        notes.push("single-UID mode: credentials and operator access are not isolated from same-UID processes")
+        CustodyReport {
+            mode: .SingleUid,
+            isolation_mode: "single_uid",
+            duplicate_fence: root_meta.is_dir && root_meta.uid == uid && (perm & 0o007u32) == 0u32,
+            credential_custody: false,
+            credential_custody_status: "not_isolated",
+            operator_separation: false,
+            operator_separation_status: "not_isolated",
+            controller_uid: uid,
+            operator_uid,
+            notes,
+        }
+    }
+}
+
+priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
+    out.push_str(if v { "true" } else { "false" })
+}
+
+priv fn push_str_array(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        bspent.runtime.ipc.push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_u16_array(mut out: std.bytes.Bytes, items: [u16]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_u64(items[i].to_u64())
+    }
+    out.push_byte(']')
+}
+
+priv fn bytes_to_str_lossless(move b: std.bytes.Bytes) -> str {
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn CustodyReport.to_json_str(c: CustodyReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"isolation_mode\":")
+    bspent.runtime.ipc.push_json_str(mut out, c.isolation_mode)
+    out.push_str(",\"duplicate_fence\":")
+    push_bool(mut out, c.duplicate_fence)
+    out.push_str(",\"credential_custody\":")
+    push_bool(mut out, c.credential_custody)
+    out.push_str(",\"credential_custody_status\":")
+    bspent.runtime.ipc.push_json_str(mut out, c.credential_custody_status)
+    out.push_str(",\"operator_separation\":")
+    push_bool(mut out, c.operator_separation)
+    out.push_str(",\"operator_separation_status\":")
+    bspent.runtime.ipc.push_json_str(mut out, c.operator_separation_status)
+    out.push_str(",\"controller_uid\":")
+    out.push_u64(c.controller_uid.to_u64())
+    out.push_str(",\"operator_uid\":")
+    match c.operator_uid {
+        .Some(u) => out.push_u64(u.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"notes\":")
+    push_str_array(mut out, c.notes.view_of())
+    out.push_byte('}')
+    bytes_to_str_lossless(move out)
+}
+
+@derive(Eq, Show, Copy)
+pub enum ActivityCategory {
+    Identity,
+    Read,
+    Mutation,
+    Lookup,
+}
+
+priv fn activity_cat_idx(cat: ActivityCategory) -> u64 {
+    match cat {
+        .Identity => 0u64,
+        .Read => 1u64,
+        .Mutation => 2u64,
+        .Lookup => 3u64,
+    }
+}
+
+priv fn activity_cat_name(idx: u64) -> str {
+    if idx == 0u64 {
+        "identity"
+    } else if idx == 1u64 {
+        "read"
+    } else if idx == 2u64 {
+        "mutation"
+    } else {
+        "lookup"
+    }
+}
+
+/// Fixed zero-allocation per-category request activity counters matching `spent v0.2.1`
+/// `RequestActivitySummary` (`schema = 1`, 4 categories x 5 counters).
+@derive(Eq, Show)
+pub struct RequestActivity {
+    pub started_at_unix: i64 = 0i64,
+    pub counts: [u64; 20] = [0u64; 20],
+}
+
+pub fn RequestActivity.new(started_at_unix: i64) -> RequestActivity {
+    RequestActivity { started_at_unix, counts: [0u64; 20] }
+}
+
+pub fn RequestActivity.record_logical(mut a: RequestActivity, cat: ActivityCategory) {
+    let idx: u64 = activity_cat_idx(cat) * 5u64
+    a.counts[idx] += 1u64
+}
+
+pub fn RequestActivity.record_wire_attempt(mut a: RequestActivity, cat: ActivityCategory) {
+    let idx: u64 = activity_cat_idx(cat) * 5u64 + 1u64
+    a.counts[idx] += 1u64
+}
+
+pub fn RequestActivity.record_usable(mut a: RequestActivity, cat: ActivityCategory) {
+    let idx: u64 = activity_cat_idx(cat) * 5u64 + 2u64
+    a.counts[idx] += 1u64
+}
+
+pub fn RequestActivity.record_deferred(mut a: RequestActivity, cat: ActivityCategory) {
+    let idx: u64 = activity_cat_idx(cat) * 5u64 + 3u64
+    a.counts[idx] += 1u64
+}
+
+pub fn RequestActivity.record_restricted(mut a: RequestActivity, cat: ActivityCategory) {
+    let idx: u64 = activity_cat_idx(cat) * 5u64 + 4u64
+    a.counts[idx] += 1u64
+}
+
+pub fn RequestActivity.to_json_str(
+    a: RequestActivity,
+    now_unix: i64,
+    breaker: bspent.core.traffic.Breaker,
+    server_not_before_unix: i64,
+    clock_discontinuity: Option<str>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"schema\":1,\"started_at_unix\":")
+    out.push_i64(a.started_at_unix)
+    out.push_str(",\"sampled_at_unix\":")
+    out.push_i64(now_unix)
+    out.push_str(",\"breaker_state\":")
+    bspent.runtime.ipc.push_json_str(mut out, breaker.state.as_str())
+    out.push_str(",\"server_not_before_unix\":")
+    if server_not_before_unix > now_unix {
+        out.push_i64(server_not_before_unix)
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"clock_discontinuity\":")
+    bspent.runtime.ipc.push_json_opt_str(mut out, clock_discontinuity)
+    out.push_str(",\"categories\":[")
+    for c in 0u64..4u64 {
+        if c > 0u64 { out.push_byte(',') }
+        let base: u64 = c * 5u64
+        out.push_str("{\"category\":")
+        bspent.runtime.ipc.push_json_str(mut out, activity_cat_name(c))
+        out.push_str(",\"logical\":")
+        out.push_u64(a.counts[base])
+        out.push_str(",\"wire_attempts\":")
+        out.push_u64(a.counts[base + 1u64])
+        out.push_str(",\"usable\":")
+        out.push_u64(a.counts[base + 2u64])
+        out.push_str(",\"deferred\":")
+        out.push_u64(a.counts[base + 3u64])
+        out.push_str(",\"restricted\":")
+        out.push_u64(a.counts[base + 4u64])
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    bytes_to_str_lossless(move out)
+}
+
+pub fn json_str_array(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64 + items.len() * 24u64)
+    push_str_array(mut out, items)
+    bytes_to_str_lossless(move out)
+}
+
+pub fn json_u16_array(items: [u16]) -> str {
+    let out = std.bytes.Bytes.with_capacity(8u64 + items.len() * 6u64)
+    push_u16_array(mut out, items)
+    bytes_to_str_lossless(move out)
+}
+
+pub fn body_encoding_str(e: bspent.core.policy.BodyEncoding) -> str {
+    match e {
+        .Json => "json",
+        .FormUrlencoded => "form_urlencoded",
+        .None => "none",
+    }
+}
+
+pub fn route_kind_str(k: bspent.config.target.RouteKind) -> str {
+    match k {
+        .Read => "read",
+        .Mutation => "mutation",
+    }
+}
+
+pub fn response_kind_str(k: bspent.config.target.ResponseKind) -> str {
+    match k {
+        .Json => "json",
+        .Empty => "empty",
+    }
+}
+
+pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"route\":")
+    bspent.runtime.ipc.push_json_str(mut out, r.name)
+    out.push_str(",\"kind\":")
+    bspent.runtime.ipc.push_json_str(mut out, route_kind_str(r.kind))
+    out.push_str(",\"method\":")
+    bspent.runtime.ipc.push_json_str(mut out, r.method)
+    out.push_str(",\"path\":")
+    bspent.runtime.ipc.push_json_str(mut out, r.path)
+    out.push_str(",\"path_params\":{")
+    for i in 0..r.path_params.len() {
+        if i > 0 { out.push_byte(',') }
+        let ty_s: str = match r.path_params[i].1 {
+            .SafeSegment => "safe_segment",
+            .PositiveInteger => "positive_integer",
+            .WorkflowFilename => "workflow_filename",
+            .NonEmpty => "nonempty",
+        }
+        bspent.runtime.ipc.push_json_str(mut out, r.path_params[i].0)
+        out.push_byte(':')
+        bspent.runtime.ipc.push_json_str(mut out, ty_s)
+    }
+    out.push_str("},\"body_encoding\":")
+    bspent.runtime.ipc.push_json_str(mut out, body_encoding_str(r.body_encoding))
+    out.push_str(",\"query_params\":{")
+    for i in 0..r.query_params.len() {
+        if i > 0 { out.push_byte(',') }
+        bspent.runtime.ipc.push_json_str(mut out, r.query_params[i].0)
+        out.push_byte(':')
+        match r.query_params[i].1 {
+            .PositiveInteger => out.push_str("\"positive_integer\""),
+            .SafeSegment => out.push_str("\"safe_segment\""),
+            .Boolean => out.push_str("\"boolean\""),
+            .Enum(choices) => {
+                out.push_str("{\"enum\":")
+                push_str_array(mut out, choices.view_of())
+                out.push_byte('}')
+            },
+        }
+    }
+    out.push_str("},\"query_required\":")
+    push_str_array(mut out, r.query_required.view_of())
+    out.push_str(",\"static_query\":{")
+    for i in 0..r.static_query.len() {
+        if i > 0 { out.push_byte(',') }
+        bspent.runtime.ipc.push_json_str(mut out, r.static_query[i].0)
+        out.push_byte(':')
+        bspent.runtime.ipc.push_json_str(mut out, r.static_query[i].1)
+    }
+    out.push_str("},\"body_required\":")
+    push_str_array(mut out, r.body_required.view_of())
+    out.push_str(",\"body_allowed\":")
+    push_str_array(mut out, r.body_allowed.view_of())
+    out.push_str(",\"success_statuses\":")
+    push_u16_array(mut out, r.success_statuses.view_of())
+    out.push_str(",\"response\":")
+    bspent.runtime.ipc.push_json_str(mut out, response_kind_str(r.response))
+    out.push_str(",\"receipt_pointer\":")
+    bspent.runtime.ipc.push_json_opt_str(mut out, r.receipt_pointer)
+    out.push_str(",\"lookup_enabled\":")
+    push_bool(mut out, r.lookup is .Some(_))
+    out.push_str(",\"sends_idempotency_key\":")
+    push_bool(mut out, r.idempotency_key_header is .Some(_))
+    out.push_str(",\"requires_work_key\":")
+    push_bool(mut out, r.kind is .Mutation)
+    out.push_str(",\"work_key_guidance\":")
+    bspent.runtime.ipc.push_json_opt_str(mut out, r.work_key_guidance)
+    out.push_str(",\"guarantee\":")
+    bspent.runtime.ipc.push_json_str(mut out, r.guarantee_sentence())
+    out.push_str(",\"example\":")
+    match r.example {
+        .Some(ex) => out.push_str(ex),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    bytes_to_str_lossless(move out)
+}
+
+pub fn format_preview_json(p: bspent.config.route.PreviewProjection) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("{\"dry_run\":true,\"route\":")
+    bspent.runtime.ipc.push_json_str(mut out, p.route_name)
+    out.push_str(",\"method\":")
+    bspent.runtime.ipc.push_json_str(mut out, p.method)
+    out.push_str(",\"url\":")
+    bspent.runtime.ipc.push_json_str(mut out, p.url)
+    out.push_str(",\"headers\":{")
+    for i in 0..p.headers.len() {
+        if i > 0 { out.push_byte(',') }
+        bspent.runtime.ipc.push_json_str(mut out, p.headers[i].0)
+        out.push_byte(':')
+        bspent.runtime.ipc.push_json_str(mut out, p.headers[i].1)
+    }
+    out.push_str("},\"body_encoding\":")
+    bspent.runtime.ipc.push_json_str(mut out, body_encoding_str(p.body_encoding))
+    out.push_str(",\"body\":")
+    bspent.runtime.ipc.push_json_opt_str(mut out, p.body_text)
+    if p.credential_transport_note is .Some(n) {
+        out.push_str(",\"credential_transport_note\":")
+        bspent.runtime.ipc.push_json_str(mut out, n)
+    }
+    out.push_byte('}')
+    bytes_to_str_lossless(move out)
+}
+
+priv fn write_attempt_view_fields(
+    attempt_ref: str,
+    revision: u32,
+    state_str: str,
+    receipt_json: Option<str>,
+    raw_acceptance_id: Option<str>,
+    lookup_count: u32,
+    lookup_remaining: Option<u32>,
+    created_at_unix: i64,
+    updated_at_unix: i64,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"attempt_ref\":")
+    bspent.runtime.ipc.push_json_str(mut out, attempt_ref)
+    out.push_str(",\"revision\":")
+    out.push_u64(revision.to_u64())
+    out.push_str(",\"state\":")
+    bspent.runtime.ipc.push_json_str(mut out, state_str)
+    if receipt_json is .Some(r) {
+        out.push_str(",\"receipt\":")
+        out.push_str(r)
+    }
+    if raw_acceptance_id is .Some(aid) {
+        if aid.starts_with("operator-attestation:") {
+            out.push_str(",\"acceptance_source\":\"operator_attestation\"")
+        } else {
+            out.push_str(",\"acceptance_id\":")
+            bspent.runtime.ipc.push_json_str(mut out, aid)
+        }
+    }
+    out.push_str(",\"lookup_count\":")
+    out.push_u64(lookup_count.to_u64())
+    if lookup_remaining is .Some(rem) {
+        out.push_str(",\"lookup_remaining\":")
+        out.push_u64(rem.to_u64())
+    }
+    out.push_str(",\"created_at_unix\":")
+    out.push_i64(created_at_unix)
+    out.push_str(",\"updated_at_unix\":")
+    out.push_i64(updated_at_unix)
+    out.push_byte('}')
+}
+
+pub fn write_attempt_view_json(
+    a: bspent.runtime.store.AttemptRow,
+    lookup_remaining: Option<u32>,
+    mut out: std.bytes.Bytes,
+) {
+    write_attempt_view_fields(
+        a.attempt_ref,
+        a.intent_revision,
+        a.state.as_str(),
+        a.receipt_json,
+        a.acceptance_id,
+        a.lookup_count,
+        lookup_remaining,
+        a.created_at_unix,
+        a.updated_at_unix,
+        mut out,
+    )
+}
+
+pub fn write_agent_attempt_row_json(a: bspent.runtime.store.AgentAttemptRow, mut out: std.bytes.Bytes) {
+    write_attempt_view_fields(
+        a.attempt_ref,
+        a.intent_revision,
+        a.state_str,
+        a.receipt_json,
+        a.acceptance_id,
+        a.lookup_count,
+        .None,
+        a.created_at_unix,
+        a.updated_at_unix,
+        mut out,
+    )
+}
+
+pub fn write_evidence_json(ev: bspent.runtime.store.EvidenceRow, mut out: std.bytes.Bytes) {
+    out.push_str("{\"id\":")
+    out.push_i64(ev.id)
+    out.push_str(",\"attempt_ref\":")
+    bspent.runtime.ipc.push_json_str(mut out, ev.attempt_ref)
+    out.push_str(",\"kind\":")
+    bspent.runtime.ipc.push_json_str(mut out, ev.kind)
+    if ev.value_id is .Some(vid) {
+        out.push_str(",\"value_id\":")
+        bspent.runtime.ipc.push_json_str(mut out, vid)
+    }
+    out.push_str(",\"source\":")
+    bspent.runtime.ipc.push_json_str(mut out, ev.source)
+    out.push_str(",\"provenance\":")
+    bspent.runtime.ipc.push_json_str(mut out, ev.provenance)
+    if ev.operator_uid is .Some(u) {
+        out.push_str(",\"operator_uid\":")
+        out.push_u64(u.to_u64())
+    }
+    if ev.reason is .Some(r) {
+        out.push_str(",\"reason\":")
+        bspent.runtime.ipc.push_json_str(mut out, r)
+    }
+    out.push_str(",\"observed_at_unix\":")
+    out.push_i64(ev.observed_at_unix)
+    out.push_str(",\"metadata\":")
+    if ev.metadata_json.len() > 0 {
+        out.push_str(ev.metadata_json)
+    } else {
+        out.push_str("{}")
+    }
+    out.push_byte('}')
+}
+
+/// Appends one work list item JSON object directly into a caller-owned `Bytes` buffer (matching
+/// `spent v0.2.1` `WorkListItem` schema).
+pub fn write_work_list_item_json(item: bspent.runtime.store.WorkListItem, mut out: std.bytes.Bytes) {
+    out.push_str("{\"work_key\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.work_key)
+    out.push_str(",\"route\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.route_name)
+    out.push_str(",\"revision\":")
+    out.push_u64(item.revision.to_u64())
+    out.push_str(",\"disposition\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.disposition.as_str())
+    out.push_str(",\"next\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.next.as_str())
+    out.push_str(",\"updated_at_unix\":")
+    out.push_i64(item.updated_at_unix)
+    out.push_byte('}')
+}
+
+pub fn format_attempt_view_json(
+    a: bspent.runtime.store.AttemptRow,
+    lookup_remaining: Option<u32>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(240u64)
+    write_attempt_view_json(a, lookup_remaining, mut out)
+    bytes_to_str_lossless(move out)
+}
+
+pub fn format_work_list_item_json(item: bspent.runtime.store.WorkListItem) -> str {
+    let out = std.bytes.Bytes.with_capacity(180u64)
+    write_work_list_item_json(item, mut out)
+    bytes_to_str_lossless(move out)
+}

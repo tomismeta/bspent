@@ -1,0 +1,430 @@
+namespace bspent.core.work
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum AttemptStateKind {
+    Admitted,
+    AbortedLocal,
+    Unknown,
+    DispatchedUnverified,
+    Accepted,
+    NotExecuted,
+    Disputed,
+}
+
+pub fn AttemptStateKind.as_str(k: AttemptStateKind) -> str {
+    match k {
+        AttemptStateKind.Admitted => "admitted",
+        AttemptStateKind.AbortedLocal => "aborted_local",
+        AttemptStateKind.Unknown => "unknown",
+        AttemptStateKind.DispatchedUnverified => "dispatched_unverified",
+        AttemptStateKind.Accepted => "accepted",
+        AttemptStateKind.NotExecuted => "not_executed",
+        AttemptStateKind.Disputed => "disputed",
+    }
+}
+
+pub fn AttemptStateKind.parse(s: str) -> Option<AttemptStateKind> {
+    if s == "admitted" { return .Some(AttemptStateKind.Admitted) }
+    if s == "aborted_local" { return .Some(AttemptStateKind.AbortedLocal) }
+    if s == "unknown" { return .Some(AttemptStateKind.Unknown) }
+    if s == "dispatched_unverified" { return .Some(AttemptStateKind.DispatchedUnverified) }
+    if s == "accepted" { return .Some(AttemptStateKind.Accepted) }
+    if s == "not_executed" { return .Some(AttemptStateKind.NotExecuted) }
+    if s == "disputed" { return .Some(AttemptStateKind.Disputed) }
+    .None
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum AttemptState {
+    Admitted,
+    AbortedLocal,
+    Unknown,
+    DispatchedUnverified { receipt_fp: Option<u64> },
+    Accepted { acceptance_id: Option<u64>, receipt_fp: Option<u64> },
+    NotExecuted { nonexec_id: u64 },
+    Disputed,
+}
+
+pub fn AttemptState.kind(s: AttemptState) -> AttemptStateKind {
+    match s {
+        AttemptState.Admitted => AttemptStateKind.Admitted,
+        AttemptState.AbortedLocal => AttemptStateKind.AbortedLocal,
+        AttemptState.Unknown => AttemptStateKind.Unknown,
+        AttemptState.DispatchedUnverified { .. } => AttemptStateKind.DispatchedUnverified,
+        AttemptState.Accepted { .. } => AttemptStateKind.Accepted,
+        AttemptState.NotExecuted { .. } => AttemptStateKind.NotExecuted,
+        AttemptState.Disputed => AttemptStateKind.Disputed,
+    }
+}
+
+pub fn AttemptState.as_str(s: AttemptState) -> str {
+    s.kind().as_str()
+}
+
+pub fn AttemptState.is_terminal_positive(s: AttemptState) -> bool {
+    s is AttemptState.Accepted { .. } | AttemptState.DispatchedUnverified { .. }
+}
+
+pub fn AttemptState.is_blocking_uncertain(s: AttemptState) -> bool {
+    s is AttemptState.Admitted | AttemptState.Unknown | AttemptState.Disputed
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum AcceptanceSource {
+    OperatorAttestation,
+    RouteLookup,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum Evidence {
+    LocalAbort,
+    Uncertain,
+    ValidResponse { receipt_fp: Option<u64> },
+    Accepted { acceptance_id: Option<u64>, receipt_fp: Option<u64>, source: AcceptanceSource },
+    NotExecuted { nonexec_id: u64 },
+}
+
+priv fn opt_compatible(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        _ => true,
+    }
+}
+
+priv fn opt_eq(a: Option<u64>, b: Option<u64>) -> bool {
+    match (a, b) {
+        (.None, .None) => true,
+        (.Some(x), .Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn merge_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), _) => .Some(x),
+        (.None, .Some(y)) => .Some(y),
+        (.None, .None) => .None,
+    }
+}
+
+pub fn apply_evidence(state: AttemptState, evidence: Evidence, route_allows_lookup: bool) -> AttemptState {
+    let normalized: Evidence = match evidence {
+        Evidence.Accepted { source: AcceptanceSource.RouteLookup, .. } if !route_allows_lookup => Evidence.Uncertain,
+        other => other,
+    }
+
+    match state {
+        AttemptState.Disputed => AttemptState.Disputed,
+        AttemptState.Admitted => match normalized {
+            Evidence.LocalAbort => AttemptState.AbortedLocal,
+            Evidence.Uncertain => AttemptState.Unknown,
+            Evidence.ValidResponse { receipt_fp } => AttemptState.DispatchedUnverified { receipt_fp },
+            Evidence.Accepted { acceptance_id, receipt_fp, .. } => AttemptState.Accepted { acceptance_id, receipt_fp },
+            Evidence.NotExecuted { nonexec_id } => AttemptState.NotExecuted { nonexec_id },
+        },
+        AttemptState.AbortedLocal => match normalized {
+            Evidence.LocalAbort => AttemptState.AbortedLocal,
+            _ => AttemptState.Disputed,
+        },
+        AttemptState.Unknown => match normalized {
+            Evidence.Uncertain => AttemptState.Unknown,
+            Evidence.LocalAbort => AttemptState.Disputed,
+            Evidence.ValidResponse { receipt_fp } => AttemptState.DispatchedUnverified { receipt_fp },
+            Evidence.Accepted { acceptance_id, receipt_fp, .. } => AttemptState.Accepted { acceptance_id, receipt_fp },
+            Evidence.NotExecuted { nonexec_id } => AttemptState.NotExecuted { nonexec_id },
+        },
+        AttemptState.DispatchedUnverified { receipt_fp: cur_fp } => match normalized {
+            Evidence.Uncertain => AttemptState.DispatchedUnverified { receipt_fp: cur_fp },
+            Evidence.LocalAbort | Evidence.NotExecuted { .. } => AttemptState.Disputed,
+            Evidence.ValidResponse { receipt_fp: new_fp } => {
+                if opt_eq(cur_fp, new_fp) {
+                    AttemptState.DispatchedUnverified { receipt_fp: cur_fp }
+                } else {
+                    AttemptState.Disputed
+                }
+            },
+            Evidence.Accepted { acceptance_id, receipt_fp: ev_fp, .. } => {
+                if opt_compatible(cur_fp, ev_fp) {
+                    AttemptState.Accepted { acceptance_id, receipt_fp: merge_opt(cur_fp, ev_fp) }
+                } else {
+                    AttemptState.Disputed
+                }
+            },
+        },
+        AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: cur_fp } => match normalized {
+            Evidence.Uncertain => AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: cur_fp },
+            Evidence.LocalAbort | Evidence.NotExecuted { .. } => AttemptState.Disputed,
+            Evidence.ValidResponse { receipt_fp: new_fp } => {
+                if opt_compatible(cur_fp, new_fp) {
+                    AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: merge_opt(cur_fp, new_fp) }
+                } else {
+                    AttemptState.Disputed
+                }
+            },
+            Evidence.Accepted { acceptance_id: new_id, receipt_fp: new_fp, .. } => {
+                if opt_compatible(cur_id, new_id) && opt_compatible(cur_fp, new_fp) {
+                    AttemptState.Accepted {
+                        acceptance_id: merge_opt(cur_id, new_id),
+                        receipt_fp: merge_opt(cur_fp, new_fp),
+                    }
+                } else {
+                    AttemptState.Disputed
+                }
+            },
+        },
+        AttemptState.NotExecuted { nonexec_id: cur_id } => match normalized {
+            Evidence.Uncertain => AttemptState.NotExecuted { nonexec_id: cur_id },
+            Evidence.LocalAbort | Evidence.ValidResponse { .. } | Evidence.Accepted { .. } => AttemptState.Disputed,
+            Evidence.NotExecuted { nonexec_id: new_id } => {
+                if cur_id == new_id {
+                    AttemptState.NotExecuted { nonexec_id: cur_id }
+                } else {
+                    AttemptState.Disputed
+                }
+            },
+        },
+    }
+}
+
+pub fn apply_orphan_scan(state: AttemptState) -> AttemptState {
+    match state {
+        AttemptState.Admitted => AttemptState.Unknown,
+        other => other,
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum WorkDisposition {
+    Disputed,
+    InFlight,
+    Unknown,
+    Accepted,
+    DispatchedUnverified,
+    BlockedCapacity,
+    ReplacementRequired,
+    LocalAbortLimit,
+    Unseen,
+    Eligible,
+}
+
+pub fn WorkDisposition.as_str(d: WorkDisposition) -> str {
+    match d {
+        WorkDisposition.Disputed => "disputed",
+        WorkDisposition.InFlight => "in_flight",
+        WorkDisposition.Unknown => "unknown",
+        WorkDisposition.Accepted => "accepted",
+        WorkDisposition.DispatchedUnverified => "dispatched_unverified",
+        WorkDisposition.BlockedCapacity => "blocked_capacity",
+        WorkDisposition.ReplacementRequired => "replacement_required",
+        WorkDisposition.LocalAbortLimit => "local_abort_limit",
+        WorkDisposition.Unseen => "unseen",
+        WorkDisposition.Eligible => "eligible",
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum NextAction {
+    Done,
+    Inspect,
+    RetrySameRequest,
+    FixInput,
+    OperatorRequired,
+}
+
+pub fn NextAction.as_str(n: NextAction) -> str {
+    match n {
+        NextAction.Done => "done",
+        NextAction.Inspect => "inspect",
+        NextAction.RetrySameRequest => "retry_same_request",
+        NextAction.FixInput => "fix_input",
+        NextAction.OperatorRequired => "operator_required",
+    }
+}
+
+pub fn exit_code_for_disposition(d: WorkDisposition) -> u8 {
+    match d {
+        WorkDisposition.Accepted | WorkDisposition.DispatchedUnverified => 0u8,
+        WorkDisposition.InFlight => 2u8,
+        WorkDisposition.BlockedCapacity
+        | WorkDisposition.ReplacementRequired
+        | WorkDisposition.LocalAbortLimit => 3u8,
+        WorkDisposition.Unknown | WorkDisposition.Disputed => 4u8,
+        WorkDisposition.Unseen | WorkDisposition.Eligible => 0u8,
+    }
+}
+
+pub fn next_action_for_disposition(d: WorkDisposition) -> NextAction {
+    match d {
+        WorkDisposition.Accepted | WorkDisposition.DispatchedUnverified => NextAction.Done,
+        WorkDisposition.InFlight => NextAction.Inspect,
+        WorkDisposition.BlockedCapacity
+        | WorkDisposition.ReplacementRequired
+        | WorkDisposition.LocalAbortLimit
+        | WorkDisposition.Unknown
+        | WorkDisposition.Disputed => NextAction.OperatorRequired,
+        WorkDisposition.Unseen | WorkDisposition.Eligible => NextAction.RetrySameRequest,
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct WorkSummary {
+    pub exists: bool,
+    pub total_attempts: u32,
+    pub revisions_used: u32,
+    pub max_attempts_per_work: u32,
+    pub max_revisions_per_work: u32,
+    pub current_rev_local_aborts: u32,
+    pub max_local_aborts_per_revision: u32,
+    pub any_disputed: bool,
+    pub any_in_flight: bool,
+    pub any_unknown: bool,
+    pub any_accepted: bool,
+    pub any_dispatched_unverified: bool,
+    pub current_rev_not_executed: bool,
+}
+
+priv fn sat_add_u32(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn empty_work_summary(
+    exists: bool,
+    revisions_used: u32,
+    max_attempts_per_work: u32,
+    max_revisions_per_work: u32,
+    max_local_aborts_per_revision: u32,
+) -> WorkSummary {
+    WorkSummary {
+        exists,
+        total_attempts: 0u32,
+        revisions_used,
+        max_attempts_per_work,
+        max_revisions_per_work,
+        current_rev_local_aborts: 0u32,
+        max_local_aborts_per_revision,
+        any_disputed: false,
+        any_in_flight: false,
+        any_unknown: false,
+        any_accepted: false,
+        any_dispatched_unverified: false,
+        current_rev_not_executed: false,
+    }
+}
+
+pub fn fold_attempt_into_summary(
+    s: WorkSummary,
+    current_revision: u32,
+    attempt_revision: u32,
+    state: AttemptStateKind,
+) -> WorkSummary {
+    let total: u32 = sat_add_u32(s.total_attempts, 1u32)
+    match state {
+        AttemptStateKind.Disputed => WorkSummary { total_attempts: total, any_disputed: true, ..s },
+        AttemptStateKind.Admitted => WorkSummary { total_attempts: total, any_in_flight: true, ..s },
+        AttemptStateKind.Unknown => WorkSummary { total_attempts: total, any_unknown: true, ..s },
+        AttemptStateKind.Accepted => WorkSummary { total_attempts: total, any_accepted: true, ..s },
+        AttemptStateKind.DispatchedUnverified => WorkSummary { total_attempts: total, any_dispatched_unverified: true, ..s },
+        AttemptStateKind.NotExecuted => {
+            let not_exec: bool = s.current_rev_not_executed || attempt_revision == current_revision
+            WorkSummary { total_attempts: total, current_rev_not_executed: not_exec, ..s }
+        },
+        AttemptStateKind.AbortedLocal => {
+            let aborts: u32 = if attempt_revision == current_revision {
+                sat_add_u32(s.current_rev_local_aborts, 1u32)
+            } else {
+                s.current_rev_local_aborts
+            }
+            WorkSummary { total_attempts: total, current_rev_local_aborts: aborts, ..s }
+        },
+    }
+}
+
+pub fn evaluate_work_disposition(s: WorkSummary) -> WorkDisposition {
+    if s.any_disputed { return WorkDisposition.Disputed }
+    if s.any_in_flight { return WorkDisposition.InFlight }
+    if s.any_unknown { return WorkDisposition.Unknown }
+    if s.any_accepted { return WorkDisposition.Accepted }
+    if s.any_dispatched_unverified { return WorkDisposition.DispatchedUnverified }
+    if s.total_attempts >= s.max_attempts_per_work { return WorkDisposition.BlockedCapacity }
+    if s.current_rev_not_executed {
+        if s.revisions_used >= s.max_revisions_per_work {
+            return WorkDisposition.BlockedCapacity
+        }
+        return WorkDisposition.ReplacementRequired
+    }
+    if !s.exists {
+        if s.max_revisions_per_work == 0u32 {
+            return WorkDisposition.BlockedCapacity
+        }
+        return WorkDisposition.Unseen
+    }
+    if s.current_rev_local_aborts >= s.max_local_aborts_per_revision {
+        return WorkDisposition.LocalAbortLimit
+    }
+    WorkDisposition.Eligible
+}
+
+pub fn permits_ordinary_admission(d: WorkDisposition) -> bool {
+    d is WorkDisposition.Unseen | WorkDisposition.Eligible
+}
+
+pub fn permits_replacement_admission(d: WorkDisposition, operator_confirmed: bool) -> bool {
+    operator_confirmed && (d is WorkDisposition.ReplacementRequired)
+}
+
+/// Linear capability proving durable admission + witness fence succeeded before wire dispatch.
+/// Must be consumed exactly once: either aborted locally before wire I/O, or moved into a
+/// `DispatchedLease` for a single physical dispatch.
+pub linear struct WriteTicket {
+    pub dispatch_seq: u64,
+    pub revision: u32,
+}
+
+/// Linear capability representing an in-flight physical wire dispatch that must be settled
+/// through the evidence lattice exactly once.
+pub linear struct DispatchedLease {
+    pub dispatch_seq: u64,
+    pub revision: u32,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct SettledTicket {
+    pub dispatch_seq: u64,
+    pub revision: u32,
+    pub final_state: AttemptState,
+    pub wire_sent: bool,
+}
+
+pub fn WriteTicket.admit(dispatch_seq: u64, revision: u32) -> WriteTicket {
+    WriteTicket { dispatch_seq, revision }
+}
+
+pub fn WriteTicket.abort_local(move ticket: WriteTicket) -> SettledTicket {
+    let WriteTicket { dispatch_seq, revision } = ticket
+    SettledTicket {
+        dispatch_seq,
+        revision,
+        final_state: AttemptState.AbortedLocal,
+        wire_sent: false,
+    }
+}
+
+pub fn WriteTicket.dispatch_wire(move ticket: WriteTicket) -> DispatchedLease {
+    let WriteTicket { dispatch_seq, revision } = ticket
+    DispatchedLease { dispatch_seq, revision }
+}
+
+pub fn DispatchedLease.settle(
+    move lease: DispatchedLease,
+    evidence: Evidence,
+    route_allows_lookup: bool,
+) -> SettledTicket {
+    let DispatchedLease { dispatch_seq, revision } = lease
+    let final_state: AttemptState = apply_evidence(AttemptState.Admitted, evidence, route_allows_lookup)
+    SettledTicket {
+        dispatch_seq,
+        revision,
+        final_state,
+        wire_sent: !(final_state is AttemptState.AbortedLocal),
+    }
+}

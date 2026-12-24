@@ -1,0 +1,187 @@
+namespace bspent.runtime.witness
+
+@derive(Eq, Show)
+pub struct WitnessError {
+    pub msg: str,
+}
+
+@derive(Eq, Show)
+pub struct WitnessRecord {
+    pub schema: u32,
+    pub authority_uuid: str,
+    pub dispatch_seq: u64,
+}
+
+pub fn default_anchor_dir_path() -> str needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+        e => fail WitnessError { msg: e.msg },
+    }
+    let home: str = try { bspent.runtime.os.account_home_for_uid(uid)? } catch {
+        e => fail WitnessError { msg: "cannot resolve controller passwd home: ${e.msg}" },
+    }
+    std.path.join(home, ".bspent-targets")
+}
+
+pub fn anchor_prefix(canonical_root: str) -> str {
+    let hex: str = bspent.core.json_strict.sha256_hex_str(canonical_root)
+    hex[0..32].clone()
+}
+
+pub fn open_verified_anchor_dir(anchor_path: str) -> std.os.DirFd needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+        e => fail WitnessError { msg: e.msg },
+    }
+    let exists: bool = match try std.sys.Fs.exists(anchor_path) {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+    if !exists {
+        let parent: str = try { std.path.parent(anchor_path)? } catch {
+            _ => fail WitnessError { msg: "anchor directory missing parent" },
+        }
+        let name: str = match anchor_path.split("/").get_view(anchor_path.split("/").len() - 1) {
+            .Some(s) => s.to_owned(),
+            .None => fail WitnessError { msg: "anchor directory missing name" },
+        }
+        let pfd: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(parent)? } catch {
+            e => fail WitnessError { msg: "cannot open anchor parent ${parent}: ${e.msg}" },
+        }
+        defer bspent.runtime.os.close_dir_quiet(move pfd)
+        let mk = try bspent.runtime.os.mkdirat_mode(pfd, name, 0o700u32)
+        if mk is .Err(e) {
+            if !e.already_exists {
+                fail WitnessError { msg: "cannot create anchor dir: ${e.msg}" }
+            }
+        } else {
+            // Fsync parent directory so the newly created anchor directory entry survives power loss.
+            try { bspent.runtime.os.fsync_dir(pfd)? } catch {
+                e => fail WitnessError { msg: "cannot fsync anchor parent dir: ${e.msg}" },
+            }
+        }
+    }
+    let dir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(anchor_path)? } catch {
+        e => fail WitnessError { msg: "cannot open anchor dir ${anchor_path}: ${e.msg}" },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move dir)
+    let meta = try { bspent.runtime.os.fstat_dir_meta(dir)? } catch {
+        e => fail WitnessError { msg: "cannot stat anchor dir: ${e.msg}" },
+    }
+    if !meta.is_dir || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 {
+        fail WitnessError { msg: "anchor directory ${anchor_path} must be controller-owned mode 0700" }
+    }
+    dir
+}
+
+pub fn acquire_lock_file(anchor_dir: std.os.DirFd, lock_name: str) -> std.os.Fd needs { bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+        e => fail WitnessError { msg: e.msg },
+    }
+    let lock_fd: std.os.Fd = try {
+        bspent.runtime.os.openat_rdwr_nofollow(anchor_dir, lock_name, .Some(0o600u32))?
+    } catch {
+        e => fail WitnessError { msg: "cannot open lock file ${lock_name}: ${e.msg}" },
+    }
+    errdefer bspent.runtime.os.close_fd_quiet(move lock_fd)
+    let meta = try { bspent.runtime.os.fstat_meta(lock_fd)? } catch {
+        e => fail WitnessError { msg: "cannot stat lock file ${lock_name}: ${e.msg}" },
+    }
+    if !meta.is_file || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 || meta.nlink != 1 {
+        fail WitnessError { msg: "lock file ${lock_name} must be regular, controller-owned, mode 0600, nlink=1" }
+    }
+    let locked: bool = try { bspent.runtime.os.try_lock_exclusive(lock_fd)? } catch {
+        e => fail WitnessError { msg: "flock failed: ${e.msg}" },
+    }
+    if !locked {
+        fail WitnessError { msg: "another daemon already holds the exclusive authority lock" }
+    }
+    lock_fd
+}
+
+priv fn parse_witness_json(raw: [u8]) -> WitnessRecord fails { WitnessError } {
+    let txt: str = try { std.text.from_utf8_slice(raw)? } catch {
+        _ => fail WitnessError { msg: "corrupt witness UTF-8" },
+    }
+    let doc: std.json.Value = try { bspent.core.json_strict.parse_strict_object(txt)? } catch {
+        e => fail WitnessError { msg: "corrupt witness JSON: ${e}" },
+    }
+    let .Some(sv) = doc.get_view("schema") else { fail WitnessError { msg: "witness missing schema" } }
+    let .Some(av) = doc.get_view("authority_uuid") else { fail WitnessError { msg: "witness missing authority_uuid" } }
+    let .Some(dv) = doc.get_view("dispatch_seq") else { fail WitnessError { msg: "witness missing dispatch_seq" } }
+    let schema_u64: u64 = try { std.num.parse_u64(sv.to_owned().encode())? } catch {
+        _ => fail WitnessError { msg: "corrupt witness schema" },
+    }
+    if schema_u64 != bspent.runtime.version.WITNESS_SCHEMA_VERSION.to_u64() {
+        fail WitnessError { msg: "unsupported witness schema ${schema_u64}" }
+    }
+    let std.json.Value.Str { value: uuid } = av.to_owned() else {
+        fail WitnessError { msg: "corrupt witness authority_uuid" }
+    }
+    let seq: u64 = try { std.num.parse_u64(dv.to_owned().encode())? } catch {
+        _ => fail WitnessError { msg: "corrupt witness dispatch_seq" },
+    }
+    WitnessRecord {
+        schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+        authority_uuid: uuid,
+        dispatch_seq: seq,
+    }
+}
+
+pub fn read_witness(anchor_dir: std.os.DirFd, witness_name: str) -> Option<WitnessRecord> needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+        e => fail WitnessError { msg: e.msg },
+    }
+    // Open with O_NONBLOCK so a FIFO planted at the witness path cannot hang before fstat!
+    let open_res = try bspent.runtime.os.openat_nofollow_rdonly(anchor_dir, witness_name, true)
+    let fd: std.os.Fd = match open_res {
+        .Ok(f) => f,
+        .Err(e) => {
+            if e.not_found { return .None }
+            fail WitnessError { msg: "cannot open witness ${witness_name}: ${e.msg}" }
+        },
+    }
+    defer bspent.runtime.os.close_fd_quiet(move fd)
+    let meta = try { bspent.runtime.os.fstat_meta(fd)? } catch {
+        e => fail WitnessError { msg: "cannot stat witness ${witness_name}: ${e.msg}" },
+    }
+    if !meta.is_file || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 || meta.nlink != 1 {
+        fail WitnessError { msg: "witness file ${witness_name} has invalid ownership, permissions, or hardlinks" }
+    }
+    let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(fd, 16 * 1024)? } catch {
+        e => fail WitnessError { msg: "cannot read witness: ${e.msg}" },
+    }
+    .Some(parse_witness_json(raw.view_of())?)
+}
+
+pub fn write_witness_atomic(
+    anchor_dir: std.os.DirFd,
+    witness_name: str,
+    rec: WitnessRecord,
+) needs { std.sys.Random, bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let rand: str = try { bspent.runtime.os.random_uuid_v4()? } catch {
+        e => fail WitnessError { msg: "entropy failed: ${e.msg}" },
+    }
+    let tmp_name: str = "${witness_name}.${rand[0..12]}.tmp"
+    let uuid_json: str = std.json.Value.Str { value: rec.authority_uuid.clone() }.encode()
+    let payload: str = "{\"schema\":${rec.schema},\"authority_uuid\":${uuid_json},\"dispatch_seq\":${rec.dispatch_seq}}\n"
+    let tmp: std.os.Fd = try { bspent.runtime.os.openat_create_new(anchor_dir, tmp_name, 0o600u32)? } catch {
+        e => fail WitnessError { msg: "cannot create witness temp file: ${e.msg}" },
+    }
+    let pb: [u8] = payload
+    let write_res = try {
+        bspent.runtime.os.write_fd_all(tmp, pb)?
+        bspent.runtime.os.fsync_fd(tmp)?
+    }
+    bspent.runtime.os.close_fd_quiet(move tmp)
+    if write_res is .Err(e) {
+        if (try bspent.runtime.os.unlink_in_dir(anchor_dir, tmp_name)) is .Err(_) { () }
+        fail WitnessError { msg: "cannot write/sync witness temp file: ${e.msg}" }
+    }
+    let ren_res = try bspent.runtime.os.rename_in_dir(anchor_dir, tmp_name, witness_name)
+    if ren_res is .Err(e) {
+        if (try bspent.runtime.os.unlink_in_dir(anchor_dir, tmp_name)) is .Err(_) { () }
+        fail WitnessError { msg: "cannot atomically replace witness: ${e.msg}" }
+    }
+    try { bspent.runtime.os.fsync_dir(anchor_dir)? } catch {
+        e => fail WitnessError { msg: "cannot fsync anchor dir after witness replace: ${e.msg}" },
+    }
+}

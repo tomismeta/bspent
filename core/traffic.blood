@@ -1,0 +1,483 @@
+namespace bspent.core.traffic
+
+pub const SUSPECT_WINDOW_MS: u64 = 90000u64
+pub const BASE_OPEN_SECONDS: u64 = 15u64
+pub const MAX_OPEN_SECONDS: u64 = 90u64
+pub const MAX_STAGGER_SECONDS: u8 = 5u8
+pub const MAX_STRIKES: u8 = 5u8
+pub const SENT_NEUTRAL_REARM_MS: u64 = 15000u64
+pub const DEFAULT_HEADERLESS_429_SECS: u64 = 30u64
+pub const GITHUB_SECONDARY_COOLDOWN_SECS: u64 = 60u64
+pub const MAX_RESTRICTION_SECS: u64 = 86400u64
+
+priv fn sat_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_sub_u64(a: u64, b: u64) -> u64 {
+    if a < b { 0u64 } else { a - b }
+}
+
+priv fn sat_mul_u64(a: u64, b: u64) -> u64 {
+    if a == 0u64 || b == 0u64 { return 0u64 }
+    if a > std.u64.MAX / b { std.u64.MAX } else { a * b }
+}
+
+priv fn sat_add_u8(a: u8, b: u8) -> u8 {
+    if a > std.u8.MAX - b { std.u8.MAX } else { a + b }
+}
+
+priv fn sat_add_i64(a: i64, b: i64) -> i64 {
+    if b > 0i64 && a > std.i64.MAX - b {
+        std.i64.MAX
+    } else if b < 0i64 && a < std.i64.MIN - b {
+        std.i64.MIN
+    } else {
+        a + b
+    }
+}
+
+priv fn sat_sub_pos_i64_to_u64(hi: i64, lo: i64) -> u64 {
+    if hi <= lo { return 0u64 }
+    if hi >= 0i64 && lo >= 0i64 {
+        return (hi - lo).to_u64()
+    }
+    if hi < 0i64 && lo < 0i64 {
+        return (hi - lo).to_u64()
+    }
+    // hi >= 0, lo < 0: difference is hi + (-lo) in u64 without signed overflow.
+    let lo_mag: u64 = if lo == std.i64.MIN {
+        (std.i64.MAX).to_u64() + 1u64
+    } else {
+        (-lo).to_u64()
+    }
+    sat_add_u64(hi.to_u64(), lo_mag)
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum BreakerState {
+    Closed,
+    Suspect,
+    Open,
+    HalfOpen,
+}
+
+pub fn BreakerState.as_str(s: BreakerState) -> str {
+    match s {
+        BreakerState.Closed => "closed",
+        BreakerState.Suspect => "suspect",
+        BreakerState.Open => "open",
+        BreakerState.HalfOpen => "half_open",
+    }
+}
+
+pub fn BreakerState.parse(s: str) -> Option<BreakerState> {
+    if s == "closed" { return .Some(BreakerState.Closed) }
+    if s == "suspect" { return .Some(BreakerState.Suspect) }
+    if s == "open" { return .Some(BreakerState.Open) }
+    if s == "half_open" { return .Some(BreakerState.HalfOpen) }
+    .None
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum BreakerEvent {
+    Success,
+    Outage,
+    ServiceUnavailable,
+    Neutral,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct Breaker {
+    pub state: BreakerState,
+    pub strikes: u8,
+    pub last_failure_ms: Option<u64>,
+    pub until_ms: u64,
+    pub owner: Option<u64>,
+    pub last_applied_start_seq: u64,
+}
+
+pub fn Breaker.new() -> Breaker {
+    Breaker {
+        state: BreakerState.Closed,
+        strikes: 0u8,
+        last_failure_ms: .None,
+        until_ms: 0u64,
+        owner: .None,
+        last_applied_start_seq: 0u64,
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ProbeClaim {
+    pub breaker: Breaker,
+    pub won: bool,
+}
+
+pub fn open_delay_ms(base_seconds: u64, stagger_seconds: u8) -> u64 {
+    let clamped_base: u64 = if base_seconds < MAX_OPEN_SECONDS { base_seconds } else { MAX_OPEN_SECONDS }
+    let avail: u64 = MAX_OPEN_SECONDS - clamped_base
+    let max_stagger: u64 = if MAX_STAGGER_SECONDS.to_u64() < avail { MAX_STAGGER_SECONDS.to_u64() } else { avail }
+    let st: u64 = if stagger_seconds.to_u64() < max_stagger { stagger_seconds.to_u64() } else { max_stagger }
+    sat_mul_u64(sat_add_u64(clamped_base, st), 1000u64)
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct BreakerEventInput {
+    pub event: BreakerEvent,
+    pub now_ms: u64,
+    pub seq: u64,
+    pub owner_opt: Option<u64>,
+    pub generation_matches: bool,
+    pub open_immediately: bool,
+    pub stagger_seconds: u8,
+}
+
+pub fn apply_breaker_event(breaker: Breaker, input: BreakerEventInput) -> Breaker {
+    let event = input.event
+    let now_ms = input.now_ms
+    let seq = input.seq
+    let owner_opt = input.owner_opt
+    let generation_matches = input.generation_matches
+    let open_immediately = input.open_immediately
+    let stagger_seconds = input.stagger_seconds
+    if !generation_matches || seq == 0u64 || seq <= breaker.last_applied_start_seq {
+        return breaker
+    }
+    if event is BreakerEvent.Neutral {
+        return breaker
+    }
+    if breaker.state is BreakerState.HalfOpen {
+        match (owner_opt, breaker.owner) {
+            (.Some(provided), .Some(current)) if provided == current => (),
+            _ => return breaker,
+        }
+    }
+    match event {
+        BreakerEvent.Success => Breaker {
+            state: BreakerState.Closed,
+            strikes: 0u8,
+            last_failure_ms: .None,
+            until_ms: 0u64,
+            owner: .None,
+            last_applied_start_seq: seq,
+        },
+        BreakerEvent.Outage | BreakerEvent.ServiceUnavailable => match breaker.state {
+            BreakerState.Closed | BreakerState.Suspect => {
+                let within_window: bool = (breaker.state is BreakerState.Suspect)
+                    && match breaker.last_failure_ms {
+                        .Some(prev) => prev <= now_ms && sat_sub_u64(now_ms, prev) < SUSPECT_WINDOW_MS,
+                        .None => false,
+                    }
+                if open_immediately || within_window {
+                    Breaker {
+                        state: BreakerState.Open,
+                        strikes: 2u8,
+                        last_failure_ms: .Some(now_ms),
+                        until_ms: sat_add_u64(now_ms, open_delay_ms(BASE_OPEN_SECONDS, stagger_seconds)),
+                        owner: .None,
+                        last_applied_start_seq: seq,
+                    }
+                } else {
+                    Breaker {
+                        state: BreakerState.Suspect,
+                        strikes: 1u8,
+                        last_failure_ms: .Some(now_ms),
+                        until_ms: 0u64,
+                        owner: .None,
+                        last_applied_start_seq: seq,
+                    }
+                }
+            },
+            BreakerState.Open => Breaker {
+                last_applied_start_seq: seq,
+                ..breaker
+            },
+            BreakerState.HalfOpen => {
+                let next_strikes: u8 = if breaker.strikes < 2u8 {
+                    3u8
+                } else {
+                    let inc: u8 = sat_add_u8(breaker.strikes, 1u8)
+                    if inc < MAX_STRIKES { inc } else { MAX_STRIKES }
+                }
+                let shift: u64 = (next_strikes - 2u8).to_u64()
+                let shifted: u64 = BASE_OPEN_SECONDS << shift
+                let base: u64 = if shifted < MAX_OPEN_SECONDS { shifted } else { MAX_OPEN_SECONDS }
+                Breaker {
+                    state: BreakerState.Open,
+                    strikes: next_strikes,
+                    last_failure_ms: .Some(now_ms),
+                    until_ms: sat_add_u64(now_ms, open_delay_ms(base, stagger_seconds)),
+                    owner: .None,
+                    last_applied_start_seq: seq,
+                }
+            },
+        },
+        BreakerEvent.Neutral => breaker,
+    }
+}
+
+pub fn claim_probe(breaker: Breaker, now_ms: u64, owner: u64, safe_probe: bool) -> ProbeClaim {
+    if safe_probe
+        && (breaker.state is BreakerState.Open)
+        && (breaker.owner is .None)
+        && now_ms >= breaker.until_ms
+    {
+        ProbeClaim {
+            breaker: Breaker {
+                state: BreakerState.HalfOpen,
+                owner: .Some(owner),
+                ..breaker
+            },
+            won: true,
+        }
+    } else {
+        ProbeClaim { breaker, won: false }
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ReleaseProbeInput {
+    pub owner: u64,
+    pub generation_matches: bool,
+    pub sent: bool,
+    pub now_ms: u64,
+}
+
+pub fn release_probe(breaker: Breaker, input: ReleaseProbeInput) -> Breaker {
+    let owner = input.owner
+    let generation_matches = input.generation_matches
+    let sent = input.sent
+    let now_ms = input.now_ms
+    let owner_matches: bool = match breaker.owner {
+        .Some(cur) => cur == owner,
+        .None => false,
+    }
+    if !generation_matches || !(breaker.state is BreakerState.HalfOpen) || !owner_matches {
+        return breaker
+    }
+    let until_ms: u64 = if sent {
+        sat_add_u64(now_ms, SENT_NEUTRAL_REARM_MS)
+    } else {
+        breaker.until_ms
+    }
+    Breaker {
+        state: BreakerState.Open,
+        owner: .None,
+        until_ms,
+        ..breaker
+    }
+}
+
+pub fn apply_oversized_response_breaker(
+    breaker: Breaker,
+    probe_owner: Option<u64>,
+    now_ms: u64,
+) -> Breaker {
+    match probe_owner {
+        .Some(owner) => release_probe(breaker, ReleaseProbeInput { owner, generation_matches: true, sent: true, now_ms }),
+        .None => breaker,
+    }
+}
+
+pub fn effective_restriction_remaining_secs(
+    server_not_before_unix: i64,
+    now_unix: i64,
+    restriction_until_mono_secs: u64,
+    now_mono_secs: u64,
+) -> u64 {
+    let mono_rem: u64 = sat_sub_u64(restriction_until_mono_secs, now_mono_secs)
+    let wall_rem: u64 = sat_sub_pos_i64_to_u64(server_not_before_unix, now_unix)
+    if wall_rem > mono_rem { wall_rem } else { mono_rem }
+}
+
+pub fn clamp_restriction_deadline(deadline_unix: i64, now_unix: i64) -> i64 {
+    let max_deadline: i64 = sat_add_i64(now_unix, MAX_RESTRICTION_SECS.to_i64())
+    if deadline_unix < max_deadline { deadline_unix } else { max_deadline }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum Github403Decision {
+    PermissionDenied,
+    PrimaryRateLimit(i64),
+    SecondaryRateLimit(i64),
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct Github403Input {
+    pub remaining_zero: bool,
+    pub reset_epoch: Option<i64>,
+    pub retry_after: Option<i64>,
+    pub secondary_body_signal: bool,
+    pub now_unix: i64,
+}
+
+pub fn classify_github_403(input: Github403Input) -> Github403Decision {
+    let remaining_zero = input.remaining_zero
+    let reset_epoch = input.reset_epoch
+    let retry_after = input.retry_after
+    let secondary_body_signal = input.secondary_body_signal
+    let now_unix = input.now_unix
+    if remaining_zero {
+        let valid_reset: Option<i64> = match reset_epoch {
+            .Some(r) if r > 0i64 => .Some(r),
+            _ => .None,
+        }
+        let base: i64 = match (valid_reset, retry_after) {
+            (.Some(r), .Some(ra)) => if r > ra { r } else { ra },
+            (.Some(r), .None) => r,
+            (.None, .Some(ra)) => ra,
+            (.None, .None) => sat_add_i64(now_unix, GITHUB_SECONDARY_COOLDOWN_SECS.to_i64()),
+        }
+        let min_next: i64 = sat_add_i64(now_unix, 1i64)
+        let floor: i64 = if base > min_next { base } else { min_next }
+        return Github403Decision.PrimaryRateLimit(clamp_restriction_deadline(floor, now_unix))
+    }
+    if retry_after is .Some(ra) {
+        return Github403Decision.SecondaryRateLimit(clamp_restriction_deadline(ra, now_unix))
+    }
+    if secondary_body_signal {
+        let floor: i64 = sat_add_i64(now_unix, GITHUB_SECONDARY_COOLDOWN_SECS.to_i64())
+        return Github403Decision.SecondaryRateLimit(clamp_restriction_deadline(floor, now_unix))
+    }
+    Github403Decision.PermissionDenied
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct RateLimit429Input {
+    pub is_github: bool,
+    pub remaining_zero: bool,
+    pub reset_epoch: Option<i64>,
+    pub retry_after: Option<i64>,
+    pub now_unix: i64,
+}
+
+pub fn classify_429(input: RateLimit429Input) -> i64 {
+    let is_github = input.is_github
+    let remaining_zero = input.remaining_zero
+    let reset_epoch = input.reset_epoch
+    let retry_after = input.retry_after
+    let now_unix = input.now_unix
+    let valid_reset: Option<i64> = if is_github && remaining_zero {
+        match reset_epoch {
+            .Some(r) if r > now_unix => .Some(r),
+            _ => .None,
+        }
+    } else {
+        .None
+    }
+    let base: i64 = match (valid_reset, retry_after) {
+        (.Some(r), .Some(ra)) => if r > ra { r } else { ra },
+        (.Some(r), .None) => r,
+        (.None, .Some(ra)) => ra,
+        (.None, .None) => sat_add_i64(now_unix, DEFAULT_HEADERLESS_429_SECS.to_i64()),
+    }
+    let min_next: i64 = sat_add_i64(now_unix, 1i64)
+    let floor: i64 = if base > min_next { base } else { min_next }
+    clamp_restriction_deadline(floor, now_unix)
+}
+
+/// Authority-specific deterministic breaker stagger in `0..=MAX_STAGGER_SECONDS` (inclusive) so
+/// distinct authorities with synchronized request sequences do not retry in lockstep after a
+/// shared upstream outage. Computed only when opening or reopening a breaker.
+pub fn deterministic_stagger_secs(authority_uuid: str, seq: u64) -> u8 {
+    let h = std.crypto.Sha256.new()
+    h.update(authority_uuid)
+    h.update(":")
+    h.update("${seq}")
+    let d: [u8; 32] = h.finish()
+    let v: u64 = (d[0].to_u64() << 24)
+        | (d[1].to_u64() << 16)
+        | (d[2].to_u64() << 8)
+        | d[3].to_u64()
+    (v % (MAX_STAGGER_SECONDS.to_u64() + 1u64)).to_u8()
+}
+
+/// Result of observing the host wall clock against the highest valid wall timestamp seen so far.
+@derive(Eq, Show)
+pub struct WallClockObservation {
+    pub last_valid_unix: i64,
+    pub discontinuity: Option<str>,
+    pub valid_for_dispatch: bool,
+}
+
+/// Pure wall-clock discontinuity detector: flags non-positive clocks (blocking
+/// outbound dispatch) and backward jumps without lowering the high-water mark or shortening
+/// monotonic traffic restrictions.
+pub fn observe_wall_clock(last_valid_unix: i64, now_unix: i64) -> WallClockObservation {
+    if now_unix <= 0i64 {
+        return WallClockObservation {
+            last_valid_unix,
+            discontinuity: .Some("non_positive_wall_clock"),
+            valid_for_dispatch: false,
+        }
+    }
+    if last_valid_unix > 0i64 && now_unix < last_valid_unix {
+        let delta: u64 = sat_sub_pos_i64_to_u64(last_valid_unix, now_unix)
+        return WallClockObservation {
+            last_valid_unix,
+            discontinuity: .Some("wall_clock_backward_${delta}s"),
+            valid_for_dispatch: true,
+        }
+    }
+    WallClockObservation {
+        last_valid_unix: now_unix,
+        discontinuity: .None,
+        valid_for_dispatch: true,
+    }
+}
+
+/// Encodes a conservative monotonic restriction duration marker into `restriction_reason` when
+/// wall time is non-positive so the restriction survives process restart. Never
+/// shortens an already-persisted marker duration.
+pub fn encode_invalid_clock_restriction_reason(
+    base_reason: str,
+    existing_reason: Option<str>,
+    dur_secs: u64,
+) -> str {
+    let clamped: u64 = if dur_secs == 0u64 {
+        1u64
+    } else if dur_secs > MAX_RESTRICTION_SECS {
+        MAX_RESTRICTION_SECS
+    } else {
+        dur_secs
+    }
+    let (_, prev_dur): (Option<str>, u64) = decode_invalid_clock_restriction_marker(existing_reason)
+    let final_dur: u64 = if prev_dur > clamped { prev_dur } else { clamped }
+    "${base_reason}:mono=${final_dur}"
+}
+
+/// Parses an optional `:mono=<secs>` invalid-clock restriction marker from `restriction_reason`,
+/// returning `(clean_reason, clamped_duration_secs)`.
+pub fn decode_invalid_clock_restriction_marker(reason: Option<str>) -> (Option<str>, u64) {
+    let .Some(raw) = reason else { return (.None, 0u64) }
+    let tag: str = ":mono="
+    let rb: [u8] = raw
+    let tb: [u8] = tag
+    if rb.len() <= tb.len() {
+        return (.Some(raw.clone()), 0u64)
+    }
+    let pos_opt: Option<u64> = for i in 0..(rb.len() - tb.len()) {
+        let ok: bool = for j in 0..tb.len() {
+            if rb[i + j] != tb[j] { break false }
+        } else {
+            true
+        }
+        if ok { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(pos) = pos_opt else {
+        return (.Some(raw.clone()), 0u64)
+    }
+    let base: str = raw[0..pos].clone()
+    let num_s: str = raw[(pos + tb.len())..rb.len()].clone()
+    let parsed: Option<u64> = try std.num.parse_u64(num_s)
+    match parsed {
+        .Some(v) if v > 0u64 => {
+            let clamped: u64 = if v > MAX_RESTRICTION_SECS { MAX_RESTRICTION_SECS } else { v }
+            (.Some(base), clamped)
+        },
+        _ => (.Some(raw.clone()), 0u64),
+    }
+}

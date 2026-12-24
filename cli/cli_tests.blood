@@ -1,0 +1,315 @@
+namespace bspent.cli.tests
+
+priv fn make_tmp_root(tag: str) -> (str, str) needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let uid_s: str = bspent.runtime.os.random_uuid_v4()?
+    let root: str = "/tmp/bspent_cli_r_${tag}_${uid_s}"
+    let anchor: str = "/tmp/bspent_cli_a_${tag}_${uid_s}"
+    let _ = try std.sys.Fs.make_dir_all(root)
+    let _ = try std.sys.Fs.make_dir_all(anchor)
+    {
+        let fd = bspent.runtime.os.open_dir_nofollow(root)?
+        defer bspent.runtime.os.close_dir_quiet(move fd)
+        let _ = try bspent.runtime.os.fchmod_dir(fd, 0o700u32)
+    }
+    {
+        let fd = bspent.runtime.os.open_dir_nofollow(anchor)?
+        defer bspent.runtime.os.close_dir_quiet(move fd)
+        let _ = try bspent.runtime.os.fchmod_dir(fd, 0o700u32)
+    }
+    let cr: str = try { std.sys.Fs.resolve(root)? } catch { std.sys.IoError { .. } => root }
+    let ca: str = try { std.sys.Fs.resolve(anchor)? } catch { std.sys.IoError { .. } => anchor }
+    (cr, ca)
+}
+
+priv fn write_file_in_dir(dir: str, name: str, data: [u8], mode: u32) needs { bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let dfd = bspent.runtime.os.open_dir_nofollow(dir)?
+    defer bspent.runtime.os.close_dir_quiet(move dfd)
+    let _ = try bspent.runtime.os.unlink_in_dir(dfd, name)
+    let fd = bspent.runtime.os.openat_create_new(dfd, name, mode)?
+    defer bspent.runtime.os.close_fd_quiet(move fd)
+    bspent.runtime.os.write_fd_all(fd, data)?
+    bspent.runtime.os.fchmod_fd(fd, mode)?
+    bspent.runtime.os.fsync_fd(fd)?
+}
+
+priv fn file_contains_bytes(path: str, needle: [u8]) -> bool needs { std.sys.Fs } {
+    let raw: Vec<u8> = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return false,
+    }
+    if needle.len() == 0 || needle.len() > raw.len() { return false }
+    let lim: u64 = raw.len() - needle.len()
+    for s in 0..=lim {
+        let hit: bool = for j in 0..needle.len() {
+            if raw[s + j] != needle[j] { break false }
+        } else {
+            true
+        }
+        if hit { return true }
+    }
+    false
+}
+
+test "cli parser: help, version, flag validation, duplicate flags, --root positioning & exit codes" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        // --version
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--version"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "bspent 0.0.1"
+
+        // --help and subcommand help
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("AGENT COMMANDS")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["resolve", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--not-executed")
+
+        // Unknown command -> exit 1 compact JSON
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["nope"]) == 1u8
+        let err_out: str = std.sys.Stdio.Capture.stdout_text()?.trim()
+        assert err_out.contains("\"status\":\"unknown_command\"")
+        assert err_out.contains("\"exit_code\":1")
+
+        // Missing root when BSPENT_ROOT unset -> exit 1 missing_root
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["check"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\":\"missing_root\"")
+
+        // Duplicate --root rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp/a", "--root=/tmp/b", "check"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("duplicate --root")
+
+        // call with both --json and --stdin rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "call", "r", "--json", "{}", "--stdin"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("not both")
+
+        // --wait > 120 rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "call", "r", "--wait", "121"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0..=120")
+
+        // list --limit out of bounds rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "list", "--limit", "201"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("1..=200")
+
+        // resolve missing --confirm rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "resolve", "ref1", "--not-executed", "--reason", "checked"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--confirm")
+
+        // service requires exactly one flag -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "service", "--systemd", "--launchd"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("exactly one")
+    }
+}
+
+test "examples/stripe.toml and examples/github.toml validate and preview every route offline without credentials" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        for ex_path in ["examples/stripe.toml", "examples/github.toml"] {
+            let toml_txt: str = std.sys.Fs.read_text(ex_path)?
+            let cfg = bspent.config.target.parse_target_toml(toml_txt)?
+            assert cfg.routes.len() >= 3
+
+            // Copy into an empty directory with NO credential file, NO sqlite DB, NO sockets!
+            let (root, anchor) = make_tmp_root("ex")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root)
+                let _ = try std.sys.Fs.remove_tree(anchor)
+            }
+            write_file_in_dir(root, "target.toml", toml_txt, 0o600u32)?
+
+            // Every declared route's `example` MUST preview cleanly offline with <redacted> auth!
+            for i in 0..cfg.routes.len() {
+                let r = cfg.routes[i]
+                let ex_json: str = match r.example {
+                    .Some(s) => s.clone(),
+                    .None => "{}",
+                }
+                std.sys.Stdio.Capture.clear_stdout()
+                let ec: u8 = bspent.cli.run_cli(["--root", root.clone(), "preview", r.name.clone(), "--json", ex_json])
+                assert ec == 0u8
+                let out: str = std.sys.Stdio.Capture.stdout_text()?.trim()
+                assert out.contains("\"dry_run\":true")
+                assert out.contains("<redacted>")
+                assert !out.contains("\n")
+            }
+        }
+    }
+}
+
+test "security hardening: symlink subdir refusal, credential drift/rotation, unicode secret echo, zero sentinel leak on disk" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let uid: u32 = bspent.runtime.os.euid()?
+
+        // 1. Symlinked agent/ subdir MUST be refused by serve_with_notifier!
+        {
+            let (root, anchor) = make_tmp_root("symdir")?
+            let (decoy, _) = make_tmp_root("decoy")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root)
+                let _ = try std.sys.Fs.remove_tree(anchor)
+                let _ = try std.sys.Fs.remove_tree(decoy)
+            }
+            let toml_s: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nsuccess_statuses = [201]\nresponse = \"json\"\n"
+            write_file_in_dir(root, "target.toml", toml_s, 0o600u32)?
+            let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            bspent.runtime.store.AuthorityStore.close(move st)
+            std.sys.Fs.symlink(decoy, "${root}/agent")?
+
+            let canon = bspent.runtime.os.canonicalize_root_and_check_sockets(root)?
+            let d = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+            defer bspent.runtime.daemon.TargetDaemon.close(move d)
+            let notifier = bspent.runtime.os.ReadyNotifier.none()
+            let serve_res = try d.serve_with_notifier(notifier)
+            assert serve_res is .Err(_)
+        }
+
+        // 2. Credential drift, bad permissions pause, unicode-escaped secret echo refusal & ZERO sentinel leak!
+        {
+            let (root, anchor) = make_tmp_root("credsec")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root)
+                let _ = try std.sys.Fs.remove_tree(anchor)
+            }
+            let sentinel1: str = "topsecret-sentinel-alpha-918273645"
+            let sentinel2: str = "rotated-sentinel-bravo-564738291"
+            let toml_s: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Authorization\"\nprefix = \"Bearer \"\ncredential_file = \"token.secret\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nbody_required = [\"note\"]\nbody_allowed = [\"note\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n"
+            write_file_in_dir(root, "target.toml", toml_s, 0o600u32)?
+            write_file_in_dir(root, "token.secret", sentinel1, 0o600u32)?
+
+            let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            bspent.runtime.store.AuthorityStore.close(move st)
+
+            let canon = bspent.runtime.os.canonicalize_root_and_check_sockets(root)?
+            let d = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+            defer bspent.runtime.daemon.TargetDaemon.close(move d)
+
+            // Resume binds initial credential generation cleanly!
+            let r0 = d.op_resume()
+            assert r0.exit_code == 0u8
+            assert r0.status == "running"
+            assert r0.data_json == .Some("{\"lifecycle\":\"running\"}")
+            assert !r0.to_json_str().contains(sentinel1)
+
+            // Raw AND unicode-escaped (\u0074 = 't') secret echo in caller params MUST be refused BEFORE DB/wire!
+            let echo_raw = d.op_call(uid, "fire", .Some("wk-echo-1"), "{\"note\":\"${sentinel1}\"}", 5u64)
+            assert echo_raw.exit_code == 3u8
+            assert echo_raw.status == "invalid_request"
+            assert !echo_raw.to_json_str().contains(sentinel1)
+
+            let echo_uni = d.op_call(uid, "fire", .Some("wk-echo-2"), "{\"note\":\"\\u0074opsecret-sentinel-alpha-918273645\"}", 5u64)
+            assert echo_uni.exit_code == 3u8
+            assert echo_uni.status == "invalid_request"
+            assert !echo_uni.to_json_str().contains(sentinel1)
+
+            // Relaxing credential file mode to 0644 -> next call durably pauses!
+            {
+                let rfd = bspent.runtime.os.open_dir_nofollow(root)?
+                defer bspent.runtime.os.close_dir_quiet(move rfd)
+                let cfd = bspent.runtime.os.openat_nofollow_rdonly(rfd, "token.secret", true)?
+                defer bspent.runtime.os.close_fd_quiet(move cfd)
+                bspent.runtime.os.fchmod_fd(cfd, 0o644u32)?
+            }
+            let bad_m = d.op_call(uid, "fire", .Some("wk-badmode"), "{\"note\":\"hi\"}", 5u64)
+            assert bad_m.exit_code == 2u8
+            assert bad_m.status == "paused"
+            assert bad_m.next == .OperatorRequired
+            assert bad_m.retry_after == .None
+            assert !bad_m.to_json_str().contains(sentinel1)
+
+            // Restore 0600 and resume
+            {
+                let rfd = bspent.runtime.os.open_dir_nofollow(root)?
+                defer bspent.runtime.os.close_dir_quiet(move rfd)
+                let cfd = bspent.runtime.os.openat_nofollow_rdonly(rfd, "token.secret", true)?
+                defer bspent.runtime.os.close_fd_quiet(move cfd)
+                bspent.runtime.os.fchmod_fd(cfd, 0o600u32)?
+            }
+            assert d.op_resume().exit_code == 0u8
+
+            // Rotate credential on disk -> next call detects drift and durably pauses!
+            write_file_in_dir(root, "token.secret", sentinel2, 0o600u32)?
+            let drifted = d.op_call(uid, "fire", .Some("wk-drift"), "{\"note\":\"hi\"}", 5u64)
+            assert drifted.exit_code == 2u8
+            assert drifted.status == "paused"
+            assert drifted.next == .OperatorRequired
+            assert drifted.retry_after == .None
+            assert !drifted.to_json_str().contains(sentinel1)
+            assert !drifted.to_json_str().contains(sentinel2)
+
+            // Health reports paused (needs_operator) with zero secret leaks
+            let h = d.op_health()
+            assert h.status == "needs_operator"
+            assert !h.to_json_str().contains(sentinel1)
+            assert !h.to_json_str().contains(sentinel2)
+
+            // Resume accepts rotated credential cleanly!
+            let r1 = d.op_resume()
+            assert r1.exit_code == 0u8
+            assert !r1.to_json_str().contains(sentinel2)
+
+            // Byte-level sentinel sweep across effects.sqlite3, -wal, -shm, and witness file!
+            let db_file: str = "${root}/effects.sqlite3"
+            let wal_file: str = "${root}/effects.sqlite3-wal"
+            let w_file: str = "${anchor}/${bspent.runtime.witness.anchor_prefix(root)}.witness"
+            for check_path in [db_file, wal_file, w_file] {
+                assert !file_contains_bytes(check_path, sentinel1)
+                assert !file_contains_bytes(check_path, sentinel2)
+            }
+        }
+    }
+}

@@ -1,0 +1,449 @@
+namespace bspent.core.kernel
+
+/// Closed observable outcome returned by the pure authority kernel, matching the write-fence
+/// `exit_code` (0..=4), `status`, `next`, and `replayed` wire contract.
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum KernelStatus {
+    Ready,
+    Admitted,
+    InFlight,
+    DispatchedUnverified,
+    Accepted,
+    NotExecuted,
+    Unknown,
+    Disputed,
+    AbortedLocal,
+    WorkBindingConflict,
+    ReplacementRequired,
+    BlockedCapacity,
+    LocalAbortLimit,
+    TargetNotRunning,
+    Draining,
+    ContinuityFault,
+    InvalidTransition,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct KernelReply {
+    pub exit_code: u8,
+    pub ok: bool,
+    pub status: KernelStatus,
+    pub next: bspent.core.work.NextAction,
+    pub replayed: bool,
+    pub wire_dispatched: bool,
+}
+
+priv fn make_reply(
+    exit_code: u8,
+    ok: bool,
+    status: KernelStatus,
+    next: bspent.core.work.NextAction,
+    replayed: bool,
+    wire_dispatched: bool,
+) -> KernelReply {
+    KernelReply { exit_code, ok, status, next, replayed, wire_dispatched }
+}
+
+/// Pure single-work authority state kernel (`caps: []`, zero ambient I/O).
+/// Tracks one `(work_key, revision)` family with durable DB sequence, external witness sequence,
+/// authority continuity, crash/orphan recovery, and linear-ticket-gated wire dispatch.
+@derive(Eq, Hash, Show)
+pub struct AuthorityKernel {
+    pub lifecycle: bspent.core.policy.Lifecycle,
+    pub draining: bool,
+    pub storage_fault: bool,
+    pub witness_uuid_ok: bool,
+    pub db_dispatch_seq: u64,
+    pub witness_dispatch_seq: u64,
+    pub work_exists: bool,
+    pub bound_intent: u8,
+    pub current_revision: u32,
+    pub revisions_used: u32,
+    pub total_attempts: u32,
+    pub current_rev_local_aborts: u32,
+    pub max_attempts: u32,
+    pub max_revisions: u32,
+    pub max_local_aborts: u32,
+    pub route_allows_lookup: bool,
+    pub has_attempt: bool,
+    pub attempt_revision: u32,
+    pub attempt_state: bspent.core.work.AttemptState,
+    pub any_disputed: bool,
+    pub any_accepted: bool,
+    pub any_dispatched_unverified: bool,
+    pub any_unknown: bool,
+    pub wire_dispatches_rev0: u8,
+    pub wire_dispatches_rev1: u8,
+    pub crashed: bool,
+}
+
+pub fn AuthorityKernel.fresh(
+    max_attempts: u32,
+    max_revisions: u32,
+    max_local_aborts: u32,
+    route_allows_lookup: bool,
+) -> AuthorityKernel {
+    AuthorityKernel {
+        lifecycle: bspent.core.policy.Lifecycle.Unbound,
+        draining: false,
+        storage_fault: false,
+        witness_uuid_ok: true,
+        db_dispatch_seq: 0u64,
+        witness_dispatch_seq: 0u64,
+        work_exists: false,
+        bound_intent: 0u8,
+        current_revision: 0u32,
+        revisions_used: 0u32,
+        total_attempts: 0u32,
+        current_rev_local_aborts: 0u32,
+        max_attempts,
+        max_revisions,
+        max_local_aborts,
+        route_allows_lookup,
+        has_attempt: false,
+        attempt_revision: 0u32,
+        attempt_state: bspent.core.work.AttemptState.AbortedLocal,
+        any_disputed: false,
+        any_accepted: false,
+        any_dispatched_unverified: false,
+        any_unknown: false,
+        wire_dispatches_rev0: 0u8,
+        wire_dispatches_rev1: 0u8,
+        crashed: false,
+    }
+}
+
+pub fn AuthorityKernel.continuity_ok(k: AuthorityKernel) -> bool {
+    k.witness_uuid_ok && !k.storage_fault && k.witness_dispatch_seq <= k.db_dispatch_seq
+}
+
+pub fn AuthorityKernel.work_summary(k: AuthorityKernel) -> bspent.core.work.WorkSummary {
+    let cur_in_flight: bool = k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Admitted)
+    let cur_disputed: bool = k.any_disputed || (k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Disputed))
+    let cur_unknown: bool = k.any_unknown || (k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Unknown))
+    let cur_accepted: bool = k.any_accepted || (k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Accepted { .. }))
+    let cur_unverified: bool = k.any_dispatched_unverified || (k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.DispatchedUnverified { .. }))
+    let cur_not_exec: bool = k.has_attempt
+        && k.attempt_revision == k.current_revision
+        && (k.attempt_state is bspent.core.work.AttemptState.NotExecuted { .. })
+    bspent.core.work.WorkSummary {
+        exists: k.work_exists,
+        total_attempts: k.total_attempts,
+        revisions_used: k.revisions_used,
+        max_attempts_per_work: k.max_attempts,
+        max_revisions_per_work: k.max_revisions,
+        current_rev_local_aborts: k.current_rev_local_aborts,
+        max_local_aborts_per_revision: k.max_local_aborts,
+        any_disputed: cur_disputed,
+        any_in_flight: cur_in_flight,
+        any_unknown: cur_unknown,
+        any_accepted: cur_accepted,
+        any_dispatched_unverified: cur_unverified,
+        current_rev_not_executed: cur_not_exec,
+    }
+}
+
+pub fn AuthorityKernel.disposition(k: AuthorityKernel) -> bspent.core.work.WorkDisposition {
+    bspent.core.work.evaluate_work_disposition(k.work_summary())
+}
+
+@derive(Eq, Hash, Show)
+pub struct KernelStep {
+    pub next_state: AuthorityKernel,
+    pub reply: KernelReply,
+}
+
+priv fn reply_for_disposition(d: bspent.core.work.WorkDisposition, replayed: bool) -> KernelReply {
+    let code: u8 = bspent.core.work.exit_code_for_disposition(d)
+    let next: bspent.core.work.NextAction = bspent.core.work.next_action_for_disposition(d)
+    let status: KernelStatus = match d {
+        bspent.core.work.WorkDisposition.Disputed => KernelStatus.Disputed,
+        bspent.core.work.WorkDisposition.InFlight => KernelStatus.InFlight,
+        bspent.core.work.WorkDisposition.Unknown => KernelStatus.Unknown,
+        bspent.core.work.WorkDisposition.Accepted => KernelStatus.Accepted,
+        bspent.core.work.WorkDisposition.DispatchedUnverified => KernelStatus.DispatchedUnverified,
+        bspent.core.work.WorkDisposition.BlockedCapacity => KernelStatus.BlockedCapacity,
+        bspent.core.work.WorkDisposition.ReplacementRequired => KernelStatus.ReplacementRequired,
+        bspent.core.work.WorkDisposition.LocalAbortLimit => KernelStatus.LocalAbortLimit,
+        bspent.core.work.WorkDisposition.Unseen | bspent.core.work.WorkDisposition.Eligible => KernelStatus.Ready,
+    }
+    make_reply(code, code == 0u8, status, next, replayed, false)
+}
+
+pub fn AuthorityKernel.bind_and_resume(k: AuthorityKernel) -> KernelStep {
+    if k.crashed || !k.continuity_ok() {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(4u8, false, KernelStatus.ContinuityFault, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+    let next: AuthorityKernel = AuthorityKernel {
+        lifecycle: bspent.core.policy.Lifecycle.Running,
+        draining: false,
+        ..k.clone()
+    }
+    KernelStep {
+        next_state: next,
+        reply: make_reply(0u8, true, KernelStatus.Ready, bspent.core.work.NextAction.Done, false, false),
+    }
+}
+
+pub fn AuthorityKernel.pause(k: AuthorityKernel) -> KernelStep {
+    if k.crashed {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(4u8, false, KernelStatus.ContinuityFault, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+    let next: AuthorityKernel = AuthorityKernel {
+        lifecycle: bspent.core.policy.Lifecycle.Paused,
+        ..k.clone()
+    }
+    KernelStep {
+        next_state: next,
+        reply: make_reply(0u8, true, KernelStatus.Ready, bspent.core.work.NextAction.Done, false, false),
+    }
+}
+
+/// Admits a call for `intent` under the tracked `work_key` (if eligible) and persists both SQLite
+/// `dispatch_seq` and external witness atomically before wire dispatch can occur.
+pub fn AuthorityKernel.submit_call(k: AuthorityKernel, intent: u8) -> KernelStep {
+    if k.crashed || !k.continuity_ok() {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(4u8, false, KernelStatus.ContinuityFault, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+    if k.draining {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(2u8, false, KernelStatus.Draining, bspent.core.work.NextAction.RetrySameRequest, false, false),
+        }
+    }
+    if !(k.lifecycle is bspent.core.policy.Lifecycle.Running) {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(3u8, false, KernelStatus.TargetNotRunning, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+    if k.work_exists && k.bound_intent != intent {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(3u8, false, KernelStatus.WorkBindingConflict, bspent.core.work.NextAction.FixInput, false, false),
+        }
+    }
+
+    let disp: bspent.core.work.WorkDisposition = k.disposition()
+    if disp is bspent.core.work.WorkDisposition.Accepted | bspent.core.work.WorkDisposition.DispatchedUnverified {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: reply_for_disposition(disp, true),
+        }
+    }
+    if !bspent.core.work.permits_ordinary_admission(disp) {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: reply_for_disposition(disp, false),
+        }
+    }
+
+    let next_seq: u64 = k.db_dispatch_seq + 1u64
+    let rev_used: u32 = if k.work_exists { k.revisions_used } else { 1u32 }
+    let next: AuthorityKernel = AuthorityKernel {
+        db_dispatch_seq: next_seq,
+        witness_dispatch_seq: next_seq,
+        work_exists: true,
+        bound_intent: intent,
+        revisions_used: rev_used,
+        total_attempts: k.total_attempts + 1u32,
+        has_attempt: true,
+        attempt_revision: k.current_revision,
+        attempt_state: bspent.core.work.AttemptState.Admitted,
+        ..k.clone()
+    }
+    KernelStep {
+        next_state: next,
+        reply: make_reply(2u8, false, KernelStatus.InFlight, bspent.core.work.NextAction.Inspect, false, false),
+    }
+}
+
+/// Settles an in-flight `Admitted` attempt via Blood's linear `WriteTicket`:
+/// - `pre_wire_abort == true`: consumes `WriteTicket.abort_local` (zero wire dispatch).
+/// - `pre_wire_abort == false`: moves `WriteTicket` into `DispatchedLease` (exactly one wire
+///   dispatch) and settles it through `apply_evidence`.
+pub fn AuthorityKernel.execute_admitted(
+    k: AuthorityKernel,
+    pre_wire_abort: bool,
+    ev: bspent.core.work.Evidence,
+) -> KernelStep {
+    if k.crashed || !k.has_attempt || !(k.attempt_state is bspent.core.work.AttemptState.Admitted) {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(3u8, false, KernelStatus.InvalidTransition, bspent.core.work.NextAction.Inspect, false, false),
+        }
+    }
+    // Require witness durability before physical wire dispatch.
+    if !pre_wire_abort && k.witness_dispatch_seq < k.db_dispatch_seq {
+        return KernelStep {
+            next_state: AuthorityKernel { storage_fault: true, ..k.clone() },
+            reply: make_reply(4u8, false, KernelStatus.ContinuityFault, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+
+    let ticket: bspent.core.work.WriteTicket = bspent.core.work.WriteTicket.admit(k.db_dispatch_seq, k.attempt_revision)
+    let settled: bspent.core.work.SettledTicket = if pre_wire_abort {
+        ticket.abort_local()
+    } else {
+        let lease: bspent.core.work.DispatchedLease = ticket.dispatch_wire()
+        lease.settle(ev, k.route_allows_lookup)
+    }
+
+    let w0: u8 = if settled.wire_sent && settled.revision == 0u32 { k.wire_dispatches_rev0 + 1u8 } else { k.wire_dispatches_rev0 }
+    let w1: u8 = if settled.wire_sent && settled.revision == 1u32 { k.wire_dispatches_rev1 + 1u8 } else { k.wire_dispatches_rev1 }
+    let aborts: u32 = if settled.final_state is bspent.core.work.AttemptState.AbortedLocal {
+        k.current_rev_local_aborts + 1u32
+    } else {
+        k.current_rev_local_aborts
+    }
+
+    let next: AuthorityKernel = AuthorityKernel {
+        attempt_state: settled.final_state,
+        current_rev_local_aborts: aborts,
+        wire_dispatches_rev0: w0,
+        wire_dispatches_rev1: w1,
+        ..k.clone()
+    }
+
+    let rep: KernelReply = match settled.final_state {
+        bspent.core.work.AttemptState.AbortedLocal =>
+            make_reply(2u8, false, KernelStatus.AbortedLocal, bspent.core.work.NextAction.RetrySameRequest, false, false),
+        bspent.core.work.AttemptState.DispatchedUnverified { .. } =>
+            make_reply(0u8, true, KernelStatus.DispatchedUnverified, bspent.core.work.NextAction.Done, false, true),
+        bspent.core.work.AttemptState.Accepted { .. } =>
+            make_reply(0u8, true, KernelStatus.Accepted, bspent.core.work.NextAction.Done, false, true),
+        bspent.core.work.AttemptState.NotExecuted { .. } =>
+            make_reply(3u8, false, KernelStatus.NotExecuted, bspent.core.work.NextAction.OperatorRequired, false, true),
+        bspent.core.work.AttemptState.Unknown =>
+            make_reply(4u8, false, KernelStatus.Unknown, bspent.core.work.NextAction.OperatorRequired, false, true),
+        bspent.core.work.AttemptState.Disputed =>
+            make_reply(4u8, false, KernelStatus.Disputed, bspent.core.work.NextAction.OperatorRequired, false, true),
+        bspent.core.work.AttemptState.Admitted =>
+            make_reply(2u8, false, KernelStatus.InFlight, bspent.core.work.NextAction.Inspect, false, settled.wire_sent),
+    }
+
+    KernelStep { next_state: next, reply: rep }
+}
+
+/// Applies reconciliation evidence (lookup or operator attestation) to the current attempt.
+pub fn AuthorityKernel.reconcile(
+    k: AuthorityKernel,
+    ev: bspent.core.work.Evidence,
+) -> KernelStep {
+    if k.crashed || !k.has_attempt || (k.attempt_state is bspent.core.work.AttemptState.Admitted) {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(3u8, false, KernelStatus.InvalidTransition, bspent.core.work.NextAction.Inspect, false, false),
+        }
+    }
+    let updated: bspent.core.work.AttemptState = bspent.core.work.apply_evidence(k.attempt_state, ev, k.route_allows_lookup)
+    let next: AuthorityKernel = AuthorityKernel {
+        attempt_state: updated,
+        any_disputed: k.any_disputed || (updated is bspent.core.work.AttemptState.Disputed),
+        ..k.clone()
+    }
+    let disp: bspent.core.work.WorkDisposition = next.disposition()
+    KernelStep {
+        next_state: next,
+        reply: reply_for_disposition(disp, false),
+    }
+}
+
+/// Operator-confirmed replacement authorization after `NotExecuted` (`revision -> revision + 1`).
+pub fn AuthorityKernel.authorize_replacement(
+    k: AuthorityKernel,
+    operator_confirmed: bool,
+) -> KernelStep {
+    if k.crashed || !k.continuity_ok() {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: make_reply(4u8, false, KernelStatus.ContinuityFault, bspent.core.work.NextAction.OperatorRequired, false, false),
+        }
+    }
+    let disp: bspent.core.work.WorkDisposition = k.disposition()
+    if !bspent.core.work.permits_replacement_admission(disp, operator_confirmed) {
+        return KernelStep {
+            next_state: k.clone(),
+            reply: reply_for_disposition(disp, false),
+        }
+    }
+    let next: AuthorityKernel = AuthorityKernel {
+        current_revision: k.current_revision + 1u32,
+        revisions_used: k.revisions_used + 1u32,
+        current_rev_local_aborts: 0u32,
+        ..k.clone()
+    }
+    KernelStep {
+        next_state: next,
+        reply: make_reply(0u8, true, KernelStatus.Ready, bspent.core.work.NextAction.RetrySameRequest, false, false),
+    }
+}
+
+/// Simulates daemon crash (`SIGKILL`) + restart orphan scan (`Admitted -> Unknown`).
+pub fn AuthorityKernel.crash(k: AuthorityKernel, wire_may_have_sent: bool) -> AuthorityKernel {
+    let w0: u8 = if wire_may_have_sent && k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Admitted) && k.attempt_revision == 0u32 {
+        k.wire_dispatches_rev0 + 1u8
+    } else {
+        k.wire_dispatches_rev0
+    }
+    let w1: u8 = if wire_may_have_sent && k.has_attempt && (k.attempt_state is bspent.core.work.AttemptState.Admitted) && k.attempt_revision == 1u32 {
+        k.wire_dispatches_rev1 + 1u8
+    } else {
+        k.wire_dispatches_rev1
+    }
+    AuthorityKernel {
+        crashed: true,
+        wire_dispatches_rev0: w0,
+        wire_dispatches_rev1: w1,
+        ..k.clone()
+    }
+}
+
+pub fn AuthorityKernel.recover_restart(k: AuthorityKernel) -> AuthorityKernel {
+    if !k.crashed { return k.clone() }
+    let scanned: bspent.core.work.AttemptState = if k.has_attempt {
+        bspent.core.work.apply_orphan_scan(k.attempt_state)
+    } else {
+        k.attempt_state
+    }
+    let fault: bool = k.storage_fault || !k.witness_uuid_ok || k.witness_dispatch_seq > k.db_dispatch_seq
+    AuthorityKernel {
+        crashed: false,
+        draining: false,
+        storage_fault: fault,
+        attempt_state: scanned,
+        ..k.clone()
+    }
+}
+
+/// Simulates restoring a stale SQLite backup while the newer external witness survives.
+pub fn AuthorityKernel.restore_stale_db(k: AuthorityKernel) -> AuthorityKernel {
+    if k.db_dispatch_seq == 0u64 { return k.clone() }
+    AuthorityKernel {
+        crashed: true,
+        db_dispatch_seq: k.db_dispatch_seq - 1u64,
+        has_attempt: false,
+        work_exists: false,
+        bound_intent: 0u8,
+        attempt_revision: 0u32,
+        attempt_state: bspent.core.work.AttemptState.AbortedLocal,
+        total_attempts: 0u32,
+        revisions_used: 0u32,
+        current_revision: 0u32,
+        current_rev_local_aborts: 0u32,
+        any_disputed: false,
+        any_accepted: false,
+        any_dispatched_unverified: false,
+        any_unknown: false,
+        ..k.clone()
+    }
+}

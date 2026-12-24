@@ -1,0 +1,2609 @@
+namespace bspent.runtime.daemon
+
+// Single-reactor Poll/TimerHeap/Signals daemon architecture:
+//   - Main thread: `std.sys.Poll` + `std.sys.TimerHeap` + `std.sys.Signals` + `Poller.waker` IPC Reactor
+//     owning all accepted linear socket FDs in generation-tagged slots with incremental frame reading,
+//     hard role-separated + global aggregate byte credits, vectored reply writes, nonblocking overload
+//     rejection, write-half-close preservation, admin priority, and single-deadline storage-independent
+//     graceful drain covering final storage teardown.
+//   - 1 Serialized Authority Owner task owning SQLite/StmtBank/credentials/breaker/waiters
+//     (`std.SecureMap` keyed by work_key) with exact disconnect/timeout cancellation, bounded pending
+//     queues, and priority Completions > Admin > Pending Admin > Pending Agent > Agent.
+//   - 5 Fixed Outbound HTTP/TLS lanes (4 agent-eligible + 1 reserved for admin), capping daemon
+//     execution at <= 8 steady OS threads regardless of burst concurrency.
+
+priv const OUTBOUND_LANES: u64 = 5u64
+priv const AGENT_OUTBOUND_MAX: u64 = 4u64
+priv const MAX_REJECTION_SLOTS: u64 = 16u64
+priv const REJECTION_WRITE_TIMEOUT_NS: u64 = 250_000_000u64
+priv const REQUEST_FRAME_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const REPLY_WRITE_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const IPC_READ_INIT_CAP: u64 = 4_096u64
+priv const IPC_READ_CHUNK_MAX: u64 = 16_384u64
+priv const LARGE_BODY_THRESHOLD: u64 = 32_768u64
+priv const MAX_CONCURRENT_LARGE_AGENT_BODIES: u64 = 4u64
+priv const MAX_AGGREGATE_IPC_IN_BYTES: u64 = 4_194_304u64
+priv const MAX_AGENT_IPC_IN_BYTES: u64 = 3_145_728u64
+priv const MAX_AGGREGATE_IPC_OUT_BYTES: u64 = 6_291_456u64
+priv const MAX_AGENT_IPC_OUT_BYTES: u64 = 4_718_592u64
+priv const MAX_PENDING_ADMIN_REQS: u64 = 64u64
+priv const MAX_PENDING_AGENT_REQS: u64 = 64u64
+priv const MAX_PENDING_AGENT_BYTES: u64 = 2_097_152u64
+priv const MAX_PENDING_TOTAL_BYTES: u64 = 3_145_728u64
+priv const MAX_PENDING_DRAIN_PER_TICK: u64 = 16u64
+
+priv const TOKEN_AGENT_LISTEN: u64 = 1u64
+priv const TOKEN_ADMIN_LISTEN: u64 = 2u64
+priv const TOKEN_SIGNALS: u64 = 3u64
+priv const SHUTDOWN_TIMER_SLOT: u64 = 0u64
+
+priv fn slot_to_token(slot: u64, gen: u32) -> std.sys.Token {
+    let raw: u64 = (((gen.to_u64() & 0x0FFF_FFFFu64) << 20) | (slot & 0xF_FFFFu64)) + 16u64
+    std.sys.Token { raw }
+}
+
+priv fn token_to_slot_gen(tok: std.sys.Token) -> Option<(u64, u32)> {
+    if tok.raw < 16u64 || tok.raw >= std.sys.TIMER_TOKEN_TAG { return .None }
+    let v: u64 = tok.raw - 16u64
+    .Some((v & 0xF_FFFFu64, (v >> 20).to_u32()))
+}
+
+priv fn slot_timer_id(slot: u64) -> u64 { slot + 1u64 }
+
+priv enum ConnSlotPhase {
+    Free,
+    WritingPreface {
+        fd: std.os.Fd,
+        role: SocketRole,
+        peer_uid: u32,
+        buf: [u8; 10],
+        off: u64,
+        is_rejection: bool,
+    },
+    ReadingHead {
+        fd: std.os.Fd,
+        role: SocketRole,
+        peer_uid: u32,
+        buf: [u8; 8],
+        filled: u64,
+    },
+    ReadingBody {
+        fd: std.os.Fd,
+        role: SocketRole,
+        peer_uid: u32,
+        expected: u64,
+        buf: std.bytes.Bytes,
+        charged: u64,
+        is_large: bool,
+    },
+    InFlight {
+        fd: std.os.Fd,
+        role: SocketRole,
+        peer_uid: u32,
+        wait_work_key: Option<str>,
+        wait_attempt_ref: Option<str>,
+        read_closed: bool,
+    },
+    WritingReply {
+        fd: std.os.Fd,
+        role: SocketRole,
+        len_hdr: [u8; 4],
+        body: std.bytes.Bytes,
+        off: u64,
+        charged: u64,
+    },
+}
+
+priv struct ConnSlot {
+    pub phase: ConnSlotPhase,
+}
+
+priv enum AuthPayload {
+    Agent(bspent.runtime.ipc.AgentRequest),
+    Admin(bspent.runtime.ipc.AdminRequest),
+}
+
+priv struct AuthReq {
+    pub slot: u64,
+    pub gen: u32,
+    pub peer_uid: u32,
+    pub role: SocketRole,
+    pub payload_bytes: u64,
+    pub payload: AuthPayload,
+}
+
+priv struct CancelEvent {
+    pub slot: u64,
+    pub gen: u32,
+    pub wait_work_key: Option<str>,
+}
+
+priv struct AuthInbox {
+    pub admin_cmds: Vec<AuthReq>,
+    pub agent_cmds: Vec<AuthReq>,
+    pub cancels: Vec<CancelEvent>,
+    pub shutdown: bool,
+}
+
+priv enum ReactorEvent {
+    Reply {
+        slot: u64,
+        gen: u32,
+        resp: bspent.runtime.ipc.IpcResponse,
+    },
+    ArmWait {
+        slot: u64,
+        gen: u32,
+        work_key: str,
+        attempt_ref: str,
+        deadline_ns: u64,
+    },
+    AuthorityDrained,
+}
+
+priv struct ReactorWaiter {
+    pub slot: u64,
+    pub gen: u32,
+    pub peer_uid: u32,
+    pub is_admin: bool,
+    pub work_key: str,
+    pub attempt_ref: str,
+}
+
+priv enum OutboundJob {
+    Read {
+        slot: u64,
+        gen: u32,
+        is_admin: bool,
+        prep: PreparedRead,
+    },
+    Mutation {
+        slot: u64,
+        gen: u32,
+        is_admin: bool,
+        prep: PreparedMutation,
+    },
+    Lookup {
+        slot: u64,
+        gen: u32,
+        prep: PreparedLookup,
+    },
+    Resume {
+        slot: u64,
+        gen: u32,
+        prep: PreparedResume,
+    },
+}
+
+priv enum OutboundCompletion {
+    Read {
+        slot: u64,
+        gen: u32,
+        is_admin: bool,
+        route: bspent.config.target.RouteConfig,
+        seq: u64,
+        req_epoch: u64,
+        probe_owner: Option<u64>,
+        wire_out: bspent.runtime.wire.WireOutcome,
+    },
+    MutationDispatched {
+        slot: u64,
+        gen: u32,
+        is_admin: bool,
+        lease: bspent.core.work.DispatchedLease,
+        route: bspent.config.target.RouteConfig,
+        work_key: str,
+        attempt_ref: str,
+        revision: u32,
+        req_seq: u64,
+        req_epoch: u64,
+        wire_out: bspent.runtime.wire.WireOutcome,
+    },
+    MutationAbortedBeforeWire {
+        slot: u64,
+        gen: u32,
+        is_admin: bool,
+        ad: bspent.runtime.store.AuthorizedDispatch,
+        work_key: str,
+        abort_reason: PreWireAbortReason,
+    },
+    Lookup {
+        slot: u64,
+        gen: u32,
+        attempt_ref: str,
+        work_id: str,
+        work_key: str,
+        lk: bspent.config.target.PositiveLookupConfig,
+        wire_out: bspent.runtime.wire.WireOutcome,
+    },
+    Resume {
+        slot: u64,
+        gen: u32,
+        prep: PreparedResume,
+        wire_opt: Option<bspent.runtime.wire.WireOutcome>,
+    },
+}
+
+priv fn drop_outbound_job(d: TargetDaemon, move job: OutboundJob) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    match move job {
+        .Read { prep, .. } => {
+            prep.req_head.zeroize()
+            dec_active_outbound(d, .None)
+        },
+        .Mutation { prep, .. } => {
+            let PreparedMutation { ad, work_key, req_head, .. } = move prep
+            req_head.zeroize()
+            let _ = abort_admitted_before_wire(d, move ad, PreWireAbortInfo {
+                work_key,
+                source_lbl: "outbound_channel_closed",
+                reason: "Daemon shutting down before wire send.",
+                status_on_ok: "shutting_down",
+                dec_outbound: true,
+            })
+        },
+        .Lookup { prep, .. } => {
+            prep.req_bytes.zeroize()
+            dec_active_outbound(d, .Some(prep.work_id))
+        },
+        .Resume { prep, .. } => wipe_prepared_resume(move prep),
+    }
+}
+
+priv fn drop_outbound_completion(move comp: OutboundCompletion) {
+    match move comp {
+        .Read { .. } | .Lookup { .. } => (),
+        .MutationDispatched { lease, .. } => {
+            let _ = bspent.core.work.DispatchedLease.settle(move lease, .Uncertain, false)
+        },
+        .MutationAbortedBeforeWire { ad, .. } => {
+            let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
+        },
+        .Resume { prep, .. } => wipe_prepared_resume(move prep),
+    }
+}
+
+priv struct ReactorInbox {
+    pub events: Vec<ReactorEvent>,
+    pub queued_reply_bytes: u64,
+}
+
+priv fn estimate_reply_bytes(r: bspent.runtime.ipc.IpcResponse) -> u64 {
+    let n: u64 = 128u64 + r.status.len()
+    if r.directive is .Some(d) { n += d.len() }
+    if r.error is .Some(e) { n += e.len() }
+    if r.data_json is .Some(dj) { n += dj.len() }
+    n
+}
+
+priv fn push_reactor_event(
+    rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+    move ev: ReactorEvent,
+) {
+    Shared.with_mutex(rx) { mut inbox =>
+        match move ev {
+            .Reply { slot, gen, resp } => {
+                let est: u64 = estimate_reply_bytes(resp)
+                // Bound aggregate queued authority replies separately from socket write buffers!
+                let final_resp: bspent.runtime.ipc.IpcResponse = if est > MAX_AGGREGATE_IPC_OUT_BYTES
+                    || inbox.queued_reply_bytes > MAX_AGGREGATE_IPC_OUT_BYTES - est
+                {
+                    if resp.exit_code == 0u8 && resp.is_read_body {
+                        bspent.runtime.ipc.IpcResponse.refused("response_too_large", "queued IPC reply exceeded aggregate output budget", .None)
+                    } else {
+                        bspent.runtime.ipc.IpcResponse {
+                            exit_code: resp.exit_code,
+                            ok: resp.ok,
+                            status: resp.status.clone(),
+                            next: resp.next,
+                            replayed: resp.replayed,
+                            retry_after: resp.retry_after,
+                            directive: resp.directive.clone(),
+                            error: resp.error.clone(),
+                            data_json: .Some("{\"data_omitted\":true,\"omission_reason\":\"ipc_reply_queue_limit\"}"),
+                        }
+                    }
+                } else {
+                    resp
+                }
+                inbox.queued_reply_bytes += estimate_reply_bytes(final_resp)
+                inbox.events.push(.Reply { slot, gen, resp: final_resp })
+            },
+            other => inbox.events.push(move other),
+        }
+    }
+    waker.wake()
+}
+
+priv fn push_cancel_event(
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    slot: u64,
+    gen: u32,
+    wait_work_key: Option<str>,
+) {
+    Shared.with_mutex(auth_inbox) { mut box =>
+        box.cancels.push(CancelEvent { slot, gen, wait_work_key: wait_work_key.clone() })
+    }
+    let _ = auth_wake.try_send(())
+}
+
+priv struct WorkerMeta {
+    pub config: bspent.config.target.TargetConfig,
+    pub canonical: bspent.runtime.os.CanonicalRoot,
+    pub custody: bspent.runtime.custody.CustodyMode,
+    pub controller_uid: u32,
+    pub wire_target: bspent.runtime.wire.WireTarget,
+    pub systemd_cred_dir: Option<str>,
+}
+
+priv fn make_worker_daemon(
+    meta: WorkerMeta,
+    move state: Shared<Mutex<Option<DaemonState>>>,
+    move roots: Shared<tls.TrustStore>,
+    move read_pool: Shared<Mutex<bspent.runtime.wire.SafeReadPool>>,
+    move ag: Shared<Atomic<u64>>,
+    move ad: Shared<Atomic<u64>>,
+    move drain: Shared<Atomic<bool>>,
+    move ddl: Shared<Atomic<u64>>,
+    move rwaker: Shared<Mutex<Option<std.sys.Waker>>>,
+    move tdelay: Shared<Atomic<u64>>,
+    move clk_en: Shared<Atomic<bool>>,
+    move clk_secs: Shared<Atomic<u64>>,
+) -> TargetDaemon {
+    TargetDaemon {
+        config: meta.config.clone(),
+        canonical: meta.canonical.clone(),
+        custody: meta.custody,
+        controller_uid: meta.controller_uid,
+        wire_target: meta.wire_target.clone(),
+        systemd_cred_dir: meta.systemd_cred_dir.clone(),
+        state: move state,
+        roots: move roots,
+        read_pool: move read_pool,
+        active_agent_conns: move ag,
+        active_admin_conns: move ad,
+        draining_flag: move drain,
+        drain_deadline_ns: move ddl,
+        reactor_waker: move rwaker,
+        teardown_delay_ms: move tdelay,
+        test_clock_override_enabled: move clk_en,
+        test_clock_override_secs: move clk_secs,
+    }
+}
+
+priv fn run_outbound_worker(
+    move d: TargetDaemon,
+    outbound_ch: std.sync.Channel<OutboundJob>,
+    comp_ch: std.sync.Channel<OutboundCompletion>,
+    auth_wake: std.sync.Channel<()>,
+) needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    defer TargetDaemon.close(move d)
+    loop {
+        let job = match try outbound_ch.recv() {
+            .Ok(j) => move j,
+            .Err(_) => break,
+        }
+        let comp: OutboundCompletion = match move job {
+            .Read { slot, gen, is_admin, prep } => {
+                let PreparedRead { route, safe_read, seq, req_epoch, probe_owner, req_head } = move prep
+                defer req_head.zeroize()
+                let wire_out = if safe_read {
+                    bspent.runtime.wire.execute_safe_read_pooled(d.wire_target, d.roots, d.read_pool, req_epoch, req_head.view_of())
+                } else {
+                    bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, req_head.view_of())
+                }
+                OutboundCompletion.Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, wire_out }
+            },
+            .Mutation { slot, gen, is_admin, prep } => {
+                let PreparedMutation { ad, route, work_key, req_seq, req_epoch, pace_wait_ms, req_head, req_body } = move prep
+                defer req_head.zeroize()
+                // Common pre-wire drain & non-positive wall-clock check covering
+                // both zero-spacing and positive-spacing mutations BEFORE minting WriteTicket.
+                if check_pre_wire_mutation_abort(d, pace_wait_ms) is .Some(abort_reason) {
+                    OutboundCompletion.MutationAbortedBeforeWire { slot, gen, is_admin, ad: move ad, work_key, abort_reason }
+                } else {
+                    let attempt_ref: str = ad.attempt_ref.clone()
+                    let revision: u32 = ad.revision
+                    let ticket = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                    let (wire_out, lease) = bspent.runtime.wire.dispatch_mutation_with_ticket(
+                        move ticket,
+                        d.wire_target,
+                        d.roots,
+                        req_head.view_of(),
+                        req_body.view_of(),
+                    )
+                    OutboundCompletion.MutationDispatched {
+                        slot,
+                        gen,
+                        is_admin,
+                        lease: move lease,
+                        route,
+                        work_key,
+                        attempt_ref,
+                        revision,
+                        req_seq,
+                        req_epoch,
+                        wire_out,
+                    }
+                }
+            },
+            .Lookup { slot, gen, prep } => {
+                let PreparedLookup { attempt_ref, work_id, work_key, lk, req_bytes } = move prep
+                defer req_bytes.zeroize()
+                let wire_out = bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, req_bytes.view_of())
+                OutboundCompletion.Lookup { slot, gen, attempt_ref, work_id, work_key, lk, wire_out }
+            },
+            .Resume { slot, gen, prep } => {
+                let wire_opt: Option<bspent.runtime.wire.WireOutcome> = match prep.req_bytes {
+                    .Some(rb) => .Some(bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, rb.view_of())),
+                    .None => .None,
+                }
+                OutboundCompletion.Resume { slot, gen, prep: move prep, wire_opt }
+            },
+        }
+        match comp_ch.try_send(move comp) {
+            .Ok(()) => { let _ = auth_wake.try_send(()) },
+            .Err(.Full { item }) | .Err(.Closed { item }) => drop_outbound_completion(move item),
+        }
+    }
+}
+
+priv struct AuthFifo {
+    pub items: Vec<Option<AuthReq>>,
+    pub head: u64,
+    pub count: u64,
+    pub bytes: u64,
+}
+
+priv fn AuthFifo.len(q: AuthFifo) -> u64 {
+    q.count
+}
+
+priv fn AuthFifo.push(mut q: AuthFifo, move item: AuthReq) {
+    q.bytes += item.payload_bytes
+    q.count += 1
+    q.items.push(.Some(move item))
+}
+
+/// Moves the popped `AuthReq` out of `q.items[idx]` via `std.mem.replace(..., .None)`
+/// so retained payload memory is released immediately when its byte credit is refunded!
+priv fn AuthFifo.pop_front(mut q: AuthFifo) -> Option<AuthReq> {
+    loop {
+        if q.head >= q.items.len() {
+            q.items.clear()
+            q.head = 0u64
+            q.count = 0u64
+            q.bytes = 0u64
+            return .None
+        }
+        let idx: u64 = q.head
+        q.head += 1
+        if std.mem.replace<Option<AuthReq>>(mut q.items[idx], .None) is .Some(item) {
+            if q.count > 0 { q.count -= 1 }
+            if q.bytes >= item.payload_bytes { q.bytes -= item.payload_bytes } else { q.bytes = 0u64 }
+            if q.count == 0u64 {
+                q.items.clear()
+                q.head = 0u64
+                q.bytes = 0u64
+            } else if q.head >= 64u64 && q.head * 2u64 >= q.items.len() {
+                let rest: Vec<Option<AuthReq>> = Vec.with_capacity(q.count)
+                for i in q.head..q.items.len() {
+                    if std.mem.replace<Option<AuthReq>>(mut q.items[i], .None) is .Some(kept) {
+                        rest.push(.Some(move kept))
+                    }
+                }
+                q.items = rest
+                q.head = 0u64
+            }
+            return .Some(move item)
+        }
+    }
+}
+
+/// Exact cancellation by `(slot, gen)` directly inside the pending FIFO, immediately
+/// dropping the cancelled entry's payload and refunding its byte credit.
+priv fn AuthFifo.cancel_slot_gen(mut q: AuthFifo, slot: u64, gen: u32) -> bool {
+    for i in q.head..q.items.len() {
+        let hit: bool = match q.items[i] {
+            .Some(req) => req.slot == slot && req.gen == gen,
+            .None => false,
+        }
+        if hit {
+            if std.mem.replace<Option<AuthReq>>(mut q.items[i], .None) is .Some(dropped) {
+                if q.count > 0 { q.count -= 1 }
+                if q.bytes >= dropped.payload_bytes { q.bytes -= dropped.payload_bytes } else { q.bytes = 0u64 }
+                if q.count == 0u64 {
+                    q.items.clear()
+                    q.head = 0u64
+                    q.bytes = 0u64
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn AuthFifo.clear(mut q: AuthFifo) {
+    q.items.clear()
+    q.head = 0u64
+    q.count = 0u64
+    q.bytes = 0u64
+}
+
+priv fn filter_cancelled_batch(move raw: Vec<AuthReq>, cancels: [CancelEvent]) -> Vec<AuthReq> {
+    if cancels.len() == 0 || raw.len() == 0 { return raw }
+    let out: Vec<AuthReq> = Vec.with_capacity(raw.len())
+    for req in move raw {
+        let dead: bool = for c in cancels {
+            if c.slot == req.slot && c.gen == req.gen { break true }
+        } else {
+            false
+        }
+        if !dead {
+            out.push(move req)
+        }
+    }
+    out
+}
+
+/// Removes a single `(slot, gen)` waiter from its work_key bucket (or across active keys
+/// if a disconnect raced before `ArmWait` reached the reactor) and deletes empty buckets.
+priv fn cancel_waiter_in_bucket(
+    mut waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
+    wk: str,
+    slot: u64,
+    gen: u32,
+) -> bool {
+    let .Some(list) = waiters.remove(wk) else { return false }
+    let kept: Vec<ReactorWaiter> = []
+    let removed: bool = false
+    for w in move list {
+        if w.slot == slot && w.gen == gen {
+            removed = true
+        } else {
+            kept.push(move w)
+        }
+    }
+    if kept.len() > 0 {
+        waiters.insert(wk.clone(), kept)
+    }
+    removed
+}
+
+priv fn cancel_waiter_slot_gen(
+    mut waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
+    ev: CancelEvent,
+) {
+    if ev.wait_work_key is .Some(wk) {
+        let _ = cancel_waiter_in_bucket(mut waiters, wk, ev.slot, ev.gen)
+        return
+    }
+    if waiters.len() == 0 { return }
+    let ks = waiters.keys()
+    for i in 0..ks.len() {
+        if cancel_waiter_in_bucket(mut waiters, ks[i], ev.slot, ev.gen) {
+            return
+        }
+    }
+}
+
+priv fn wake_reactor_waiters_for_key(
+    d: TargetDaemon,
+    mut waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
+    work_key: str,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Fs } {
+    let .Some(list) = waiters.remove(work_key) else { return }
+    if list.len() == 0 { return }
+    let still_waiting: Vec<ReactorWaiter> = []
+    for w in move list {
+        match evaluate_settled_waiter_reply(d, w.peer_uid, w.is_admin, w.work_key, w.attempt_ref) {
+            .Some(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: w.slot, gen: w.gen, resp }),
+            .None => still_waiting.push(move w),
+        }
+    }
+    if still_waiting.len() > 0 {
+        waiters.insert(work_key.clone(), still_waiting)
+    }
+}
+
+priv fn drain_all_reactor_waiters_on_shutdown(
+    mut waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) {
+    let ks = waiters.keys()
+    for i in 0..ks.len() {
+        if waiters.remove(ks[i]) is .Some(list) {
+            for w in move list {
+                let resp = bspent.runtime.ipc.IpcResponse.pending(
+                    "in_flight",
+                    1,
+                    "Daemon is shutting down while work is in flight; run inspect with the same work_key after restart.",
+                    .Some("{\"work_key\":${bspent.runtime.ipc.json_str(w.work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(w.attempt_ref)}}"),
+                )
+                push_reactor_event(reactor_rx, waker, .Reply { slot: w.slot, gen: w.gen, resp })
+            }
+        }
+    }
+}
+
+priv struct OwnerRuntime {
+    pub waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
+    pub pending_admin: AuthFifo,
+    pub pending_agent: AuthFifo,
+    pub total_in_flight: u64,
+    pub agent_in_flight: u64,
+    pub shutting_down: bool,
+}
+
+priv fn can_queue_pending(o: OwnerRuntime, is_admin: bool, payload_bytes: u64) -> bool {
+    let total_bytes: u64 = o.pending_admin.bytes + o.pending_agent.bytes + payload_bytes
+    if total_bytes > MAX_PENDING_TOTAL_BYTES { return false }
+    if is_admin {
+        o.pending_admin.len() < MAX_PENDING_ADMIN_REQS
+    } else {
+        o.pending_agent.len() < MAX_PENDING_AGENT_REQS
+            && o.pending_agent.bytes + payload_bytes <= MAX_PENDING_AGENT_BYTES
+    }
+}
+
+priv fn send_outbound_job(
+    d: TargetDaemon,
+    mut o: OwnerRuntime,
+    slot: u64,
+    gen: u32,
+    is_admin: bool,
+    move job: OutboundJob,
+    outbound_ch: std.sync.Channel<OutboundJob>,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+    busy_status: str,
+    busy_msg: str,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+    match outbound_ch.try_send(move job) {
+        .Ok(()) => {
+            o.total_in_flight += 1
+            if !is_admin { o.agent_in_flight += 1 }
+        },
+        .Err(.Full { item }) | .Err(.Closed { item }) => {
+            drop_outbound_job(d, move item)
+            let ra: u64 = if busy_status == "shutting_down" { 2u64 } else { 1u64 }
+            push_reactor_event(reactor_rx, waker, .Reply {
+                slot,
+                gen,
+                resp: bspent.runtime.ipc.IpcResponse.pending(busy_status, ra, busy_msg, .None),
+            })
+        },
+    }
+}
+
+priv fn arm_or_reply_inflight(
+    d: TargetDaemon,
+    mut o: OwnerRuntime,
+    slot: u64,
+    gen: u32,
+    peer_uid: u32,
+    is_admin: bool,
+    wk: str,
+    attempt_ref: str,
+    ws: u64,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock } {
+    if ws == 0u64 {
+        let resp = bspent.runtime.ipc.IpcResponse.pending(
+            "in_flight",
+            1,
+            "Work is currently in flight; run inspect or retry with the same work_key.",
+            .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)}}"),
+        )
+        push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+    } else {
+        let idx: u64 = o.waiters.ensure_str(wk, [])
+        o.waiters.push_at(idx, ReactorWaiter {
+            slot,
+            gen,
+            peer_uid,
+            is_admin: is_admin || d.peer_is_authorized_admin(peer_uid),
+            work_key: wk.clone(),
+            attempt_ref: attempt_ref.clone(),
+        })
+        let dl_ns: u64 = std.sys.Clock.now() + ws * 1_000_000_000u64
+        push_reactor_event(reactor_rx, waker, .ArmWait { slot, gen, work_key: wk.clone(), attempt_ref: attempt_ref.clone(), deadline_ns: dl_ns })
+    }
+}
+
+priv fn queue_admin_or_busy(
+    mut o: OwnerRuntime,
+    slot: u64,
+    gen: u32,
+    peer_uid: u32,
+    payload_bytes: u64,
+    payload: bspent.runtime.ipc.AdminRequest,
+    busy_msg: str,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) {
+    if can_queue_pending(o, true, payload_bytes) {
+        o.pending_admin.push(AuthReq { slot, gen, peer_uid, role: .Admin, payload_bytes, payload: .Admin(payload.clone()) })
+    } else {
+        push_reactor_event(reactor_rx, waker, .Reply {
+            slot,
+            gen,
+            resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, busy_msg, .None),
+        })
+    }
+}
+
+priv fn process_owner_req(
+    d: TargetDaemon,
+    mut o: OwnerRuntime,
+    move req: AuthReq,
+    outbound_ch: std.sync.Channel<OutboundJob>,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    if o.shutting_down {
+        push_reactor_event(reactor_rx, waker, .Reply {
+            slot: req.slot,
+            gen: req.gen,
+            resp: bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None),
+        })
+        return
+    }
+    match req.payload {
+        .Agent(ag_req) => match ag_req {
+            .Capabilities => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_capabilities() }),
+            .Inspect { work_key } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Agent) }),
+            .List { route, since_unix, limit, unresolved } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_list(req.peer_uid, route, since_unix, limit ?? 50, unresolved, .Agent) }),
+            .Call { route, work_key, params_json, wait_secs } => {
+                let lane_ok: bool = o.agent_in_flight < AGENT_OUTBOUND_MAX && o.total_in_flight < OUTBOUND_LANES
+                let policy: AdmitLanePolicy = if lane_ok { .AllowAdmit } else { .DeferNew }
+                match prepare_call(d, req.peer_uid, route, work_key, params_json, wait_secs, policy) {
+                    .Immediate(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                    .NeedsOutboundLane => {
+                        if can_queue_pending(o, false, req.payload_bytes) {
+                            o.pending_agent.push(AuthReq {
+                                slot: req.slot,
+                                gen: req.gen,
+                                peer_uid: req.peer_uid,
+                                role: .Agent,
+                                payload_bytes: req.payload_bytes,
+                                payload: .Agent(.Call { route, work_key, params_json, wait_secs }),
+                            })
+                        } else {
+                            push_reactor_event(reactor_rx, waker, .Reply {
+                                slot: req.slot,
+                                gen: req.gen,
+                                resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, "Pending outbound queue saturated; retry with the same work_key.", .None),
+                            })
+                        }
+                    },
+                    .InFlight { work_key: wk, attempt_ref, wait_secs: ws } => arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, false, wk, attempt_ref, ws, reactor_rx, waker),
+                    .DispatchRead(pr) => send_outbound_job(d, mut o, req.slot, req.gen, false, OutboundJob.Read { slot: req.slot, gen: req.gen, is_admin: false, prep: move pr }, outbound_ch, reactor_rx, waker, "sender_limit", "Outbound lane unavailable; retry."),
+                    .DispatchMutation(pm) => send_outbound_job(d, mut o, req.slot, req.gen, false, OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: false, prep: move pm }, outbound_ch, reactor_rx, waker, "shutting_down", "Outbound lane closed before wire send; safe to retry."),
+                }
+            },
+        },
+        .Admin(ad_req) => match ad_req {
+            .Health => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_health() }),
+            .Inspect { work_key } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Admin) }),
+            .List { route, since_unix, limit, unresolved } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_list(req.peer_uid, route, since_unix, limit ?? 50, unresolved, .Admin) }),
+            .Pause { reason } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_pause(reason) }),
+            .ResolveAccepted { attempt_ref, reason, acceptance_id, confirm } => {
+                let (resp, wk_opt) = op_resolve_accepted_with_key(d, req.peer_uid, attempt_ref, reason, acceptance_id, confirm)
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
+            },
+            .ResolveNotExecuted { attempt_ref, reason, confirm } => {
+                let (resp, wk_opt) = op_resolve_not_executed_with_key(d, req.peer_uid, attempt_ref, reason, confirm)
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
+            },
+            .Resume => {
+                if o.total_in_flight >= OUTBOUND_LANES {
+                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .Resume, "Admin pending queue full; retry resume.", reactor_rx, waker)
+                } else {
+                    match prepare_resume(d) {
+                        .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                        .Ok(pr) => {
+                            if pr.req_bytes is .None {
+                                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: finish_resume(d, move pr, .None) })
+                            } else {
+                                send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Resume { slot: req.slot, gen: req.gen, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down.")
+                            }
+                        },
+                    }
+                }
+            },
+            .ResolveLookup { attempt_ref } => {
+                if o.total_in_flight >= OUTBOUND_LANES {
+                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .ResolveLookup { attempt_ref }, "Admin pending queue full; retry lookup.", reactor_rx, waker)
+                } else {
+                    match prepare_resolve_lookup(d, attempt_ref) {
+                        .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                        .Ok(pl) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Lookup { slot: req.slot, gen: req.gen, prep: move pl }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                    }
+                }
+            },
+            .ResolveReplace { attempt_ref, params_json, confirm, wait_secs } => {
+                if o.total_in_flight >= OUTBOUND_LANES {
+                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .ResolveReplace { attempt_ref, params_json, confirm, wait_secs }, "Admin pending queue full; retry replace.", reactor_rx, waker)
+                } else {
+                    match prepare_resolve_replace(d, req.peer_uid, attempt_ref, params_json, confirm) {
+                        .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                        .Ok((route, proj, wk)) => {
+                            match prepare_call_projected(d, req.peer_uid, move route, .Some(wk), params_json, move proj, wait_secs, .AllowAdmit) {
+                                .Immediate(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                                .NeedsOutboundLane => push_reactor_event(reactor_rx, waker, .Reply {
+                                    slot: req.slot,
+                                    gen: req.gen,
+                                    resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, "Outbound lane busy; retry call with the same work_key.", .None),
+                                }),
+                                .InFlight { work_key: iwk, attempt_ref: iaref, wait_secs: ws } => arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, true, iwk, iaref, ws, reactor_rx, waker),
+                                .DispatchRead(pr) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Read { slot: req.slot, gen: req.gen, is_admin: true, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                                .DispatchMutation(pm) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: true, prep: move pm }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                            }
+                        },
+                    }
+                }
+            },
+        },
+    }
+}
+
+priv fn run_authority_owner(
+    move d: TargetDaemon,
+    sip_key: std.crypto.SipKey,
+    move auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    outbound_ch: std.sync.Channel<OutboundJob>,
+    comp_ch: std.sync.Channel<OutboundCompletion>,
+    move reactor_rx: Shared<Mutex<ReactorInbox>>,
+    move waker: std.sys.Waker,
+) needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    defer {
+        std.sys.Waker.release(move waker)
+        Shared.release_mutex(move reactor_rx)
+        Shared.release_mutex(move auth_inbox)
+        TargetDaemon.close(move d)
+    }
+
+    let o = OwnerRuntime {
+        waiters: std.SecureMap.with_key_and_capacity(sip_key, 32),
+        pending_admin: AuthFifo { items: [], head: 0u64, count: 0u64, bytes: 0u64 },
+        pending_agent: AuthFifo { items: [], head: 0u64, count: 0u64, bytes: 0u64 },
+        total_in_flight: 0u64,
+        agent_in_flight: 0u64,
+        shutting_down: false,
+    }
+
+    loop {
+        let did_work: bool = false
+
+        // Consume already-queued cancellations BEFORE draining completions so expired or
+        // disconnected waiters are evicted BEFORE settlement-driven waiter reevaluation runs!
+        let all_cancels: Vec<CancelEvent> = Shared.with_mutex(auth_inbox) { mut box =>
+            std.mem.replace(mut box.cancels, [])
+        }
+        if all_cancels.len() > 0 {
+            did_work = true
+            for i in 0..all_cancels.len() {
+                let c = all_cancels[i]
+                let _ = o.pending_admin.cancel_slot_gen(c.slot, c.gen)
+                let _ = o.pending_agent.cancel_slot_gen(c.slot, c.gen)
+                cancel_waiter_slot_gen(mut o.waiters, c)
+            }
+        }
+
+        // 1. PRIORITY 1: Settle finished outbound completions first (frees lanes + wakes live waiters!)
+        loop {
+            let comp = match comp_ch.try_recv() {
+                .Ok(c) => move c,
+                .Err(_) => break,
+            }
+            did_work = true
+            match move comp {
+                .Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, wire_out } => {
+                    if o.total_in_flight > 0 { o.total_in_flight -= 1 }
+                    if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
+                    let resp = finish_read_call(d, route, seq, req_epoch, probe_owner, wire_out)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+                },
+                .MutationDispatched { slot, gen, is_admin, lease, route, work_key, attempt_ref, revision, req_seq, req_epoch, wire_out } => {
+                    if o.total_in_flight > 0 { o.total_in_flight -= 1 }
+                    if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
+                    let resp = finish_mutation_call(d, move lease, route, work_key.clone(), attempt_ref, revision, req_seq, req_epoch, wire_out)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+                    wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
+                },
+                .MutationAbortedBeforeWire { slot, gen, is_admin, ad, work_key, abort_reason } => {
+                    if o.total_in_flight > 0 { o.total_in_flight -= 1 }
+                    if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
+                    let resp = abort_mutation_for_pre_wire_reason(d, move ad, work_key.clone(), abort_reason)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+                    wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
+                },
+                .Lookup { slot, gen, attempt_ref, work_id, work_key, lk, wire_out } => {
+                    if o.total_in_flight > 0 { o.total_in_flight -= 1 }
+                    let resp = finish_resolve_lookup(d, attempt_ref, work_id, lk, wire_out)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+                    // Positive lookup can transition disposition (e.g. Disputed); wake waiters!
+                    wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
+                },
+                .Resume { slot, gen, prep, wire_opt } => {
+                    if o.total_in_flight > 0 { o.total_in_flight -= 1 }
+                    let resp = finish_resume(d, move prep, wire_opt)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+                },
+            }
+        }
+
+        // Pull incoming admin/agent batches & any newly arrived cancel events atomically
+        let (raw_admin, raw_agent, more_cancels, in_shut): (Vec<AuthReq>, Vec<AuthReq>, Vec<CancelEvent>, bool) = Shared.with_mutex(auth_inbox) { mut box =>
+            let a = std.mem.replace(mut box.admin_cmds, [])
+            let g = std.mem.replace(mut box.agent_cmds, [])
+            let cc = std.mem.replace(mut box.cancels, [])
+            let sh = box.shutdown
+            (a, g, cc, sh)
+        }
+
+        if more_cancels.len() > 0 {
+            did_work = true
+            for c in move more_cancels {
+                let _ = o.pending_admin.cancel_slot_gen(c.slot, c.gen)
+                let _ = o.pending_agent.cancel_slot_gen(c.slot, c.gen)
+                cancel_waiter_slot_gen(mut o.waiters, c.clone())
+                all_cancels.push(move c)
+            }
+        }
+        let in_admin = filter_cancelled_batch(move raw_admin, all_cancels.view_of())
+        let in_agent = filter_cancelled_batch(move raw_agent, all_cancels.view_of())
+
+        if in_shut && !o.shutting_down {
+            o.shutting_down = true
+            did_work = true
+            d.request_shutdown()
+            while o.pending_admin.pop_front() is .Some(r) {
+                push_reactor_event(reactor_rx, waker, .Reply {
+                    slot: r.slot,
+                    gen: r.gen,
+                    resp: bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining.", .None),
+                })
+            }
+            o.pending_admin.clear()
+            while o.pending_agent.pop_front() is .Some(r) {
+                push_reactor_event(reactor_rx, waker, .Reply {
+                    slot: r.slot,
+                    gen: r.gen,
+                    resp: bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None),
+                })
+            }
+            o.pending_agent.clear()
+            drain_all_reactor_waiters_on_shutdown(mut o.waiters, reactor_rx, waker)
+        }
+
+        // Priority 2: Fresh Admin commands
+        for req in move in_admin {
+            did_work = true
+            process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+        }
+
+        // Priority 3: Pending Admin commands (one-by-one while an outbound lane is open, bounded per tick)
+        if !o.shutting_down {
+            let popped_ad: u64 = 0u64
+            while popped_ad < MAX_PENDING_DRAIN_PER_TICK && o.pending_admin.len() > 0 && o.total_in_flight < OUTBOUND_LANES {
+                match o.pending_admin.pop_front() {
+                    .Some(req) => {
+                        did_work = true
+                        popped_ad += 1
+                        process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+                    },
+                    .None => break,
+                }
+            }
+            // Priority 4: Pending Agent commands (one-by-one while an agent lane is open, bounded per tick)
+            let popped_ag: u64 = 0u64
+            while popped_ag < MAX_PENDING_DRAIN_PER_TICK && o.pending_agent.len() > 0 && o.agent_in_flight < AGENT_OUTBOUND_MAX && o.total_in_flight < OUTBOUND_LANES {
+                match o.pending_agent.pop_front() {
+                    .Some(req) => {
+                        did_work = true
+                        popped_ag += 1
+                        process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+                    },
+                    .None => break,
+                }
+            }
+        }
+
+        // Priority 5: Fresh Agent commands
+        for req in move in_agent {
+            did_work = true
+            process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+        }
+
+        if o.shutting_down && o.total_in_flight == 0u64 && o.pending_admin.len() == 0 && o.pending_agent.len() == 0 {
+            push_reactor_event(reactor_rx, waker, .AuthorityDrained)
+            break
+        }
+
+        if !did_work {
+            if (try auth_wake.recv()) is .Err(_) { break }
+        }
+    }
+}
+
+priv struct ReactorState {
+    pub slots: Vec<ConnSlot>,
+    pub gens: Vec<u32>,
+    pub free_slots: Vec<u64>,
+    pub active_rejections: u64,
+    pub active_large_agent_bodies: u64,
+    pub read_closed_in_flight: u64,
+    pub ipc_in_agent_bytes: u64,
+    pub ipc_in_admin_bytes: u64,
+    pub ipc_out_agent_bytes: u64,
+    pub ipc_out_admin_bytes: u64,
+    pub max_req: u64,
+    pub draining: bool,
+}
+
+/// Hard aggregate input byte limits enforced for BOTH roles, with a distinct agent cap
+/// so admin keeps reserved headroom without ever exceeding the global 4 MiB ceiling.
+priv fn can_charge_in(r: ReactorState, role: SocketRole, add: u64) -> bool {
+    let total: u64 = r.ipc_in_agent_bytes + r.ipc_in_admin_bytes
+    if add > MAX_AGGREGATE_IPC_IN_BYTES || total > MAX_AGGREGATE_IPC_IN_BYTES - add {
+        return false
+    }
+    if role is .Agent {
+        return add <= MAX_AGENT_IPC_IN_BYTES && r.ipc_in_agent_bytes <= MAX_AGENT_IPC_IN_BYTES - add
+    }
+    true
+}
+
+priv fn charge_in(mut r: ReactorState, role: SocketRole, bytes: u64) {
+    match role {
+        .Agent => r.ipc_in_agent_bytes += bytes,
+        .Admin => r.ipc_in_admin_bytes += bytes,
+    }
+}
+
+priv fn refund_in(mut r: ReactorState, role: SocketRole, bytes: u64) {
+    match role {
+        .Agent => if r.ipc_in_agent_bytes >= bytes { r.ipc_in_agent_bytes -= bytes } else { r.ipc_in_agent_bytes = 0u64 },
+        .Admin => if r.ipc_in_admin_bytes >= bytes { r.ipc_in_admin_bytes -= bytes } else { r.ipc_in_admin_bytes = 0u64 },
+    }
+}
+
+/// Hard aggregate output byte limits enforced for BOTH roles (6 MiB global, 4.5 MiB agent).
+priv fn can_charge_out(r: ReactorState, role: SocketRole, add: u64) -> bool {
+    let total: u64 = r.ipc_out_agent_bytes + r.ipc_out_admin_bytes
+    if add > MAX_AGGREGATE_IPC_OUT_BYTES || total > MAX_AGGREGATE_IPC_OUT_BYTES - add {
+        return false
+    }
+    if role is .Agent {
+        return add <= MAX_AGENT_IPC_OUT_BYTES && r.ipc_out_agent_bytes <= MAX_AGENT_IPC_OUT_BYTES - add
+    }
+    true
+}
+
+priv fn charge_out(mut r: ReactorState, role: SocketRole, bytes: u64) {
+    match role {
+        .Agent => r.ipc_out_agent_bytes += bytes,
+        .Admin => r.ipc_out_admin_bytes += bytes,
+    }
+}
+
+priv fn refund_out(mut r: ReactorState, role: SocketRole, bytes: u64) {
+    match role {
+        .Agent => if r.ipc_out_agent_bytes >= bytes { r.ipc_out_agent_bytes -= bytes } else { r.ipc_out_agent_bytes = 0u64 },
+        .Admin => if r.ipc_out_admin_bytes >= bytes { r.ipc_out_admin_bytes -= bytes } else { r.ipc_out_admin_bytes = 0u64 },
+    }
+}
+
+priv fn close_reactor_state(move r: ReactorState) needs { std.sys.Net } {
+    let ReactorState { slots, .. } = move r
+    slots.drain_with { move s =>
+        let ConnSlot { phase } = move s
+        discard_replaced_phase(move phase)
+    }
+}
+
+priv fn alloc_slot(mut r: ReactorState) -> (u64, u32) {
+    match try r.free_slots.pop() {
+        .Ok(idx) => (idx, r.gens[idx]),
+        .Err(_) => {
+            let idx: u64 = r.slots.len_linear()
+            r.slots.push_linear(ConnSlot { phase: .Free })
+            r.gens.push(1u32)
+            (idx, 1u32)
+        },
+    }
+}
+
+priv fn recycle_slot_index(mut r: ReactorState, slot: u64) {
+    let next_g: u32 = (r.gens[slot] + 1u32) & 0x0FFF_FFFFu32
+    r.gens[slot] = if next_g == 0u32 { 1u32 } else { next_g }
+    r.free_slots.push(slot)
+}
+
+priv fn deregister_quiet(mut poller: std.sys.Poller, fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    if (try std.sys.Poll.deregister_fd(mut poller, fd)) is .Err(_) { () }
+}
+
+priv fn close_slot(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    timers.set(slot_timer_id(slot), .None)
+    let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+    match move prev {
+        .Free => return,
+        .WritingPreface { fd, role, is_rejection, .. } => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            if is_rejection {
+                if r.active_rejections > 0 { r.active_rejections -= 1 }
+            } else {
+                dec_role_conns(d, role)
+            }
+        },
+        .ReadingHead { fd, role, .. } => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            dec_role_conns(d, role)
+        },
+        .ReadingBody { fd, role, charged, is_large, .. } => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            refund_in(mut r, role, charged)
+            if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 {
+                r.active_large_agent_bodies -= 1
+            }
+            dec_role_conns(d, role)
+        },
+        .InFlight { fd, role, read_closed, .. } => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            if read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+            dec_role_conns(d, role)
+        },
+        .WritingReply { fd, role, charged, .. } => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            refund_out(mut r, role, charged)
+            dec_role_conns(d, role)
+        },
+    }
+    recycle_slot_index(mut r, slot)
+}
+
+/// Immediately closes every pre-admission socket slot (`WritingPreface` non-rejection,
+/// `ReadingHead`, `ReadingBody`) on shutdown entry so no late request frame can ever enter
+/// `auth_inbox` after shutdown is published.
+priv fn close_preadmission_slots_on_shutdown(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..r.slots.len_linear() {
+        let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+        match move prev {
+            .Free => (),
+            .WritingPreface { fd, role, peer_uid, buf, off, is_rejection } => {
+                if is_rejection {
+                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingPreface {
+                        fd: move fd,
+                        role,
+                        peer_uid,
+                        buf,
+                        off,
+                        is_rejection: true,
+                    })
+                    discard_replaced_phase(move old)
+                } else {
+                    timers.set(slot_timer_id(slot), .None)
+                    deregister_quiet(mut poller, fd.borrow())
+                    std.sys.Net.close_quiet(move fd)
+                    dec_role_conns(d, role)
+                    recycle_slot_index(mut r, slot)
+                }
+            },
+            .ReadingHead { fd, role, .. } => {
+                timers.set(slot_timer_id(slot), .None)
+                deregister_quiet(mut poller, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+                dec_role_conns(d, role)
+                recycle_slot_index(mut r, slot)
+            },
+            .ReadingBody { fd, role, charged, is_large, .. } => {
+                timers.set(slot_timer_id(slot), .None)
+                deregister_quiet(mut poller, fd.borrow())
+                std.sys.Net.close_quiet(move fd)
+                refund_in(mut r, role, charged)
+                if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 {
+                    r.active_large_agent_bodies -= 1
+                }
+                dec_role_conns(d, role)
+                recycle_slot_index(mut r, slot)
+            },
+            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+                    fd: move fd,
+                    role,
+                    peer_uid,
+                    wait_work_key,
+                    wait_attempt_ref,
+                    read_closed,
+                })
+                discard_replaced_phase(move old)
+            },
+            .WritingReply { fd, role, len_hdr, body, off, charged } => {
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingReply {
+                    fd: move fd,
+                    role,
+                    len_hdr,
+                    body,
+                    off,
+                    charged,
+                })
+                discard_replaced_phase(move old)
+            },
+        }
+    }
+}
+
+priv fn dec_role_conns(d: TargetDaemon, role: SocketRole) {
+    match role {
+        .Admin => { let _ = atomic_sub_u64(d.active_admin_conns, 1) },
+        .Agent => { let _ = atomic_sub_u64(d.active_agent_conns, 1) },
+    }
+}
+
+priv fn discard_replaced_phase(move p: ConnSlotPhase) needs { std.sys.Net } {
+    match move p {
+        .Free => (),
+        .WritingPreface { fd, .. }
+        | .ReadingHead { fd, .. }
+        | .ReadingBody { fd, .. }
+        | .InFlight { fd, .. }
+        | .WritingReply { fd, .. } => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+priv fn send_slice_nonblocking(fd: std.os.Fd, data: [u8], off: u64) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let tmp = std.bytes.Bytes.with_capacity(data.len() - off)
+    tmp.push_bytes(data[off..data.len()])
+    std.sys.Net.send_from(fd, tmp, 0)?
+}
+
+priv fn start_nonblocking_rejection(
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    move fd: std.os.Fd,
+    code: bspent.runtime.ipc.AdmissionCode,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { () }
+    let preface = bspent.runtime.ipc.encode_server_preface(code, 0u32)
+    match try send_slice_nonblocking(fd, preface, 0u64) {
+        .Ok(n) if n >= 10u64 => {
+            std.sys.Net.close_quiet(move fd)
+            return
+        },
+        .Ok(n) => {
+            if r.active_rejections >= MAX_REJECTION_SLOTS {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            let (slot, gen) = alloc_slot(mut r)
+            let tok = slot_to_token(slot, gen)
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+                r.free_slots.push(slot)
+                return
+            }
+            r.active_rejections += 1
+            let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingPreface {
+                fd: move fd,
+                role: .Agent,
+                peer_uid: 0u32,
+                buf: preface,
+                off: n,
+                is_rejection: true,
+            })
+            discard_replaced_phase(move old)
+            timers.set(slot_timer_id(slot), .Some(now_ns + REJECTION_WRITE_TIMEOUT_NS))
+        },
+        .Err(e) if e.kind is .WouldBlock => {
+            if r.active_rejections >= MAX_REJECTION_SLOTS {
+                std.sys.Net.close_quiet(move fd)
+                return
+            }
+            let (slot, gen) = alloc_slot(mut r)
+            let tok = slot_to_token(slot, gen)
+            if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+                std.sys.Net.close_quiet(move fd)
+                r.free_slots.push(slot)
+                return
+            }
+            r.active_rejections += 1
+            let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingPreface {
+                fd: move fd,
+                role: .Agent,
+                peer_uid: 0u32,
+                buf: preface,
+                off: 0u64,
+                is_rejection: true,
+            })
+            discard_replaced_phase(move old)
+            timers.set(slot_timer_id(slot), .Some(now_ns + REJECTION_WRITE_TIMEOUT_NS))
+        },
+        .Err(_) => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+priv fn transition_slot_to_writing_reply(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+    resp: bspent.runtime.ipc.IpcResponse,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let body = bspent.runtime.ipc.encode_reply_bounded_bytes(resp, bspent.runtime.ipc.MAX_IPC_REPLY_BYTES)
+    let plen: u64 = body.len()
+    if plen == 0 || plen > bspent.runtime.ipc.MAX_IPC_REPLY_BYTES {
+        deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        dec_role_conns(d, role)
+        timers.set(slot_timer_id(slot), .None)
+        recycle_slot_index(mut r, slot)
+        return
+    }
+    let n32: u32 = plen.to_u32()
+    let len_hdr: [u8; 4] = [
+        ((n32 >> 24) & 0xFFu32).to_u8(),
+        ((n32 >> 16) & 0xFFu32).to_u8(),
+        ((n32 >> 8) & 0xFFu32).to_u8(),
+        (n32 & 0xFFu32).to_u8(),
+    ]
+    let total: u64 = 4u64 + plen
+    // Immediate optimistic vectored write (`send_vectored2`) avoids an extra epoll/kqueue roundtrip!
+    let sent: u64 = match try std.sys.Net.send_vectored2(fd, len_hdr, body.view_of()) {
+        .Ok(n) => n,
+        .Err(e) if e.kind is .WouldBlock => 0u64,
+        .Err(_) => {
+            deregister_quiet(mut poller, fd.borrow())
+            std.sys.Net.close_quiet(move fd)
+            dec_role_conns(d, role)
+            timers.set(slot_timer_id(slot), .None)
+            recycle_slot_index(mut r, slot)
+            return
+        },
+    }
+    if sent >= total {
+        deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        dec_role_conns(d, role)
+        timers.set(slot_timer_id(slot), .None)
+        recycle_slot_index(mut r, slot)
+        return
+    }
+    // Enforce aggregate output byte ceiling for BOTH Agent and Admin!
+    let charged: u64 = body.cap()
+    if !can_charge_out(r, role, charged) {
+        deregister_quiet(mut poller, fd.borrow())
+        std.sys.Net.close_quiet(move fd)
+        dec_role_conns(d, role)
+        timers.set(slot_timer_id(slot), .None)
+        recycle_slot_index(mut r, slot)
+        return
+    }
+    let tok = slot_to_token(slot, r.gens[slot])
+    // Deregister+register works uniformly whether fd was registered or had read-side deregistered on SHUT_WR.
+    deregister_quiet(mut poller, fd.borrow())
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        dec_role_conns(d, role)
+        timers.set(slot_timer_id(slot), .None)
+        recycle_slot_index(mut r, slot)
+        return
+    }
+    charge_out(mut r, role, charged)
+    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingReply {
+        fd: move fd,
+        role,
+        len_hdr,
+        body,
+        off: sent,
+        charged,
+    })
+    discard_replaced_phase(move old)
+    timers.set(slot_timer_id(slot), .Some(now_ns + REPLY_WRITE_TIMEOUT_NS))
+}
+
+priv fn submit_decoded_request(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+    peer_uid: u32,
+    raw: [u8],
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    // Never submit new work once shutdown has started!
+    if r.draining || d.is_draining() {
+        let resp = bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None)
+        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+        return
+    }
+    let decoded: Result<AuthPayload, str> = match role {
+        .Admin => match bspent.runtime.ipc.decode_admin_request(raw) {
+            .Ok(req) => .Ok(.Admin(req)),
+            .Err(e) => .Err(e),
+        },
+        .Agent => match bspent.runtime.ipc.decode_agent_request(raw) {
+            .Ok(req) => .Ok(.Agent(req)),
+            .Err(e) => .Err(e),
+        },
+    }
+    let payload = match decoded {
+        .Ok(p) => p,
+        .Err(e) => {
+            transition_slot_to_writing_reply(
+                d,
+                mut r,
+                mut poller,
+                mut timers,
+                slot,
+                move fd,
+                role,
+                bspent.runtime.ipc.IpcResponse.refused("invalid_request", e, .None),
+                now_ns,
+            )
+            return
+        },
+    }
+    let gen: u32 = r.gens[slot]
+    let areq = AuthReq { slot, gen, peer_uid, role, payload_bytes: raw.len(), payload }
+    let accepted: bool = Shared.with_mutex(auth_inbox) { mut box =>
+        if box.shutdown {
+            false
+        } else {
+            match role {
+                .Admin => box.admin_cmds.push(areq),
+                .Agent => box.agent_cmds.push(areq),
+            }
+            true
+        }
+    }
+    if !accepted {
+        let resp = bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None)
+        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+        return
+    }
+    let tok = slot_to_token(slot, gen)
+    // Watch for early client disconnect while request executes on Authority / Outbound lanes.
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(_) { () }
+    timers.set(slot_timer_id(slot), .None)
+    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+        fd: move fd,
+        role,
+        peer_uid,
+        wait_work_key: .None,
+        wait_attempt_ref: .None,
+        read_closed: false,
+    })
+    discard_replaced_phase(move old)
+    let _ = auth_wake.try_send(())
+}
+
+priv fn set_slot_phase(mut r: ReactorState, slot: u64, move phase: ConnSlotPhase) needs { std.sys.Net } {
+    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move phase)
+    discard_replaced_phase(move old)
+}
+
+priv fn retire_slot_fd(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+) needs { std.sys.Net, std.sys.Poll } {
+    deregister_quiet(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    timers.set(slot_timer_id(slot), .None)
+    dec_role_conns(d, role)
+    recycle_slot_index(mut r, slot)
+}
+
+priv fn retire_slot_preface(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+    is_rejection: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    deregister_quiet(mut poller, fd.borrow())
+    std.sys.Net.close_quiet(move fd)
+    timers.set(slot_timer_id(slot), .None)
+    if is_rejection { if r.active_rejections > 0 { r.active_rejections -= 1 } } else { dec_role_conns(d, role) }
+    recycle_slot_index(mut r, slot)
+}
+
+priv fn retire_slot_in_body(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+    charged: u64,
+    is_large: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    refund_in(mut r, role, charged)
+    if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 { r.active_large_agent_bodies -= 1 }
+    retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
+}
+
+priv fn retire_slot_out_reply(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    slot: u64,
+    move fd: std.os.Fd,
+    role: SocketRole,
+    charged: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    refund_out(mut r, role, charged)
+    retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
+}
+
+priv fn step_slot_io(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    mut ipc_scratch: std.bytes.Bytes,
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    slot: u64,
+    ev: std.sys.PollEvent,
+    now_ns: u64,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    let phase = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+    match move phase {
+        .Free => (),
+        .WritingPreface { fd, role, peer_uid, buf, off, is_rejection } => {
+            if ev.error {
+                retire_slot_preface(d, mut r, mut poller, mut timers, slot, move fd, role, is_rejection)
+                return
+            }
+            let cur_off: u64 = off
+            match try send_slice_nonblocking(fd, buf, cur_off) {
+                .Ok(0) => retire_slot_preface(d, mut r, mut poller, mut timers, slot, move fd, role, is_rejection),
+                .Ok(n) => {
+                    cur_off += n
+                    if cur_off >= 10u64 {
+                        if is_rejection {
+                            retire_slot_preface(d, mut r, mut poller, mut timers, slot, move fd, role, true)
+                        } else {
+                            let tok = slot_to_token(slot, r.gens[slot])
+                            if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(_) {
+                                retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
+                                return
+                            }
+                            set_slot_phase(mut r, slot, .ReadingHead { fd: move fd, role, peer_uid, buf: [0u8; 8], filled: 0u64 })
+                            timers.set(slot_timer_id(slot), .Some(now_ns + REQUEST_FRAME_TIMEOUT_NS))
+                        }
+                    } else {
+                        set_slot_phase(mut r, slot, .WritingPreface { fd: move fd, role, peer_uid, buf, off: cur_off, is_rejection })
+                    }
+                },
+                .Err(e) if e.kind is .WouldBlock => set_slot_phase(mut r, slot, .WritingPreface { fd: move fd, role, peer_uid, buf, off: cur_off, is_rejection }),
+                .Err(_) => retire_slot_preface(d, mut r, mut poller, mut timers, slot, move fd, role, is_rejection),
+            }
+        },
+        .ReadingHead { fd, role, peer_uid, buf, filled } => {
+            // Single-receive into reusable 4 KiB reactor scratch cuts complete small IPC
+            // requests from 2 recv() syscalls + 2 heap allocations down to 1 recv() + 0 allocs!
+            let cur_buf: [u8; 8] = buf
+            let cur_filled: u64 = filled
+            ipc_scratch.clear()
+            match try std.sys.Net.recv_upto(fd, mut ipc_scratch, IPC_READ_INIT_CAP) {
+                .Ok(0) => retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role),
+                .Ok(n) => {
+                    let sv: [u8] = ipc_scratch.view_of()
+                    let need_hdr: u64 = 8u64 - cur_filled
+                    let take_hdr: u64 = if n < need_hdr { n } else { need_hdr }
+                    for i in 0..take_hdr { cur_buf[cur_filled + i] = sv[i] }
+                    cur_filled += take_hdr
+                    if cur_filled < 8u64 {
+                        set_slot_phase(mut r, slot, .ReadingHead { fd: move fd, role, peer_uid, buf: cur_buf, filled: cur_filled })
+                        return
+                    }
+                    if cur_buf[0] != bspent.runtime.ipc.REQUEST_MAGIC[0]
+                        || cur_buf[1] != bspent.runtime.ipc.REQUEST_MAGIC[1]
+                        || cur_buf[2] != bspent.runtime.ipc.REQUEST_MAGIC[2]
+                        || cur_buf[3] != bspent.runtime.ipc.REQUEST_MAGIC[3]
+                    {
+                        retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
+                        return
+                    }
+                    let expected: u64 = (cur_buf[4].to_u64() << 24) | (cur_buf[5].to_u64() << 16) | (cur_buf[6].to_u64() << 8) | cur_buf[7].to_u64()
+                    if expected == 0u64 || expected > r.max_req {
+                        let resp = bspent.runtime.ipc.IpcResponse.refused("frame_too_large", "ipc frame size ${expected} out of bounds (1..=${r.max_req})", .None)
+                        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                        return
+                    }
+                    let is_large: bool = expected > LARGE_BODY_THRESHOLD
+                    if is_large && (role is .Agent) && r.active_large_agent_bodies >= MAX_CONCURRENT_LARGE_AGENT_BODIES {
+                        let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Concurrent large-body memory budget reached; retry shortly.", .None)
+                        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                        return
+                    }
+                    let init_cap: u64 = if expected < IPC_READ_INIT_CAP { expected } else { IPC_READ_INIT_CAP }
+                    if !can_charge_in(r, role, init_cap) {
+                        let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Aggregate IPC input memory budget reached; retry shortly.", .None)
+                        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                        return
+                    }
+                    let have_body: u64 = n - take_hdr
+                    if have_body >= expected {
+                        // Fast path: complete small frame arrived in 1 recv() — decode bounded slice
+                        // `[take_hdr .. take_hdr + expected]` directly (ignoring any surplus bytes!).
+                        submit_decoded_request(d, mut r, mut poller, mut timers, auth_inbox, auth_wake, slot, move fd, role, peer_uid, sv[take_hdr..(take_hdr + expected)], now_ns)
+                        return
+                    }
+                    let body_buf = std.bytes.Bytes.with_capacity(init_cap)
+                    let charged: u64 = body_buf.cap()
+                    if !can_charge_in(r, role, charged) {
+                        let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Aggregate IPC input memory budget reached; retry shortly.", .None)
+                        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                        return
+                    }
+                    charge_in(mut r, role, charged)
+                    if is_large && (role is .Agent) { r.active_large_agent_bodies += 1 }
+                    if have_body > 0u64 {
+                        body_buf.push_bytes(sv[take_hdr..n])
+                    }
+                    let rem: u64 = expected - body_buf.len()
+                    let avail_cap: u64 = if charged > body_buf.len() { charged - body_buf.len() } else { 0u64 }
+                    let want: u64 = if rem < avail_cap { rem } else { avail_cap }
+                    if want == 0u64 {
+                        set_slot_phase(mut r, slot, .ReadingBody { fd: move fd, role, peer_uid, expected, buf: body_buf, charged, is_large })
+                        return
+                    }
+                    match try std.sys.Net.recv_upto(fd, mut body_buf, want) {
+                        .Ok(0) => retire_slot_in_body(d, mut r, mut poller, mut timers, slot, move fd, role, charged, is_large),
+                        .Ok(_) => {
+                            if body_buf.len() >= expected {
+                                refund_in(mut r, role, charged)
+                                if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 { r.active_large_agent_bodies -= 1 }
+                                submit_decoded_request(d, mut r, mut poller, mut timers, auth_inbox, auth_wake, slot, move fd, role, peer_uid, body_buf.view_of(), now_ns)
+                            } else {
+                                set_slot_phase(mut r, slot, .ReadingBody { fd: move fd, role, peer_uid, expected, buf: body_buf, charged, is_large })
+                            }
+                        },
+                        .Err(e) if e.kind is .WouldBlock => set_slot_phase(mut r, slot, .ReadingBody { fd: move fd, role, peer_uid, expected, buf: body_buf, charged, is_large }),
+                        .Err(_) => retire_slot_in_body(d, mut r, mut poller, mut timers, slot, move fd, role, charged, is_large),
+                    }
+                },
+                .Err(e) if e.kind is .WouldBlock => set_slot_phase(mut r, slot, .ReadingHead { fd: move fd, role, peer_uid, buf: cur_buf, filled: cur_filled }),
+                .Err(_) => retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role),
+            }
+        },
+        .ReadingBody { fd, role, peer_uid, expected, buf, charged, is_large } => {
+            let body_buf = buf
+            let cur_charged: u64 = charged
+            let rem: u64 = if expected > body_buf.len() { expected - body_buf.len() } else { 0u64 }
+            let want: u64 = if rem < IPC_READ_CHUNK_MAX { rem } else { IPC_READ_CHUNK_MAX }
+            if body_buf.len() + want > body_buf.cap() {
+                let needed: u64 = body_buf.len() + want
+                let doubled: u64 = if body_buf.cap() > std.u64.MAX / 2u64 { expected } else { body_buf.cap() * 2u64 }
+                let target_cap: u64 = if doubled > needed { doubled } else { needed }
+                let capped: u64 = if target_cap > expected { expected } else { target_cap }
+                let delta_est: u64 = if capped > cur_charged { capped - cur_charged } else { 0u64 }
+                if !can_charge_in(r, role, delta_est) {
+                    refund_in(mut r, role, cur_charged)
+                    if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 { r.active_large_agent_bodies -= 1 }
+                    let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Aggregate IPC input memory budget reached; retry shortly.", .None)
+                    transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                    return
+                }
+                let grown = std.bytes.Bytes.with_capacity(capped)
+                grown.push_bytes(body_buf.view_of())
+                let actual_cap: u64 = grown.cap()
+                let actual_delta: u64 = if actual_cap > cur_charged { actual_cap - cur_charged } else { 0u64 }
+                if !can_charge_in(r, role, actual_delta) {
+                    refund_in(mut r, role, cur_charged)
+                    if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 { r.active_large_agent_bodies -= 1 }
+                    let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Aggregate IPC input memory budget reached; retry shortly.", .None)
+                    transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                    return
+                }
+                charge_in(mut r, role, actual_delta)
+                cur_charged += actual_delta
+                body_buf = grown
+            }
+            let room: u64 = if body_buf.cap() > body_buf.len() { body_buf.cap() - body_buf.len() } else { 0u64 }
+            let read_lim: u64 = if want < room { want } else { room }
+            match try std.sys.Net.recv_upto(fd, mut body_buf, read_lim) {
+                .Ok(0) => retire_slot_in_body(d, mut r, mut poller, mut timers, slot, move fd, role, cur_charged, is_large),
+                .Ok(_) => {
+                    if body_buf.len() >= expected {
+                        refund_in(mut r, role, cur_charged)
+                        if is_large && (role is .Agent) && r.active_large_agent_bodies > 0 { r.active_large_agent_bodies -= 1 }
+                        submit_decoded_request(d, mut r, mut poller, mut timers, auth_inbox, auth_wake, slot, move fd, role, peer_uid, body_buf.view_of(), now_ns)
+                    } else {
+                        set_slot_phase(mut r, slot, .ReadingBody { fd: move fd, role, peer_uid, expected, buf: body_buf, charged: cur_charged, is_large })
+                    }
+                },
+                .Err(e) if e.kind is .WouldBlock => set_slot_phase(mut r, slot, .ReadingBody { fd: move fd, role, peer_uid, expected, buf: body_buf, charged: cur_charged, is_large }),
+                .Err(_) => retire_slot_in_body(d, mut r, mut poller, mut timers, slot, move fd, role, cur_charged, is_large),
+            }
+        },
+        .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+            let peer_gone: bool = bspent.runtime.os.peer_reply_channel_closed(fd.borrow(), ev)
+            let next_read_closed: bool = read_closed
+            if !peer_gone && ev.readable {
+                let probe = std.bytes.Bytes.with_capacity(1)
+                match try std.sys.Net.recv_upto(fd, mut probe, 1) {
+                    .Ok(0) => {
+                        deregister_quiet(mut poller, fd.borrow())
+                        if !next_read_closed {
+                            r.read_closed_in_flight += 1
+                            next_read_closed = true
+                        }
+                    },
+                    .Ok(_) => (),
+                    .Err(e) if e.kind is .WouldBlock => (),
+                    .Err(_) => peer_gone = true,
+                }
+            }
+            if peer_gone {
+                let disc_gen: u32 = r.gens[slot]
+                if next_read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+                retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
+                push_cancel_event(auth_inbox, auth_wake, slot, disc_gen, wait_work_key)
+            } else {
+                set_slot_phase(mut r, slot, .InFlight { fd: move fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed: next_read_closed })
+            }
+        },
+        .WritingReply { fd, role, len_hdr, body, off, charged } => {
+            let cur_off: u64 = off
+            let total: u64 = 4u64 + body.len()
+            let send_res: Result<u64, std.sys.IoError> = if cur_off < 4u64 {
+                try std.sys.Net.send_vectored2(fd, len_hdr[cur_off..4u64], body.view_of())
+            } else {
+                try std.sys.Net.send_from(fd, body, cur_off - 4u64)
+            }
+            match send_res {
+                .Ok(0) => retire_slot_out_reply(d, mut r, mut poller, mut timers, slot, move fd, role, charged),
+                .Ok(n) => {
+                    cur_off += n
+                    if cur_off >= total {
+                        retire_slot_out_reply(d, mut r, mut poller, mut timers, slot, move fd, role, charged)
+                    } else {
+                        set_slot_phase(mut r, slot, .WritingReply { fd: move fd, role, len_hdr, body, off: cur_off, charged })
+                    }
+                },
+                .Err(e) if e.kind is .WouldBlock => set_slot_phase(mut r, slot, .WritingReply { fd: move fd, role, len_hdr, body, off: cur_off, charged }),
+                .Err(_) => retire_slot_out_reply(d, mut r, mut poller, mut timers, slot, move fd, role, charged),
+            }
+        },
+    }
+}
+
+priv fn on_slot_timer_fired(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    slot: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if slot >= r.slots.len_linear() { return }
+    let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+    match move prev {
+        .Free => (),
+        .InFlight { fd, role, wait_work_key: .Some(wk), wait_attempt_ref: .Some(aref), read_closed, .. } => {
+            // Duplicate waiter deadline fired directly in TimerHeap — notify Authority
+            // Owner immediately so the stale waiter is evicted from SecureMap!
+            if read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+            let wgen: u32 = r.gens[slot]
+            push_cancel_event(auth_inbox, auth_wake, slot, wgen, .Some(wk.clone()))
+            let resp = bspent.runtime.ipc.IpcResponse.pending(
+                "in_flight",
+                1,
+                "Work is still in flight after wait deadline; run inspect with the same work_key.",
+                .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(aref)}}"),
+            )
+            transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+        },
+        other => {
+            let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
+            discard_replaced_phase(move old)
+            close_slot(d, mut r, mut poller, mut timers, slot)
+        },
+    }
+}
+
+/// Probes any `.InFlight` sockets whose clients sent `SHUT_WR`
+/// (deregistering `.Readable`) to detect a subsequent full `close()` and cancel pending/waiter work.
+priv fn probe_read_closed_disconnects(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+) needs { std.os.Libc, std.sys.Net, std.sys.Poll } {
+    if r.read_closed_in_flight == 0u64 { return }
+    for slot in 0..r.slots.len_linear() {
+        let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+        match move prev {
+            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+                if read_closed && bspent.runtime.os.probe_reply_channel_closed(fd.borrow()) {
+                    let disc_gen: u32 = r.gens[slot]
+                    deregister_quiet(mut poller, fd.borrow())
+                    std.sys.Net.close_quiet(move fd)
+                    timers.set(slot_timer_id(slot), .None)
+                    if r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+                    dec_role_conns(d, role)
+                    recycle_slot_index(mut r, slot)
+                    push_cancel_event(auth_inbox, auth_wake, slot, disc_gen, wait_work_key)
+                } else {
+                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+                        fd: move fd,
+                        role,
+                        peer_uid,
+                        wait_work_key,
+                        wait_attempt_ref,
+                        read_closed,
+                    })
+                    discard_replaced_phase(move old)
+                }
+            },
+            other => {
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
+                discard_replaced_phase(move old)
+            },
+        }
+    }
+}
+
+priv fn accept_listener_batch(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    listener: std.os.Fd,
+    role: SocketRole,
+    max_for_role: u64,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Unix } {
+    for _ in 0u64..16u64 {
+        if r.draining || d.is_draining() { break }
+        let acc = match try std.sys.Unix.accept(listener) {
+            .Ok(f) => move f,
+            .Err(_) => break,
+        }
+        let peer = match try std.sys.Unix.peer(acc) {
+            .Ok(p) => p,
+            .Err(_) => {
+                start_nonblocking_rejection(mut r, mut poller, mut timers, move acc, .PeerAuthFailed, now_ns)
+                continue
+            },
+        }
+        let p_uid: u32 = peer.uid()
+        let p_gid: u32 = peer.gid()
+        let authorized: bool = match role {
+            .Admin => d.peer_is_authorized_admin(p_uid),
+            .Agent => d.peer_is_authorized_agent(p_uid, p_gid),
+        }
+        if !authorized {
+            start_nonblocking_rejection(mut r, mut poller, mut timers, move acc, .Unauthorized, now_ns)
+            continue
+        }
+        let cur: u64 = match role {
+            .Admin => atomic_add_u64(d.active_admin_conns, 1),
+            .Agent => atomic_add_u64(d.active_agent_conns, 1),
+        }
+        if cur >= max_for_role {
+            dec_role_conns(d, role)
+            start_nonblocking_rejection(mut r, mut poller, mut timers, move acc, .ConnectionLimit, now_ns)
+            continue
+        }
+        if (try std.sys.Net.set_nonblocking(acc, true)) is .Err(_) { () }
+        let preface = bspent.runtime.ipc.encode_server_preface(.Ready, r.max_req.to_u32())
+        let (slot, gen) = alloc_slot(mut r)
+        let tok = slot_to_token(slot, gen)
+
+        // Optimistic immediate nonblocking preface send: avoids an extra Poll Writable hop on local UDS!
+        match try send_slice_nonblocking(acc, preface, 0u64) {
+            .Ok(n) if n >= 10u64 => {
+                if (try std.sys.Poll.register_fd(mut poller, acc.borrow(), tok, std.sys.Interest.of(.Readable))) is .Err(_) {
+                    std.sys.Net.close_quiet(move acc)
+                    dec_role_conns(d, role)
+                    r.free_slots.push(slot)
+                    continue
+                }
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .ReadingHead {
+                    fd: move acc,
+                    role,
+                    peer_uid: p_uid,
+                    buf: [0u8; 8],
+                    filled: 0u64,
+                })
+                discard_replaced_phase(move old)
+                timers.set(slot_timer_id(slot), .Some(now_ns + REQUEST_FRAME_TIMEOUT_NS))
+            },
+            .Ok(n) => {
+                if (try std.sys.Poll.register_fd(mut poller, acc.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+                    std.sys.Net.close_quiet(move acc)
+                    dec_role_conns(d, role)
+                    r.free_slots.push(slot)
+                    continue
+                }
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingPreface {
+                    fd: move acc,
+                    role,
+                    peer_uid: p_uid,
+                    buf: preface,
+                    off: n,
+                    is_rejection: false,
+                })
+                discard_replaced_phase(move old)
+                timers.set(slot_timer_id(slot), .Some(now_ns + REQUEST_FRAME_TIMEOUT_NS))
+            },
+            .Err(e) if e.kind is .WouldBlock => {
+                if (try std.sys.Poll.register_fd(mut poller, acc.borrow(), tok, std.sys.Interest.of(.Writable))) is .Err(_) {
+                    std.sys.Net.close_quiet(move acc)
+                    dec_role_conns(d, role)
+                    r.free_slots.push(slot)
+                    continue
+                }
+                let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .WritingPreface {
+                    fd: move acc,
+                    role,
+                    peer_uid: p_uid,
+                    buf: preface,
+                    off: 0u64,
+                    is_rejection: false,
+                })
+                discard_replaced_phase(move old)
+                timers.set(slot_timer_id(slot), .Some(now_ns + REQUEST_FRAME_TIMEOUT_NS))
+            },
+            .Err(_) => {
+                std.sys.Net.close_quiet(move acc)
+                dec_role_conns(d, role)
+                r.free_slots.push(slot)
+            },
+        }
+    }
+}
+
+priv fn ensure_socket_subdir(
+    root_fd: std.os.DirFd,
+    name: str,
+    mode: u32,
+    controller_uid: u32,
+    chgrp: Option<u32>,
+) -> std.os.DirFd needs { bspent.runtime.os.PosixHost } fails { DaemonError } {
+    let mk = try bspent.runtime.os.mkdirat_mode(root_fd, name, mode)
+    if mk is .Err(e) {
+        if !e.already_exists {
+            fail DaemonError { msg: "mkdir ${name}: ${e.msg}" }
+        }
+    }
+    let fd = try { bspent.runtime.os.openat_dir_nofollow(root_fd, name)? } catch {
+        e => fail DaemonError { msg: "open ${name} dir (no symlink allowed): ${e.msg}" },
+    }
+    errdefer bspent.runtime.os.close_dir_quiet(move fd)
+    let meta = try { bspent.runtime.os.fstat_dir_meta(fd)? } catch {
+        e => fail DaemonError { msg: "stat ${name} dir: ${e.msg}" },
+    }
+    if meta.uid != controller_uid {
+        fail DaemonError { msg: "${name} dir must be owned by controller UID" }
+    }
+    try { bspent.runtime.os.fchmod_dir(fd, mode)? } catch {
+        e => fail DaemonError { msg: "chmod ${name} dir: ${e.msg}" },
+    }
+    if chgrp is .Some(gid) {
+        if meta.gid != gid {
+            try { bspent.runtime.os.fchown_dir_gid(fd, gid)? } catch {
+                e => fail DaemonError { msg: "chgrp ${name} dir: ${e.msg}" },
+            }
+        }
+    }
+    fd
+}
+
+/// Unified single-deadline shutdown entry for BOTH OS signals and programmatic
+/// `request_shutdown()` calls. Closes all pre-admission socket phases atomically BEFORE publishing
+/// `box.shutdown = true` so no late frame can enter `auth_inbox` after the owner drains.
+priv fn enter_shutdown_once(
+    d: TargetDaemon,
+    mut r: ReactorState,
+    mut poller: std.sys.Poller,
+    mut timers: std.sys.TimerHeap,
+    agent_listener: std.os.Fd,
+    admin_listener: std.os.Fd,
+    agent_dir: std.os.DirFd,
+    admin_dir: std.os.DirFd,
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    notifier: bspent.runtime.os.ReadyNotifier,
+    notify_sent: bool,
+    reason_label: str,
+) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, bspent.runtime.os.PosixHost } {
+    if r.draining { return }
+    r.draining = true
+    let grace_ms: u64 = d.config.limits.effective_shutdown_grace_ms()
+    d.request_shutdown_atomic()
+    close_read_pool_on_shutdown(d)
+    let dl_ns: u64 = ensure_drain_deadline_ns(d)
+    if notify_sent { notifier.notify_stopping() }
+    let ev_key: str = if reason_label == "programmatic" { "trigger" } else { "signal" }
+    let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=draining ${ev_key}=${reason_label} grace_ms=${grace_ms}\n")
+    // Immediately stop accepting & unlink sockets without touching SQLite mutex!
+    deregister_quiet(mut poller, agent_listener.borrow())
+    deregister_quiet(mut poller, admin_listener.borrow())
+    if (try bspent.runtime.os.unlink_in_dir(agent_dir, "agent.sock")) is .Err(_) { () }
+    if (try bspent.runtime.os.unlink_in_dir(admin_dir, "admin.sock")) is .Err(_) { () }
+    // Close all pre-admission slots BEFORE publishing shutdown to Authority Owner!
+    close_preadmission_slots_on_shutdown(d, mut r, mut poller, mut timers)
+    timers.set(SHUTDOWN_TIMER_SLOT, .Some(dl_ns))
+    Shared.with_mutex(auth_inbox) { mut box => box.shutdown = true }
+    let _ = auth_wake.try_send(())
+}
+
+priv fn run_storage_teardown(
+    move td_state: Shared<Mutex<Option<DaemonState>>>,
+    move td_waker: std.sys.Waker,
+    move td_done_w: Shared<Atomic<bool>>,
+    td_delay_ms: u64,
+) needs { std.sys.Clock, std.sys.Fs, bspent.runtime.os.PosixHost } {
+    defer {
+        std.sys.Waker.release(move td_waker)
+        Shared.release_atomic(move td_done_w)
+        Shared.release_mutex_with(move td_state) { move opt => close_opt_daemon_state(move opt) }
+    }
+    if td_delay_ms > 0u64 {
+        std.sys.Clock.sleep(std.time.millis(td_delay_ms.to_i64()))
+    }
+    let old_opt = Shared.with_mutex(td_state) { mut slot =>
+        std.mem.replace<Option<DaemonState>>(mut slot, .None)
+    }
+    close_opt_daemon_state(move old_opt)
+    atomic_store_bool(td_done_w, true)
+    td_waker.wake()
+}
+
+/// Internal runner allowing tests to observe `drain_complete: bool` cleanly on grace expiry without
+/// terminating the test runner process, while production `serve_with_notifier` exits cleanly.
+priv fn serve_with_options(
+    d: TargetDaemon,
+    notifier: bspent.runtime.os.ReadyNotifier,
+    exit_on_grace_expiry: bool,
+    ready_tx: std.sync.Channel<()>,
+) -> bool needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    bspent.runtime.os.PosixHost,
+} fails { DaemonError } {
+    try { bspent.runtime.os.harden_process()? } catch {
+        e => fail DaemonError { msg: "process hardening failed: ${e.msg}" },
+    }
+    let (agent_dir_mode, agent_sock_mode, two_uid_gid): (u32, u32, Option<u32>) = match d.custody {
+        .TwoUid { agent_gid } => (0o750u32, 0o660u32, .Some(agent_gid)),
+        .SingleUid => (0o700u32, 0o600u32, .None),
+    }
+    let delegated_op: bool = match d.config.operator_uid {
+        .Some(op) => op != d.controller_uid,
+        .None => false,
+    }
+    let (admin_dir_mode, admin_sock_mode): (u32, u32) = if delegated_op { (0o710u32, 0o660u32) } else { (0o700u32, 0o600u32) }
+    let ops_gid: u32 = try { bspent.runtime.os.egid()? } catch {
+        e => fail DaemonError { msg: e.msg },
+    }
+
+    let root_fd: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(d.canonical.path)? } catch {
+        e => fail DaemonError { msg: e.msg },
+    }
+    defer bspent.runtime.os.close_dir_quiet(move root_fd)
+
+    let agent_dir = ensure_socket_subdir(root_fd, "agent", agent_dir_mode, d.controller_uid, two_uid_gid)?
+    defer bspent.runtime.os.close_dir_quiet(move agent_dir)
+    let admin_dir = ensure_socket_subdir(root_fd, "admin", admin_dir_mode, d.controller_uid, if delegated_op { .Some(ops_gid) } else { .None })?
+    defer bspent.runtime.os.close_dir_quiet(move admin_dir)
+
+    if (try bspent.runtime.os.unlink_in_dir(agent_dir, "agent.sock")) is .Err(_) { () }
+    if (try bspent.runtime.os.unlink_in_dir(admin_dir, "admin.sock")) is .Err(_) { () }
+
+    let agent_listener = try { std.sys.Unix.listen_with_mode(d.canonical.agent_socket, 128i32, agent_sock_mode)? } catch {
+        e => fail DaemonError { msg: "bind agent.sock: ${e}" },
+    }
+    defer std.sys.Net.close_quiet(move agent_listener)
+    let admin_listener = try { std.sys.Unix.listen_with_mode(d.canonical.admin_socket, 64i32, admin_sock_mode)? } catch {
+        e => fail DaemonError { msg: "bind admin.sock: ${e}" },
+    }
+    defer std.sys.Net.close_quiet(move admin_listener)
+
+    if two_uid_gid is .Some(gid) {
+        if (try bspent.runtime.os.lchown_gid(d.canonical.agent_socket, gid)) is .Err(_) { () }
+    }
+    if delegated_op {
+        if (try bspent.runtime.os.lchown_gid(d.canonical.admin_socket, ops_gid)) is .Err(_) { () }
+    }
+    if (try std.sys.Net.set_nonblocking(agent_listener, true)) is .Err(_) { () }
+    if (try std.sys.Net.set_nonblocking(admin_listener, true)) is .Err(_) { () }
+
+    let sig_watcher = try { std.sys.Signals.open([.Int, .Term])? } catch {
+        e => fail DaemonError { msg: "signal watcher open failed: ${e}" },
+    }
+    defer { let _ = try std.sys.Signals.close(move sig_watcher) }
+
+    let poller = try { std.sys.Poll.open()? } catch {
+        e => fail DaemonError { msg: "poll open failed: ${e}" },
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let waker = try { poller.waker(std.sys.WAKE_TOKEN)? } catch {
+        e => fail DaemonError { msg: "poll waker failed: ${e}" },
+    }
+    defer std.sys.Waker.release(move waker)
+
+    // Register reactor waker on TargetDaemon so programmatic `request_shutdown()` wakes
+    // the reactor loop immediately without waiting for poll timeout!
+    {
+        let prev_w = Shared.with_mutex(d.reactor_waker) { mut opt =>
+            std.mem.replace<Option<std.sys.Waker>>(mut opt, .Some(waker.share()))
+        }
+        close_opt_waker(move prev_w)
+    }
+    defer {
+        let prev_w = Shared.with_mutex(d.reactor_waker) { mut opt =>
+            std.mem.replace<Option<std.sys.Waker>>(mut opt, .None)
+        }
+        close_opt_waker(move prev_w)
+    }
+
+    try { std.sys.Poll.register_fd(mut poller, agent_listener.borrow(), std.sys.Token { raw: TOKEN_AGENT_LISTEN }, std.sys.Interest.of(.Readable))? } catch {
+        e => fail DaemonError { msg: "poll register agent.sock: ${e}" },
+    }
+    try { std.sys.Poll.register_fd(mut poller, admin_listener.borrow(), std.sys.Token { raw: TOKEN_ADMIN_LISTEN }, std.sys.Interest.of(.Readable))? } catch {
+        e => fail DaemonError { msg: "poll register admin.sock: ${e}" },
+    }
+    if std.sys.Signals.poll_fd(sig_watcher) is .Some(sfd) {
+        try { std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOKEN_SIGNALS }, std.sys.Interest.of(.Readable))? } catch {
+            e => fail DaemonError { msg: "poll register signals: ${e}" },
+        }
+    }
+
+    let notify_sent: bool = try { notifier.notify_ready()? } catch {
+        e => {
+            if (try bspent.runtime.os.unlink_in_dir(agent_dir, "agent.sock")) is .Err(_) { () }
+            if (try bspent.runtime.os.unlink_in_dir(admin_dir, "admin.sock")) is .Err(_) { () }
+            fail DaemonError { msg: e.msg }
+        },
+    }
+    let (listen_lc, listen_ready): (str, bool) = Shared.with_mutex(d.state) { mut slot =>
+        match move slot {
+            .Some(st) => {
+                let lc_s: str = bspent.runtime.store.lifecycle_as_str(st.cached_lifecycle)
+                let rdy: bool = (st.cached_lifecycle is .Running) && st.storage_fault is .None && st.binding_verified_this_boot
+                slot = .Some(move st)
+                (lc_s, rdy)
+            },
+            .None => {
+                slot = .None
+                ("unbound", false)
+            },
+        }
+    }
+    let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=listening lifecycle=${listen_lc} ready=${listen_ready}\n")
+    let _ = ready_tx.try_send(())
+
+    let max_ag: u64 = d.config.limits.max_connections
+    let max_ad: u64 = if max_ag > 8 { max_ag } else { 8 }
+    let max_req: u64 = if d.config.limits.max_frame_bytes < bspent.runtime.ipc.MAX_IPC_REQUEST_BYTES {
+        d.config.limits.max_frame_bytes
+    } else {
+        bspent.runtime.ipc.MAX_IPC_REQUEST_BYTES
+    }
+
+    let waiter_sip_key = try { std.crypto.SipKey.random()? } catch {
+        e => fail DaemonError { msg: "waiter SipKey.random failed: errno=${e.code}" },
+    }
+    let auth_inbox = Shared.new_mutex(AuthInbox { admin_cmds: [], agent_cmds: [], cancels: [], shutdown: false })
+    defer Shared.release_mutex(move auth_inbox)
+    let reactor_rx = Shared.new_mutex(ReactorInbox { events: [], queued_reply_bytes: 0u64 })
+    defer Shared.release_mutex(move reactor_rx)
+    let auth_wake: std.sync.Channel<()> = std.sync.Channel.new(1)
+    let outbound_ch: std.sync.Channel<OutboundJob> = std.sync.Channel.new(OUTBOUND_LANES + 2u64)
+    let comp_ch: std.sync.Channel<OutboundCompletion> = std.sync.Channel.new(OUTBOUND_LANES * 2u64 + 2u64)
+
+    let r = ReactorState {
+        slots: Vec.new_linear<ConnSlot>(),
+        gens: [],
+        free_slots: [],
+        active_rejections: 0u64,
+        active_large_agent_bodies: 0u64,
+        read_closed_in_flight: 0u64,
+        ipc_in_agent_bytes: 0u64,
+        ipc_in_admin_bytes: 0u64,
+        ipc_out_agent_bytes: 0u64,
+        ipc_out_admin_bytes: 0u64,
+        max_req,
+        draining: false,
+    }
+    let timers = std.sys.TimerHeap.new()
+    let auth_drained: bool = false
+    let drain_expired: bool = false
+
+    let meta = WorkerMeta {
+        config: d.config.clone(),
+        canonical: d.canonical.clone(),
+        custody: d.custody,
+        controller_uid: d.controller_uid,
+        wire_target: d.wire_target.clone(),
+        systemd_cred_dir: d.systemd_cred_dir.clone(),
+    }
+    let state_s = d.state.share()
+    let roots_s = d.roots.share()
+    let rp_s = d.read_pool.share()
+    let ag_s = d.active_agent_conns.share()
+    let ad_s = d.active_admin_conns.share()
+    let drain_s = d.draining_flag.share()
+    let ddl_s = d.drain_deadline_ns.share()
+    let rw_s = d.reactor_waker.share()
+    let td_s = d.teardown_delay_ms.share()
+    let clk_en_s = d.test_clock_override_enabled.share()
+    let clk_secs_s = d.test_clock_override_secs.share()
+    defer {
+        Shared.release_mutex_with(move state_s) { move opt => close_opt_daemon_state(move opt) }
+        Shared.release(move roots_s)
+        Shared.release_mutex_with(move rp_s) { move p => bspent.runtime.wire.SafeReadPool.close(move p) }
+        Shared.release_atomic(move ag_s)
+        Shared.release_atomic(move ad_s)
+        Shared.release_atomic(move drain_s)
+        Shared.release_atomic(move ddl_s)
+        Shared.release_mutex_with(move rw_s) { move opt => close_opt_waker(move opt) }
+        Shared.release_atomic(move td_s)
+        Shared.release_atomic(move clk_en_s)
+        Shared.release_atomic(move clk_secs_s)
+    }
+
+    scope {
+        // Spawn 1 serialized Authority Owner + 5 fixed Outbound HTTP/TLS lanes!
+        let auth_task = fork {
+            let wd = make_worker_daemon(meta, state_s.share(), roots_s.share(), rp_s.share(), ag_s.share(), ad_s.share(), drain_s.share(), ddl_s.share(), rw_s.share(), td_s.share(), clk_en_s.share(), clk_secs_s.share())
+            run_authority_owner(
+                move wd,
+                waiter_sip_key,
+                auth_inbox.share(),
+                auth_wake,
+                outbound_ch,
+                comp_ch,
+                reactor_rx.share(),
+                waker.share(),
+            )
+        }
+        let outbound_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0u64..OUTBOUND_LANES {
+            let ot = fork {
+                let wd = make_worker_daemon(meta, state_s.share(), roots_s.share(), rp_s.share(), ag_s.share(), ad_s.share(), drain_s.share(), ddl_s.share(), rw_s.share(), td_s.share(), clk_en_s.share(), clk_secs_s.share())
+                run_outbound_worker(move wd, outbound_ch, comp_ch, auth_wake)
+            }
+            outbound_tasks.push_linear(move ot)
+        }
+
+        let ready_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+        let ipc_scratch: std.bytes.Bytes = std.bytes.Bytes.with_capacity(IPC_READ_INIT_CAP)
+        loop {
+            // Check programmatic shutdown BEFORE blocking on Poll!
+            if !r.draining && d.is_draining() {
+                enter_shutdown_once(d, mut r, mut poller, mut timers, agent_listener, admin_listener, agent_dir, admin_dir, auth_inbox, auth_wake, notifier, notify_sent, "programmatic")
+            }
+
+            // 1. Drain completed replies & waiter timer registrations from Authority Owner
+            let incoming: Vec<ReactorEvent> = Shared.with_mutex(reactor_rx) { mut inbox =>
+                inbox.queued_reply_bytes = 0u64
+                std.mem.replace(mut inbox.events, [])
+            }
+            let now_ns: u64 = std.sys.Clock.now()
+            for item in move incoming {
+                match move item {
+                    .AuthorityDrained => auth_drained = true,
+                    .ArmWait { slot, gen, work_key, attempt_ref, deadline_ns } => {
+                        if slot < r.slots.len_linear() && r.gens[slot] == gen {
+                            let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+                            match move prev {
+                                .InFlight { fd, role, peer_uid, read_closed, .. } => {
+                                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+                                        fd: move fd,
+                                        role,
+                                        peer_uid,
+                                        wait_work_key: .Some(work_key),
+                                        wait_attempt_ref: .Some(attempt_ref),
+                                        read_closed,
+                                    })
+                                    discard_replaced_phase(move old)
+                                    timers.set(slot_timer_id(slot), .Some(deadline_ns))
+                                },
+                                other => {
+                                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
+                                    discard_replaced_phase(move old)
+                                },
+                            }
+                        }
+                    },
+                    .Reply { slot, gen, resp } => {
+                        if slot < r.slots.len_linear() && r.gens[slot] == gen {
+                            let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+                            match move prev {
+                                .InFlight { fd, role, read_closed, .. } => {
+                                    if read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+                                    timers.set(slot_timer_id(slot), .None)
+                                    transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                                },
+                                other => {
+                                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
+                                    discard_replaced_phase(move old)
+                                },
+                            }
+                        }
+                    },
+                }
+            }
+
+            // Detect any subsequent full close() on write-half-closed (`SHUT_WR`) in-flight clients!
+            probe_read_closed_disconnects(d, mut r, mut poller, mut timers, auth_inbox, auth_wake)
+
+            // Exit event loop once Authority Owner has drained all outbound work and all reply sockets flushed!
+            if r.draining && auth_drained {
+                let active_conns: u64 = atomic_load_u64(d.active_agent_conns) + atomic_load_u64(d.active_admin_conns)
+                if active_conns == 0u64 && r.active_rejections == 0u64 {
+                    break
+                }
+            }
+
+            // 2. Wait on Poll + TimerHeap (short 25ms cap ONLY while a SHUT_WR half-closed client is in-flight)
+            ready_evs.clear()
+            let poll_cap_ns: u64 = if r.read_closed_in_flight > 0u64 { 25_000_000u64 } else { 500_000_000u64 }
+            if (try std.sys.Poll.wait_timers(mut poller, mut timers, mut ready_evs, .Some(poll_cap_ns))) is .Err(_) { () }
+            let post_ns: u64 = std.sys.Clock.now()
+
+            // 3. Unified shutdown trigger: OS signals OR programmatic `request_shutdown()`!
+            if !r.draining {
+                if (try std.sys.Signals.try_recv(sig_watcher)) is .Ok(.Some(sig)) {
+                    let sname: str = if sig is .Term { "SIGTERM" } else { "SIGINT" }
+                    enter_shutdown_once(d, mut r, mut poller, mut timers, agent_listener, admin_listener, agent_dir, admin_dir, auth_inbox, auth_wake, notifier, notify_sent, sname)
+                } else if d.is_draining() {
+                    enter_shutdown_once(d, mut r, mut poller, mut timers, agent_listener, admin_listener, agent_dir, admin_dir, auth_inbox, auth_wake, notifier, notify_sent, "programmatic")
+                }
+            }
+
+            // 4. Prioritize admin listener before agent listener, then dispatch slot I/O & timers
+            let admin_ready: bool = false
+            let agent_ready: bool = false
+            for i in 0..ready_evs.len() {
+                let ev = ready_evs[i]
+                if ev.token.raw == TOKEN_ADMIN_LISTEN { admin_ready = true }
+                else if ev.token.raw == TOKEN_AGENT_LISTEN { agent_ready = true }
+            }
+            if !r.draining && admin_ready {
+                accept_listener_batch(d, mut r, mut poller, mut timers, admin_listener, .Admin, max_ad, post_ns)
+            }
+            if !r.draining && agent_ready {
+                accept_listener_batch(d, mut r, mut poller, mut timers, agent_listener, .Agent, max_ag, post_ns)
+            }
+
+            for i in 0..ready_evs.len() {
+                let ev = ready_evs[i]
+                if ev.token.raw == TOKEN_AGENT_LISTEN
+                    || ev.token.raw == TOKEN_ADMIN_LISTEN
+                    || ev.token.raw == TOKEN_SIGNALS
+                    || ev.token.raw == std.sys.WAKE_TOKEN.raw
+                {
+                    continue
+                }
+                if std.sys.Token.timer_slot(ev.token) is .Some(tslot) {
+                    if timers.take_fired(tslot) {
+                        if tslot == SHUTDOWN_TIMER_SLOT {
+                            drain_expired = true
+                            break
+                        } else {
+                            on_slot_timer_fired(d, mut r, mut poller, mut timers, auth_inbox, auth_wake, tslot - 1u64, post_ns)
+                        }
+                    }
+                    continue
+                }
+                if token_to_slot_gen(ev.token) is .Some((slot, gen)) {
+                    if slot < r.slots.len_linear() && r.gens[slot] == gen {
+                        step_slot_io(d, mut r, mut poller, mut timers, mut ipc_scratch, auth_inbox, auth_wake, slot, ev, post_ns)
+                    }
+                }
+            }
+            if drain_expired { break }
+        }
+
+        // Clean up any remaining open client FDs before joining workers
+        for s_idx in 0..r.slots.len_linear() {
+            close_slot(d, mut r, mut poller, mut timers, s_idx)
+        }
+
+        if drain_expired {
+            let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=stopped drain=grace_expired\n")
+            if exit_on_grace_expiry {
+                std.sys.Process.exit(0u8)
+            }
+            std.sync.Channel.close(outbound_ch)
+            std.sync.Channel.close(auth_wake)
+            std.tasks.Task.join_ok(move auth_task)
+            outbound_tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        } else {
+            // Join Authority Owner + Outbound lanes
+            std.sync.Channel.close(outbound_ch)
+            std.sync.Channel.close(auth_wake)
+            std.tasks.Task.join_ok(move auth_task)
+            outbound_tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+
+            // Execute final storage teardown (StmtBank.close_all + PRAGMA wal_checkpoint(TRUNCATE)
+            // + bsqlite.Database.close + credential wipe + lock release) UNDER the SAME remaining shutdown
+            // grace deadline BEFORE emitting `event=stopped drain=complete`!
+            let td_done = Shared.new_atomic(false)
+            defer Shared.release_atomic(move td_done)
+            let td_delay_ms: u64 = atomic_load_u64(d.teardown_delay_ms)
+            let td_task = fork {
+                run_storage_teardown(state_s.share(), waker.share(), td_done.share(), td_delay_ms)
+            }
+
+            let td_evs: Vec<std.sys.PollEvent> = Vec.with_capacity(8)
+            loop {
+                if atomic_load_bool(td_done) { break }
+                if std.sys.Clock.now() >= ensure_drain_deadline_ns(d) {
+                    drain_expired = true
+                    break
+                }
+                td_evs.clear()
+                if (try std.sys.Poll.wait_timers(mut poller, mut timers, mut td_evs, .Some(50_000_000u64))) is .Err(_) { () }
+                for i in 0..td_evs.len() {
+                    if std.sys.Token.timer_slot(td_evs[i].token) is .Some(tslot) {
+                        if tslot == SHUTDOWN_TIMER_SLOT && timers.take_fired(tslot) {
+                            drain_expired = true
+                            break
+                        }
+                    }
+                }
+                if drain_expired { break }
+            }
+
+            if drain_expired {
+                let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=stopped drain=grace_expired\n")
+                if exit_on_grace_expiry {
+                    std.sys.Process.exit(0u8)
+                }
+            }
+            std.tasks.Task.join_ok(move td_task)
+        }
+    }
+
+    close_reactor_state(move r)
+    std.sync.Channel.close_drain(move outbound_ch) { move job => drop_outbound_job(d, move job) }
+    std.sync.Channel.close_drain(move comp_ch) { move comp => drop_outbound_completion(move comp) }
+    std.sync.Channel.close_drain(move auth_wake) { move _ => () }
+
+    // Socket pathnames were already unlinked in `enter_shutdown_once` while holding the
+    // authority lock; NEVER unlink socket pathnames again after `run_storage_teardown` releases
+    // `lock_file` (which would race a replacement daemon binding new sockets)!
+    if !drain_expired {
+        let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=stopped drain=complete\n")
+    }
+    !drain_expired
+}
+
+/// Runs the hardened two-socket (`agent.sock` + `admin.sock`) daemon with:
+/// - Main-thread `std.sys.Poll` + `std.sys.TimerHeap` + `std.sys.Signals` + `Poller.waker` IPC reactor
+/// - 1 serialized Authority Owner task (non-starving admin priority + `std.SecureMap` attempt waiters)
+/// - 5 fixed outbound HTTP/TLS lanes (4 agent + 1 admin reserve) -> <= 8 steady OS threads
+/// - Hard role-separated & aggregate byte-budgeted incremental framing, write-half-close preservation,
+///   and single-deadline storage-independent shutdown covering final storage teardown.
+pub fn TargetDaemon.serve_with_notifier(
+    d: TargetDaemon,
+    notifier: bspent.runtime.os.ReadyNotifier,
+) needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    bspent.runtime.os.PosixHost,
+} fails { DaemonError } {
+    let dummy_ready: std.sync.Channel<()> = std.sync.Channel.new(1)
+    defer std.sync.Channel.close_drain(move dummy_ready) { move _ => () }
+    let _ = serve_with_options(d, notifier, true, dummy_ready)?
+}
+
+/// Test helper running the full reactor without terminating the test runner process on grace expiry,
+/// returning `true` when drain & storage teardown completed within grace and `false` on grace expiry.
+pub fn TargetDaemon.serve_for_test_no_exit(
+    d: TargetDaemon,
+    notifier: bspent.runtime.os.ReadyNotifier,
+    ready_tx: std.sync.Channel<()>,
+) -> bool needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.Signals,
+    std.sys.Unix,
+    std.tasks.Tasks,
+    bspent.runtime.os.PosixHost,
+} fails { DaemonError } {
+    serve_with_options(d, notifier, false, ready_tx)?
+}

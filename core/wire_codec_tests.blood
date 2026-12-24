@@ -1,0 +1,141 @@
+namespace bspent.core.wire_codec_tests
+
+test "json_strict: rejects duplicate keys, canonicalizes key order, evaluates RFC 6901 pointers, and enforces scalar forms" {
+    // Duplicate key rejected (top-level and nested)
+    let dup1 = try bspent.core.json_strict.parse_strict("{\"a\":1,\"a\":2}")
+    assert dup1 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+
+    let dup2 = try bspent.core.json_strict.parse_strict("{\"x\":{\"k\":1,\"m\":2,\"k\":3}}")
+    assert dup2 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+
+    // Canonicalization sorts keys deterministically -> identical SHA-256 intent_digest
+    let v1 = bspent.core.json_strict.parse_strict("{\"currency\":\"usd\",\"amount\":2500,\"metadata[order_id]\":\"order-42\"}")?
+    let v2 = bspent.core.json_strict.parse_strict("{\"metadata[order_id]\":\"order-42\",\"amount\":2500,\"currency\":\"usd\"}")?
+    let c1 = bspent.core.json_strict.canonical_json(v1)
+    let c2 = bspent.core.json_strict.canonical_json(v2)
+    assert c1 == c2
+    assert c1 == "{\"amount\":2500,\"currency\":\"usd\",\"metadata[order_id]\":\"order-42\"}"
+    assert bspent.core.json_strict.sha256_hex_str(c1) == bspent.core.json_strict.sha256_hex_str(c2)
+    assert bspent.core.json_strict.receipt_fingerprint_u64(v1) == bspent.core.json_strict.receipt_fingerprint_u64(v2)
+
+    // RFC 6901 pointer with escaped '~1' ('/') and '~0' ('~') and array indexing
+    let doc = bspent.core.json_strict.parse_strict("{\"id\":\"pi_123\",\"a/b\":{\"c~d\":[10,20]}}")?
+    let p1 = bspent.core.json_strict.pointer_get(doc, "/id")?
+    assert p1 == .Some(std.json.Value.Str { value: "pi_123" })
+    let p2 = bspent.core.json_strict.pointer_get(doc, "/a~1b/c~0d/1")?
+    assert p2 is .Some(_)
+    let bad_ptr = try bspent.core.json_strict.pointer_get(doc, "no_leading_slash")
+    assert bad_ptr is Result.Err(bspent.core.json_strict.JsonStrictError.InvalidPointer(_))
+
+    // Scalar form validation accepts flat scalars and rejects nested object/array
+    bspent.core.json_strict.validate_scalar_form_object(v1)?
+    let nested = bspent.core.json_strict.parse_strict("{\"amount\":2500,\"metadata\":{\"order_id\":\"42\"}}")?
+    let nested_res = try bspent.core.json_strict.validate_scalar_form_object(nested)
+    assert nested_res is Result.Err(bspent.core.json_strict.JsonStrictError.NonScalarFormField { .. })
+}
+
+test "redact: Base64, RFC 3986 percent-encoding, secret normalization, and raw/Basic/query echo detection" {
+    // RFC 4648 Base64 vectors
+    assert bspent.core.redact.base64_encode([]) == ""
+    let f_b: [u8] = "f"
+    let fo_b: [u8] = "fo"
+    let foo_b: [u8] = "foo"
+    let foobar_b: [u8] = "foobar"
+    assert bspent.core.redact.base64_encode(f_b) == "Zg=="
+    assert bspent.core.redact.base64_encode(fo_b) == "Zm8="
+    assert bspent.core.redact.base64_encode(foo_b) == "Zm9v"
+    assert bspent.core.redact.base64_encode(foobar_b) == "Zm9vYmFy"
+
+    // Secret normalization strips single LF/CRLF and rejects double newline, short, or control chars
+    let s_raw: [u8] = "sk_test_abc123:\r\n"
+    let norm = bspent.core.redact.normalize_secret_bytes(s_raw)?
+    let expected_s: [u8] = "sk_test_abc123:"
+    assert norm.len() == expected_s.len()
+
+    let bad_short: [u8] = "abc\n"
+    assert (try bspent.core.redact.normalize_secret_bytes(bad_short)) is Result.Err(bspent.core.redact.SecretError.TooShort)
+    let bad_double: [u8] = "secret_ok\n\n"
+    assert (try bspent.core.redact.normalize_secret_bytes(bad_double)) is Result.Err(bspent.core.redact.SecretError.MultipleTrailingNewlines)
+    let bad_ctrl: [u8] = "sec\tret"
+    assert (try bspent.core.redact.normalize_secret_bytes(bad_ctrl)) is Result.Err(bspent.core.redact.SecretError.ControlCharacter)
+
+    // Basic echo detection catches raw, Base64, and colon-stripped Stripe key prefix
+    let b64_secret = bspent.core.redact.base64_encode(norm.view_of())
+    let body_b64: [u8] = "error echoing ${b64_secret} in response"
+    assert bspent.core.redact.contains_secret_echo(body_b64, norm.view_of(), bspent.core.policy.AuthScheme.Basic)
+    let body_stripped: [u8] = "leaked sk_test_abc123 here"
+    assert bspent.core.redact.contains_secret_echo(body_stripped, norm.view_of(), bspent.core.policy.AuthScheme.Basic)
+
+    // QueryParam echo detection catches uppercase and lowercase percent-encoded forms
+    let q_sec: [u8] = "tok+1/2=3"
+    let body_q_up: [u8] = "url had tok%2B1%2F2%3D3 inside"
+    let body_q_lo: [u8] = "url had tok%2b1%2f2%3d3 inside"
+    assert bspent.core.redact.contains_secret_echo(body_q_up, q_sec, bspent.core.policy.AuthScheme.QueryParam)
+    assert bspent.core.redact.contains_secret_echo(body_q_lo, q_sec, bspent.core.policy.AuthScheme.QueryParam)
+    let clean: [u8] = "{\"id\":\"pi_42\",\"object\":\"payment_intent\"}"
+    assert !bspent.core.redact.contains_secret_echo(clean, norm.view_of(), bspent.core.policy.AuthScheme.Basic)
+
+    // Form encoding
+    let pairs: Vec<(str, str)> = [("amount", "2500"), ("metadata[order_id]", "order-42")]
+    assert bspent.core.redact.encode_form_pairs(pairs.view_of()) == "amount=2500&metadata%5Border_id%5D=order-42"
+}
+
+test "http1: strict request framing, CRLF/NUL refusal, and request-target validation" {
+    let body_b: [u8] = "{\"title\":\"hi\"}"
+    let body_vec: Vec<u8> = []
+    for i in 0u64..body_b.len() { body_vec.push(body_b[i]) }
+    let req = bspent.core.http1.HttpRequestWire {
+        method: "POST",
+        host: "api.github.com",
+        path_and_query: "/repos/o/r/issues",
+        headers: [("Accept", "application/vnd.github+json"), ("Content-Type", "application/json")],
+        body: move body_vec,
+    }
+    let encoded = bspent.core.http1.encode_request(req)?
+    let enc_str = encoded.to_str()?
+    assert enc_str.starts_with("POST /repos/o/r/issues HTTP/1.1\r\nHost: api.github.com\r\nConnection: close\r\nAccept-Encoding: identity\r\n")
+    assert enc_str.contains("Content-Length: 14\r\n")
+
+    // CRLF injection in header value refused
+    let bad_req = bspent.core.http1.HttpRequestWire {
+        method: "GET",
+        host: "api.github.com",
+        path_and_query: "/user",
+        headers: [("X-Test", "ok\r\nX-Evil: injected")],
+        body: [],
+    }
+    assert (try bspent.core.http1.encode_request(bad_req)) is Result.Err(bspent.core.http1.Http1Error.InvalidHeader(_))
+
+    // Bad request target (missing leading slash / whitespace / CRLF) refused
+    let bad_target = bspent.core.http1.HttpRequestWire {
+        method: "GET",
+        host: "api.github.com",
+        path_and_query: "/user HTTP/1.1",
+        headers: [],
+        body: [],
+    }
+    assert (try bspent.core.http1.encode_request(bad_target)) is Result.Err(bspent.core.http1.Http1Error.InvalidRequestTarget(_))
+    assert (try bspent.core.http1.validate_header_pair("Bad:Name", "v")) is Result.Err(bspent.core.http1.Http1Error.InvalidHeader(_))
+}
+
+test "fuzz: strict JSON canonicalization, duplicate rejection & redaction echo" (seed: u64) {
+    let a: u64 = seed % 1000u64
+    let b: u64 = ((seed / 7u64) + 17u64) % 1000u64
+    let j1: str = "{\"z\":${b},\"a\":${a},\"m\":\"v${a}\"}"
+    let j2: str = "{\"m\":\"v${a}\",\"a\":${a},\"z\":${b}}"
+    let v1 = bspent.core.json_strict.parse_strict(j1)?
+    let v2 = bspent.core.json_strict.parse_strict(j2)?
+    assert bspent.core.json_strict.canonical_json(v1) == bspent.core.json_strict.canonical_json(v2)
+    assert bspent.core.json_strict.receipt_fingerprint_u64(v1) == bspent.core.json_strict.receipt_fingerprint_u64(v2)
+
+    let dup: str = "{\"k${a}\":1,\"k${a}\":2}"
+    assert (try bspent.core.json_strict.parse_strict(dup)) is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+
+    let sec_s: str = "sec_tok_${a}_${b}"
+    let sec_b: [u8] = sec_s
+    let echoed: str = "prefix ${sec_s} suffix"
+    assert bspent.core.redact.contains_secret_echo(echoed, sec_b, .Header)
+    let b64: str = bspent.core.redact.base64_encode(sec_b)
+    assert bspent.core.redact.contains_secret_echo("hdr=${b64}", sec_b, .Basic)
+    assert !bspent.core.redact.contains_secret_echo("{\"ok\":true}", sec_b, .Header)
+}

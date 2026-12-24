@@ -1,0 +1,414 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      lane:
+        description: 'Release lane to run (linux or macos)'
+        type: choice
+        options:
+          - linux
+          - macos
+        default: linux
+      target_tag:
+        description: 'Release tag to build (e.g. v0.0.1)'
+        type: string
+        required: true
+      git_ref:
+        description: 'Optional git ref for dry_run builds before tagging (e.g. main or commit SHA)'
+        type: string
+        default: ''
+      dry_run:
+        description: 'Run verification and build without creating/modifying a GitHub Release'
+        type: boolean
+        default: true
+
+permissions: {}
+
+env:
+  BLOOD_VERSION: '0.0.22'
+  BLOOD_SHA256_LINUX_X64: 'f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b'
+  BLOOD_SHA256_LINUX_ARM64: '2a40114ff137097ea3910351f8859762712af567d5d4387ccf92ed15071da468'
+  BLOOD_SHA256_MACOS_ARM64: 'c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4'
+  BLOOD_TOOLCHAIN_AUTO: '0'
+
+jobs:
+  resolve-ref:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      lane: ${{ steps.meta.outputs.lane }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && inputs.git_ref != '' && inputs.git_ref || github.sha }}
+          persist-credentials: false
+
+      - name: Validate lane, immutable revision, workspace versions, and CHANGELOG.md
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_FULL: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          EVENT_SHA: ${{ github.sha }}
+          INPUT_LANE: ${{ inputs.lane }}
+          INPUT_TAG: ${{ inputs.target_tag }}
+          INPUT_GIT_REF: ${{ inputs.git_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$GITHUB_REF_NAME"
+            LANE="linux"
+            DRY_RUN="false"
+            GIT_REF=""
+          else
+            TAG="$INPUT_TAG"
+            LANE="$INPUT_LANE"
+            DRY_RUN="$INPUT_DRY_RUN"
+            GIT_REF="$INPUT_GIT_REF"
+          fi
+          case "$LANE" in
+            linux|macos) ;;
+            *) echo "ERROR: unsupported lane '$LANE'" >&2; exit 1 ;;
+          esac
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$DRY_RUN" != "true" ]; then
+            if [ -n "$GIT_REF" ]; then
+              echo "ERROR: git_ref override is only permitted when dry_run=true" >&2
+              exit 1
+            fi
+            if [ "$LANE" = "linux" ]; then
+              echo "ERROR: live linux release creation is owned by tag pushes, not workflow_dispatch" >&2
+              exit 1
+            fi
+            if [ "$GITHUB_REF_FULL" != "refs/tags/$TAG" ]; then
+              echo "ERROR: live dispatch must run from exact tag ref 'refs/tags/$TAG' (got '$GITHUB_REF_FULL')" >&2
+              exit 1
+            fi
+          fi
+          SHA="$(git rev-parse HEAD)"
+          if [ "$DRY_RUN" != "true" ] && [ "$SHA" != "$EVENT_SHA" ]; then
+            echo "ERROR: checked out SHA '$SHA' does not match event SHA '$EVENT_SHA'" >&2
+            exit 1
+          fi
+          VER="$(sed -n 's/^pub const VERSION: str = "\([^"]*\)"/\1/p' runtime/version.blood | head -n 1)"
+          if [ "$TAG" != "v$VER" ]; then
+            echo "ERROR: tag '$TAG' does not match runtime/version.blood 'v$VER'" >&2
+            exit 1
+          fi
+          for pkg in core/package.blood config/package.blood runtime/package.blood cli/package.blood; do
+            PVER="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)"/\1/p' "$pkg" | head -n 1)"
+            if [ "$TAG" != "v$PVER" ]; then
+              echo "ERROR: tag '$TAG' does not match $pkg version 'v$PVER'" >&2
+              exit 1
+            fi
+          done
+          awk -v tag="$TAG" '
+            BEGIN { prefix = "## [" tag "]"; in_sec = 0; started = 0 }
+            index($0, prefix) == 1 { in_sec = 1; next }
+            in_sec && /^## \[/ { exit }
+            in_sec {
+              if (!started && $0 ~ /^[[:space:]]*$/) next
+              started = 1
+              lines[++n] = $0
+            }
+            END {
+              while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+              for (i = 1; i <= n; i++) print lines[i]
+            }
+          ' CHANGELOG.md > /tmp/release-notes-check.md
+          if [ ! -s /tmp/release-notes-check.md ]; then
+            echo "ERROR: CHANGELOG.md is missing a non-empty '## [$TAG]' section" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "lane=$LANE" >> "$GITHUB_OUTPUT"
+          echo "dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+  qualify-blood:
+    needs: resolve-ref
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Clang and LLD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install SHA-verified Blood 0.0.22
+        run: |
+          VER="$BLOOD_VERSION"
+          URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
+          curl -fsSL -o /tmp/blood.tar.gz "$URL"
+          echo "${BLOOD_SHA256_LINUX_X64}  /tmp/blood.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${VER}"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/pkgs
+          key: release-blood-pkgs-${{ runner.os }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+
+      - name: Qualify check, lint, capability boundaries, tests, fuzz, and sanitizers
+        run: |
+          set -o pipefail
+          blood pkg fetch
+          blood check --all-errors
+          blood lint core/ config/ runtime/ cli/
+          grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' core/package.blood
+          grep -Eq '^[[:space:]]*caps:[[:space:]]*\[\][[:space:]]*$' config/package.blood
+          if grep -rn 'std\.Unsafe' core/ config/ runtime/ cli/; then
+            echo "ERROR: std.Unsafe found in workspace source" >&2
+            exit 1
+          fi
+          BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
+          grep -Fq "executed=54 passed=54 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          blood test -k "fuzz:" --seeds 0:250
+          blood test --guard=underflow
+          blood test -k "transport: vectored" --tsan
+          blood test -k "clock & rate-limit:" --tsan
+          blood test -k "barrier-held" --tsan
+
+  build:
+    needs: [resolve-ref, qualify-blood]
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.resolve-ref.outputs.lane == 'macos' && '{"include":[{"os":"macos-15","target":"aarch64-apple-darwin","blood_arch":"macos-arm64"}]}' || '{"include":[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","blood_arch":"linux-x86_64"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","blood_arch":"linux-arm64"}]}') }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Clang and LLD (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install SHA-verified Blood 0.0.22
+        env:
+          BLOOD_ARCH: ${{ matrix.blood_arch }}
+        run: |
+          VER="$BLOOD_VERSION"
+          URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-${BLOOD_ARCH}.tar.gz"
+          case "$BLOOD_ARCH" in
+            linux-x86_64) EXPECTED_SHA="$BLOOD_SHA256_LINUX_X64" ;;
+            linux-arm64) EXPECTED_SHA="$BLOOD_SHA256_LINUX_ARM64" ;;
+            macos-arm64) EXPECTED_SHA="$BLOOD_SHA256_MACOS_ARM64" ;;
+            *) echo "ERROR: unknown blood_arch '$BLOOD_ARCH'" >&2; exit 1 ;;
+          esac
+          curl -fsSL -o /tmp/blood.tar.gz "$URL"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${EXPECTED_SHA}  /tmp/blood.tar.gz" | sha256sum -c -
+          else
+            echo "${EXPECTED_SHA}  /tmp/blood.tar.gz" | shasum -a 256 -c -
+          fi
+          mkdir -p "$HOME/.blood/toolchains/v${VER}" "$HOME/.blood/bin"
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v${VER}"
+          ln -sfn "toolchains/v${VER}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          rm -f /tmp/blood.tar.gz
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/blood/pkgs
+          key: release-blood-pkgs-${{ matrix.target }}-${{ hashFiles('workspace.blood', 'package.lock') }}
+
+      - name: Build and verify release binary
+        env:
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+        run: |
+          blood pkg fetch
+          blood build bspent.cli.main --opt z --lto full -o ./bspent
+          ls -lh ./bspent
+          VER_OUT="$(./bspent --version)"
+          echo "$VER_OUT"
+          test "$VER_OUT" = "bspent ${TAG#v}"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            test "$(lipo -archs ./bspent)" = "arm64"
+            codesign --verify --strict ./bspent
+            otool -L ./bspent
+            if otool -L ./bspent | grep -Ei 'sqlite|ssl|crypto|homebrew|opt/homebrew'; then
+              echo "ERROR: unexpected non-system library linkage on macOS" >&2
+              exit 1
+            fi
+          else
+            ldd ./bspent
+            if ldd ./bspent | grep -Ei 'sqlite|ssl|crypto|curl'; then
+              echo "ERROR: unexpected external library linkage on Linux" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Package and verify release archive
+        env:
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="dist/bspent-${TAG}-${TARGET}"
+          mkdir -p "$STAGE/examples"
+          cp ./bspent "$STAGE/bspent"
+          cp CHANGELOG.md README.md SECURITY.md LICENSE "$STAGE/"
+          cp examples/github.toml "$STAGE/examples/github.toml"
+          cp examples/stripe.toml "$STAGE/examples/stripe.toml"
+          tar -C dist -czf "dist/bspent-${TAG}-${TARGET}.tar.gz" "bspent-${TAG}-${TARGET}"
+          archive_list="$(tar -tzf "dist/bspent-${TAG}-${TARGET}.tar.gz")"
+          for rel in bspent CHANGELOG.md README.md SECURITY.md LICENSE examples/github.toml examples/stripe.toml; do
+            grep -Fxq "bspent-${TAG}-${TARGET}/${rel}" <<<"$archive_list"
+          done
+          (cd dist && shasum -a 256 "bspent-${TAG}-${TARGET}.tar.gz" | shasum -a 256 -c -)
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/bspent-*.tar.gz
+          retention-days: 7
+
+  release-assets:
+    needs: [resolve-ref, qualify-blood, build]
+    if: needs.resolve-ref.outputs.dry_run != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve-ref.outputs.sha }}
+          persist-credentials: false
+
+      - name: Verify immutable tag still points to qualified commit
+        env:
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.resolve-ref.outputs.sha }}
+        run: |
+          git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          test "$(git rev-parse "refs/tags/${TAG}^{commit}")" = "$EXPECTED_SHA"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Verify macOS draft eligibility before attestation
+        if: needs.resolve-ref.outputs.lane == 'macos'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+        run: |
+          test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true"
+          file="bspent-${TAG}-aarch64-apple-darwin.tar.gz"
+          existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+          if grep -Fxq "$file" <<<"$existing" || grep -Fxq "${file}.sha256" <<<"$existing"; then
+            echo "ERROR: macOS asset already exists on draft release $TAG; remove partial assets before re-running" >&2
+            exit 1
+          fi
+
+      - name: Generate SPDX SBOM (linux lane)
+        if: needs.resolve-ref.outputs.lane == 'linux'
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          path: .
+          format: spdx-json
+          output-file: release-assets/bspent-${{ needs.resolve-ref.outputs.tag }}.spdx.json
+          upload-artifact: false
+
+      - name: Verify expected artifacts and generate checksums
+        env:
+          LANE: ${{ needs.resolve-ref.outputs.lane }}
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+        run: |
+          cd release-assets
+          if [ "$LANE" = "linux" ]; then
+            x64="bspent-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            arm="bspent-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            sbom="bspent-${TAG}.spdx.json"
+            for f in "$x64" "$arm" "$sbom"; do
+              test -f "$f"
+            done
+            sha256sum "$x64" "$arm" "$sbom" > SHA256SUMS
+            cat SHA256SUMS
+          else
+            file="bspent-${TAG}-aarch64-apple-darwin.tar.gz"
+            test -f "$file"
+            sha256sum "$file" > "${file}.sha256"
+            cat "${file}.sha256"
+          fi
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/*
+
+      - name: Create draft release or attach macOS assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LANE: ${{ needs.resolve-ref.outputs.lane }}
+          TAG: ${{ needs.resolve-ref.outputs.tag }}
+        run: |
+          if [ "$LANE" = "linux" ]; then
+            awk -v tag="$TAG" '
+              BEGIN { prefix = "## [" tag "]"; in_sec = 0; started = 0 }
+              index($0, prefix) == 1 { in_sec = 1; next }
+              in_sec && /^## \[/ { exit }
+              in_sec {
+                if (!started && $0 ~ /^[[:space:]]*$/) next
+                started = 1
+                lines[++n] = $0
+              }
+              END {
+                while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+                for (i = 1; i <= n; i++) print lines[i]
+              }
+            ' CHANGELOG.md > /tmp/release-notes.md
+            if [ ! -s /tmp/release-notes.md ]; then
+              echo "ERROR: failed to extract release notes for $TAG from CHANGELOG.md" >&2
+              exit 1
+            fi
+            x64="release-assets/bspent-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+            arm="release-assets/bspent-${TAG}-aarch64-unknown-linux-gnu.tar.gz"
+            sbom="release-assets/bspent-${TAG}.spdx.json"
+            gh release create "$TAG" "$x64" "$arm" "$sbom" "release-assets/SHA256SUMS" \
+              --draft \
+              --verify-tag \
+              --title "bspent $TAG" \
+              --notes-file /tmp/release-notes.md
+          else
+            test "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true"
+            file="bspent-${TAG}-aarch64-apple-darwin.tar.gz"
+            existing="$(gh release view "$TAG" --json assets --jq '.assets[].name')"
+            if grep -Fxq "$file" <<<"$existing" || grep -Fxq "${file}.sha256" <<<"$existing"; then
+              echo "ERROR: macOS asset already exists on draft release $TAG; remove partial assets before re-running" >&2
+              exit 1
+            fi
+            gh release upload "$TAG" \
+              "release-assets/$file" \
+              "release-assets/${file}.sha256"
+          fi

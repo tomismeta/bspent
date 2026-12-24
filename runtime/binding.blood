@@ -1,0 +1,455 @@
+namespace bspent.runtime.binding
+
+pub const MAX_CREDENTIAL_BYTES: u64 = 8 * 1024
+pub const MIN_CREDENTIAL_SECRET_BYTES: u64 = 4
+
+@derive(Eq, Show)
+pub struct BindingError {
+    pub msg: str,
+    pub systemd_env_missing: bool = false,
+}
+
+@derive(Eq, Show, Copy)
+pub enum CredentialSourceKind {
+    PrivateFile,
+    SystemdCredential,
+}
+
+pub fn CredentialSourceKind.as_str(k: CredentialSourceKind) -> str {
+    match k {
+        .PrivateFile => "private_file",
+        .SystemdCredential => "systemd_credential",
+    }
+}
+
+@derive(Eq, Show, Copy)
+pub struct CredentialFileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+pub fn CredentialFileStamp.from_meta(m: bspent.runtime.os.FileMeta) -> CredentialFileStamp {
+    CredentialFileStamp {
+        dev: m.dev,
+        ino: m.ino,
+        size: m.size,
+        mtime_sec: m.mtime_sec,
+        mtime_nsec: m.mtime_nsec,
+        ctime_sec: m.ctime_sec,
+        ctime_nsec: m.ctime_nsec,
+    }
+}
+
+/// Linear credential custody handle backed by `std.crypto.Secret<Vec<u8>>`:
+/// compile-time guaranteed volatile wipe via `LoadedCredential.wipe(move c)` and redacted `Show`.
+pub linear struct LoadedCredential {
+    priv secret: std.crypto.Secret<Vec<u8>>,
+    pub scheme: bspent.core.policy.AuthScheme,
+    pub header_name: str,
+    pub header_prefix: str,
+    pub query_param_name: Option<str>,
+    pub generation: str,
+    pub source_kind: CredentialSourceKind,
+    pub file_stamp: CredentialFileStamp,
+}
+
+impl std.Show for LoadedCredential {
+    fn show(x: LoadedCredential, mut out: str) {
+        out.push("LoadedCredential(source=")
+        out.push(x.source_kind.as_str())
+        match x.scheme {
+            .Header => {
+                out.push(", scheme=header, header=")
+                out.push(x.header_name)
+            },
+            .Basic => out.push(", scheme=basic"),
+            .QueryParam => {
+                out.push(", scheme=query_param")
+                if x.query_param_name is .Some(qn) {
+                    out.push(", param=")
+                    out.push(qn)
+                }
+            },
+        }
+        out.push(")")
+    }
+}
+
+pub fn LoadedCredential.wipe(move c: LoadedCredential) {
+    let LoadedCredential { secret, .. } = move c
+    std.crypto.Secret.wipe(move secret)
+}
+
+pub fn LoadedCredential.with_secret_bytes<R: ?Discard>(c: LoadedCredential, f: [u8] -> R from { f }) -> R {
+    std.crypto.Secret.with_bytes(c.secret, f)
+}
+
+pub fn LoadedCredential.contains_echo(c: LoadedCredential, haystack: [u8]) -> bool {
+    let scheme = c.scheme
+    std.crypto.Secret.with_bytes(c.secret) { sec =>
+        bspent.core.redact.contains_secret_echo(haystack, sec, scheme)
+    }
+}
+
+pub fn LoadedCredential.contains_echo_str(c: LoadedCredential, text: str) -> bool {
+    let bs: [u8] = text
+    c.contains_echo(bs)
+}
+
+pub fn LoadedCredential.contains_echo_in_json(c: LoadedCredential, doc: std.json.Value) -> bool {
+    let scheme = c.scheme
+    std.crypto.Secret.with_bytes(c.secret) { sec =>
+        bspent.core.redact.contains_secret_echo_in_json(doc, sec, scheme)
+    }
+}
+
+/// Writes the HTTP authentication header line (`Name: Value\r\n`) directly into a caller-wiped
+/// pre-sized `std.bytes.Bytes` buffer using `std.enc.base64_encode_into` (avoiding transient
+/// unzeroized intermediate strings for secret material).
+pub fn LoadedCredential.write_auth_header_line_into(c: LoadedCredential, mut out: std.bytes.Bytes) {
+    match c.scheme {
+        .Header => {
+            out.push_str(c.header_name)
+            out.push_str(": ")
+            out.push_str(c.header_prefix)
+            std.crypto.Secret.with_bytes(c.secret) { sec =>
+                out.push_bytes(sec)
+            }
+            out.push_str("\r\n")
+        },
+        .Basic => {
+            out.push_str("Authorization: Basic ")
+            std.crypto.Secret.with_bytes(c.secret) { sec =>
+                let enc_len: u64 = std.enc.base64_encoded_len(sec.len(), .Standard)
+                let scratch: Vec<u8> = std.Vec.zeroed_u8(enc_len)
+                defer scratch.zeroize()
+                let written: u64 = std.enc.base64_encode_into(sec, .Standard, mut scratch.items.slice_mut(0, enc_len))
+                out.push_bytes(scratch.view_range(0, written))
+            }
+            out.push_str("\r\n")
+        },
+        .QueryParam => (),
+    }
+}
+
+/// Appends the `QueryParam` credential onto `path_and_query` directly into a caller-wiped `Bytes`.
+pub fn LoadedCredential.write_path_with_query_auth_into(
+    c: LoadedCredential,
+    path_and_query: str,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str(path_and_query)
+    if !(c.scheme is .QueryParam) { return }
+    let .Some(qn) = c.query_param_name else { return }
+    out.push_str(if path_and_query.contains("?") { "&" } else { "?" })
+    out.push_str(qn)
+    out.push_byte('=')
+    std.crypto.Secret.with_bytes(c.secret) { sec =>
+        let enc_val: str = bspent.core.redact.percent_encode(sec)
+        defer std.text.zeroize(mut enc_val)
+        out.push_str(enc_val)
+    }
+}
+
+/// Builds the outbound authentication header `(name, value)` for `Header` / `Basic` schemes
+/// (returns `.None` for `QueryParam`). Caller must zeroize or never persist the returned value.
+pub fn LoadedCredential.auth_header(c: LoadedCredential) -> Option<(str, str)> {
+    match c.scheme {
+        .Header => {
+            let hn: str = c.header_name.clone()
+            let hp: str = c.header_prefix.clone()
+            let val: str = std.crypto.Secret.with_bytes(c.secret) { sec =>
+                let s: str = match try std.text.from_utf8_slice(sec) {
+                    .Ok(t) => t,
+                    .Err(_) => "",
+                }
+                defer std.text.zeroize(mut s)
+                "${hp}${s}"
+            }
+            .Some((hn, val))
+        },
+        .Basic => {
+            let b64: str = std.crypto.Secret.with_bytes(c.secret) { sec =>
+                bspent.core.redact.base64_encode(sec)
+            }
+            defer std.text.zeroize(mut b64)
+            .Some(("Authorization", "Basic ${b64}"))
+        },
+        .QueryParam => .None,
+    }
+}
+
+/// Appends the `QueryParam` credential onto `path_and_query` when `scheme` is `QueryParam`.
+pub fn LoadedCredential.apply_query_auth(c: LoadedCredential, path_and_query: str) -> str {
+    if !(c.scheme is .QueryParam) { return path_and_query.clone() }
+    let .Some(qn) = c.query_param_name else { return path_and_query.clone() }
+    let enc_val: str = std.crypto.Secret.with_bytes(c.secret) { sec =>
+        bspent.core.redact.percent_encode(sec)
+    }
+    defer std.text.zeroize(mut enc_val)
+    let sep: str = if path_and_query.contains("?") { "&" } else { "?" }
+    "${path_and_query}${sep}${qn}=${enc_val}"
+}
+
+priv fn sha256_hex_parts(parts: [[u8]]) -> str {
+    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
+    for p in parts {
+        h.update(p)
+    }
+    let digest: [u8; 32] = h.finish()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b: u8 = digest[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+    }
+    match try std.bytes.Bytes.into_str(move out) {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn validate_credential_basename(label: str, name: str) fails { BindingError } {
+    if name.len() == 0 || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+        fail BindingError { msg: "invalid ${label} name" }
+    }
+    let bs: [u8] = name
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 {
+            fail BindingError { msg: "invalid ${label} name (interior NUL)" }
+        }
+    }
+}
+
+priv fn build_credential_from_raw(
+    raw: [u8],
+    cfg: bspent.config.target.TargetConfig,
+    source_kind: CredentialSourceKind,
+    file_stamp: CredentialFileStamp,
+    label: str,
+) -> LoadedCredential fails { BindingError } {
+    let norm: Vec<u8> = try { bspent.core.redact.normalize_secret_bytes(raw)? } catch {
+        bspent.core.redact.SecretError.TooShort => fail BindingError { msg: "${label} must be at least ${MIN_CREDENTIAL_SECRET_BYTES} bytes" },
+        bspent.core.redact.SecretError.TooLong => fail BindingError { msg: "${label} exceeds ${MAX_CREDENTIAL_BYTES} bytes" },
+        bspent.core.redact.SecretError.ControlCharacter => fail BindingError { msg: "${label} contains forbidden control or newline characters" },
+        bspent.core.redact.SecretError.MultipleTrailingNewlines => fail BindingError { msg: "${label} contains multiple trailing newlines" },
+        bspent.core.redact.SecretError.SecretEchoDetected => fail BindingError { msg: "${label} invalid" },
+    }
+    errdefer norm.zeroize()
+    let utf8_ok: bool = std.bytes.is_valid_utf8(norm.view_of())
+    if !utf8_ok {
+        fail BindingError { msg: "${label} is not valid UTF-8" }
+    }
+
+    let generation: str = match cfg.auth.scheme {
+        .Header => {
+            let hl: str = ascii_lower(cfg.auth.header_name)
+            let p0: [u8] = "wf-cred-v1:"
+            let p1: [u8] = hl
+            let p2: [u8] = ":"
+            let p3: [u8] = cfg.auth.header_prefix
+            sha256_hex_parts([p0, p1, p2, p3, p2, norm.view_of()])
+        },
+        .Basic => {
+            let colon_idx: Option<u64> = for i in 0..norm.len() {
+                if norm[i] == ':' { break .Some(i) }
+            } else {
+                .None
+            }
+            let .Some(ci) = colon_idx else {
+                fail BindingError { msg: "${label} for basic auth must be formatted as username:password" }
+            }
+            if ci == 0 {
+                fail BindingError { msg: "${label} for basic auth requires a non-empty username before ':'" }
+            }
+            let p0: [u8] = "wf-cred-basic-v1:"
+            sha256_hex_parts([p0, norm.view_of()])
+        },
+        .QueryParam => {
+            let .Some(qn) = cfg.auth.query_param_name else {
+                fail BindingError { msg: "missing target.auth.query_param_name" }
+            }
+            let p0: [u8] = "wf-cred-query-v1:"
+            let p1: [u8] = qn
+            let p2: [u8] = ":"
+            sha256_hex_parts([p0, p1, p2, norm.view_of()])
+        },
+    }
+
+    let sec: std.crypto.Secret<Vec<u8>> = std.crypto.Secret.new(move norm)
+    LoadedCredential {
+        secret: move sec,
+        scheme: cfg.auth.scheme,
+        header_name: cfg.auth.header_name.clone(),
+        header_prefix: cfg.auth.header_prefix.clone(),
+        query_param_name: cfg.auth.query_param_name.clone(),
+        generation,
+        source_kind,
+        file_stamp,
+    }
+}
+
+/// Loads and strictly verifies the configured credential (`credential_file` or `systemd_credential`)
+/// using `O_NOFOLLOW | O_NONBLOCK` and exact ownership/mode/nlink checks.
+pub fn load_credential(
+    root_dir: std.os.DirFd,
+    cfg: bspent.config.target.TargetConfig,
+    systemd_cred_dir: Option<str>,
+) -> Option<LoadedCredential> needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { BindingError } {
+    match cfg.auth.source {
+        .None => .None,
+        .File(filename) => {
+            validate_credential_basename("credential_file", filename)?
+            let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+                e => fail BindingError { msg: e.msg },
+            }
+            let fd: std.os.Fd = try { bspent.runtime.os.openat_nofollow_rdonly(root_dir, filename, true)? } catch {
+                e => fail BindingError { msg: "cannot open credential_file '${filename}': ${e.msg}" },
+            }
+            defer bspent.runtime.os.close_fd_quiet(move fd)
+            let meta = try { bspent.runtime.os.fstat_meta(fd)? } catch {
+                e => fail BindingError { msg: "cannot stat credential_file '${filename}': ${e.msg}" },
+            }
+            if !meta.is_file {
+                fail BindingError { msg: "credential_file '${filename}' must be a regular file" }
+            }
+            if meta.uid != uid || (meta.mode != 0o400u32 && meta.mode != 0o600u32) || meta.nlink != 1 {
+                fail BindingError { msg: "credential_file '${filename}' must be owned by controller UID, exact mode 0400 or 0600, nlink=1" }
+            }
+            let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(fd, MAX_CREDENTIAL_BYTES + 1)? } catch {
+                e => fail BindingError { msg: "cannot read credential_file '${filename}': ${e.msg}" },
+            }
+            defer raw.zeroize()
+            let stamp = CredentialFileStamp.from_meta(meta)
+            .Some(build_credential_from_raw(raw.view_of(), cfg, .PrivateFile, stamp, "credential_file")?)
+        },
+        .Systemd(cred_name) => {
+            validate_credential_basename("systemd_credential", cred_name)?
+            let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+                e => fail BindingError { msg: e.msg },
+            }
+            let .Some(cred_dir_path) = systemd_cred_dir else {
+                fail BindingError {
+                    msg: "systemd_credential configured but CREDENTIALS_DIRECTORY is not set",
+                    systemd_env_missing: true,
+                }
+            }
+            if cred_dir_path.len() == 0 {
+                fail BindingError {
+                    msg: "systemd_credential configured but CREDENTIALS_DIRECTORY is empty",
+                    systemd_env_missing: true,
+                }
+            }
+            if !cred_dir_path.starts_with("/") {
+                fail BindingError { msg: "CREDENTIALS_DIRECTORY must be an absolute path" }
+            }
+            let dir_fd: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(cred_dir_path)? } catch {
+                e => fail BindingError { msg: "cannot open CREDENTIALS_DIRECTORY: ${e.msg}" },
+            }
+            defer bspent.runtime.os.close_dir_quiet(move dir_fd)
+            let dir_meta = try { bspent.runtime.os.fstat_dir_meta(dir_fd)? } catch {
+                e => fail BindingError { msg: "cannot stat CREDENTIALS_DIRECTORY: ${e.msg}" },
+            }
+            if !dir_meta.is_dir || (dir_meta.mode & 0o007u32) != 0u32 {
+                fail BindingError { msg: "CREDENTIALS_DIRECTORY must be a non-world-accessible directory" }
+            }
+            let fd: std.os.Fd = try { bspent.runtime.os.openat_nofollow_rdonly(dir_fd, cred_name, true)? } catch {
+                e => fail BindingError { msg: "cannot open systemd_credential '${cred_name}': ${e.msg}" },
+            }
+            defer bspent.runtime.os.close_fd_quiet(move fd)
+            let meta = try { bspent.runtime.os.fstat_meta(fd)? } catch {
+                e => fail BindingError { msg: "cannot stat systemd_credential '${cred_name}': ${e.msg}" },
+            }
+            let owner_ok: bool = meta.uid == uid || meta.uid == 0u32
+            if !meta.is_file || !owner_ok || (meta.mode & 0o7007u32) != 0u32 || meta.nlink != 1 {
+                fail BindingError { msg: "systemd_credential '${cred_name}' failed regular-file, ownership, or permission checks" }
+            }
+            let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(fd, MAX_CREDENTIAL_BYTES + 1)? } catch {
+                e => fail BindingError { msg: "cannot read systemd_credential '${cred_name}': ${e.msg}" },
+            }
+            defer raw.zeroize()
+            let stamp = CredentialFileStamp.from_meta(meta)
+            .Some(build_credential_from_raw(raw.view_of(), cfg, .SystemdCredential, stamp, "systemd_credential")?)
+        },
+    }
+}
+
+pub fn load_credential_from_env(
+    root_dir: std.os.DirFd,
+    cfg: bspent.config.target.TargetConfig,
+) -> Option<LoadedCredential> needs { std.sys.Env, std.sys.Fs, bspent.runtime.os.PosixHost } fails { BindingError } {
+    load_credential(root_dir, cfg, std.sys.Env.var("CREDENTIALS_DIRECTORY"))?
+}
+
+/// Brand-neutral stable authority binding digest decoupling work identity from credential rotation.
+pub fn compute_authority_binding(origin: str, principal_id: str, scope: str) -> str {
+    let p0: [u8] = "wf-authority-binding-v1:"
+    let p1: [u8] = origin
+    let p2: [u8] = ":"
+    let p3: [u8] = principal_id
+    let p4: [u8] = scope
+    sha256_hex_parts([p0, p1, p2, p3, p2, p4])
+}
+
+pub fn binding_scope_for_target(cfg: bspent.config.target.TargetConfig) -> str {
+    match cfg.identity_path {
+        .Some(p) => p.clone(),
+        .None => "unprobed",
+    }
+}
+
+/// Extracts canonical non-null principal from an identity endpoint JSON response, refusing any
+/// secret echo in raw bytes or decoded string values.
+pub fn extract_principal(
+    body: [u8],
+    identity_pointer: str,
+    cred_opt: Option<LoadedCredential>,
+) -> str fails { BindingError } {
+    if cred_opt is .Some(c) {
+        if c.contains_echo(body) {
+            fail BindingError { msg: "identity endpoint response echoed loaded credential" }
+        }
+    }
+    let txt: str = try { std.text.from_utf8_slice(body)? } catch {
+        _ => fail BindingError { msg: "identity endpoint response is not valid UTF-8" },
+    }
+    let doc: std.json.Value = try { bspent.core.json_strict.parse_strict(txt)? } catch {
+        e => fail BindingError { msg: "invalid identity endpoint JSON: ${e}" },
+    }
+    if cred_opt is .Some(c) {
+        if c.contains_echo_in_json(doc) {
+            fail BindingError { msg: "identity endpoint decoded JSON echoed loaded credential" }
+        }
+        let canon_doc: str = bspent.core.json_strict.canonical_json(doc)
+        if c.contains_echo_str(canon_doc) {
+            fail BindingError { msg: "identity endpoint canonical JSON echoed loaded credential" }
+        }
+    }
+    let ptr_opt: Option<std.json.Value> = try {
+        bspent.core.json_strict.pointer_get(doc, identity_pointer)?
+    } catch {
+        e => fail BindingError { msg: "invalid identity_pointer: ${e}" },
+    }
+    let .Some(cur) = ptr_opt else {
+        fail BindingError { msg: "identity_pointer '${identity_pointer}' missing in response" }
+    }
+    if cur is std.json.Value.Null {
+        fail BindingError { msg: "identity_pointer resolved to null" }
+    }
+    bspent.core.json_strict.canonical_json(cur)
+}

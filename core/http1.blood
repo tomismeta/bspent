@@ -1,0 +1,116 @@
+namespace bspent.core.http1
+
+/// Hard 1 MiB response body cap and 64 KiB response header cap (enforced by `runtime.wire`).
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 1048576u64
+pub const MAX_RESPONSE_HEADER_BYTES: u64 = 65536u64
+pub const MAX_RESPONSE_HEADERS: u64 = 128u64
+
+@derive(Eq, Show)
+pub enum Http1Error {
+    InvalidHeader(str),
+    InvalidRequestTarget(str),
+}
+
+@derive(Eq, Show)
+pub struct HttpRequestWire {
+    pub method: str,
+    pub host: str,
+    pub path_and_query: str,
+    pub headers: Vec<(str, str)>,
+    pub body: Vec<u8>,
+}
+
+priv fn has_crlf_or_nul(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 { return true }
+    }
+    false
+}
+
+priv fn is_valid_token(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 { return false }
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b <= 32u8 || b >= 127u8 || b == 58u8 { return false }
+    }
+    true
+}
+
+/// Validates HTTP/1.1 request line tokens and headers against CRLF/NUL injection without
+/// allocating, so credential-bearing encoders can write directly into a pre-sized zeroized buffer.
+pub fn validate_request_head_parts(
+    method: str,
+    host: str,
+    path_and_query: str,
+    headers: [(str, str)],
+) fails { Http1Error } {
+    if !is_valid_token(method) {
+        fail Http1Error.InvalidHeader("invalid HTTP method")
+    }
+    if host.len() == 0u64 || has_crlf_or_nul(host) {
+        fail Http1Error.InvalidHeader("invalid Host header")
+    }
+    if path_and_query.len() == 0u64 || has_crlf_or_nul(path_and_query) {
+        fail Http1Error.InvalidRequestTarget("empty or CRLF-containing request target")
+    }
+    let pb: [u8] = path_and_query
+    if pb[0u64] != 47u8 {
+        fail Http1Error.InvalidRequestTarget("request target must start with '/'")
+    }
+    for i in 0u64..pb.len() {
+        if pb[i] <= 32u8 || pb[i] >= 127u8 {
+            fail Http1Error.InvalidRequestTarget("invalid byte in request target")
+        }
+    }
+    for i in 0u64..headers.len() {
+        let name: str = headers[i].0
+        let val: str = headers[i].1
+        if !is_valid_token(name) || has_crlf_or_nul(val) {
+            fail Http1Error.InvalidHeader(name.clone())
+        }
+    }
+}
+
+/// Validates a single header name/value pair against token and CRLF/NUL injection rules.
+pub fn validate_header_pair(name: str, val: str) fails { Http1Error } {
+    if !is_valid_token(name) || has_crlf_or_nul(val) {
+        fail Http1Error.InvalidHeader(name.clone())
+    }
+}
+
+/// Serializes an HTTP/1.1 request with `Connection: close`, `Accept-Encoding: identity`,
+/// explicit `Content-Length` when body is non-empty, and strict CRLF-injection refusal.
+pub fn encode_request(req: HttpRequestWire) -> std.bytes.Bytes fails { Http1Error } {
+    validate_request_head_parts(req.method, req.host, req.path_and_query, req.headers.view_of())?
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64 + req.body.len())
+    out.push_str(req.method)
+    out.push_str(" ")
+    out.push_str(req.path_and_query)
+    out.push_str(" HTTP/1.1\r\n")
+    out.push_str("Host: ")
+    out.push_str(req.host)
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n")
+    out.push_str("Accept-Encoding: identity\r\n")
+
+    for i in 0u64..req.headers.len() {
+        out.push_str(req.headers[i].0)
+        out.push_str(": ")
+        out.push_str(req.headers[i].1)
+        out.push_str("\r\n")
+    }
+    if req.body.len() > 0u64 {
+        out.push_str("Content-Length: ")
+        out.push_u64(req.body.len())
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    if req.body.len() > 0u64 {
+        out.push_bytes(req.body.view_of())
+    }
+    out
+}

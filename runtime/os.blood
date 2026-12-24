@@ -1,0 +1,685 @@
+namespace bspent.runtime.os
+
+pub const MAX_CANONICAL_SOCKET_PATH_BYTES: u64 = 100
+priv const RLIMIT_CORE: i32 = 4
+priv const PR_SET_DUMPABLE: i32 = 4
+
+@derive(Eq, Show)
+pub struct OsError {
+    pub msg: str,
+    pub not_found: bool = false,
+    pub already_exists: bool = false,
+}
+
+@derive(Eq, Show)
+pub struct FileMeta {
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub nlink: u64,
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+}
+
+@derive(Eq, Show, Copy)
+pub struct PathIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+@derive(Eq, Show)
+pub struct CanonicalRoot {
+    pub path: str,
+    pub agent_socket: str,
+    pub admin_socket: str,
+}
+
+@repr(C)
+@derive(Copy)
+priv struct RLimit {
+    pub rlim_cur: u64,
+    pub rlim_max: u64,
+}
+
+@repr(C)
+priv struct StatVfsBuf {
+    pub words: [u64; 16],
+}
+
+@repr(C)
+priv struct SockAddrStorage {
+    pub bytes: [u8; 128],
+}
+
+@repr(C)
+priv struct PasswdBuf {
+    pub words: [u64; 12],
+}
+
+@repr(C)
+@derive(Copy)
+priv struct PasswdPtr {
+    pub ptr: u64,
+}
+
+pub shareable extern service PosixSys {
+    fn umask(mode: u32) -> u32 = "umask";
+    fn setrlimit(resource: i32, rlim: RLimit) -> i32 fails { std.os.Errno } = "setrlimit";
+    fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
+    fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown";
+    fn statvfs(path: std.ffi.CStr, mut out: StatVfsBuf) -> i32 fails { std.os.Errno } = "statvfs";
+    fn getpwuid_r(uid: u32, mut pwd: PasswdBuf, mut buf: [u8], mut out_ptr: PasswdPtr) -> i32 = "getpwuid_r";
+    fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl";
+    fn sendto_raw(fd: i32, buf: [u8], flags: i32, addr: SockAddrStorage, addrlen: u32) -> i64 fails { std.os.Errno } = "sendto";
+    fn memchr_ptr(@ptr s: [u8], c: i32, n: std.ffi.CSize) -> u64 = "memchr";
+}
+
+pub bundle PosixHost = { PosixSys, std.os.Libc }
+pub bundle RuntimeHost = { std.sys.Host, PosixSys, std.os.Libc }
+
+priv fn errno_to_os(label: str, e: std.os.Errno) -> OsError {
+    OsError {
+        msg: "${label}: errno=${e.code}",
+        not_found: e.code == std.os.ENOENT,
+        already_exists: e.code == std.os.EEXIST,
+    }
+}
+
+priv fn io_to_os(label: str, e: std.sys.IoError) -> OsError {
+    OsError {
+        msg: "${label}: ${e}",
+        not_found: e.kind is std.sys.IoKind.NotFound,
+        already_exists: e.kind is std.sys.IoKind.Exists,
+    }
+}
+
+priv fn meta_from_cstat(st: std.sys.CStat) -> FileMeta {
+    let raw_mode: u32 = std.sys.stat_mode(st).to_u32()
+    let ftype: u32 = raw_mode & 0xF000u32
+    let mt = std.sys.stat_mtime(st)
+    let ct = std.sys.stat_ctime(st)
+    let sz_i: i64 = std.sys.stat_size(st)
+    FileMeta {
+        is_file: ftype == 0x8000u32,
+        is_dir: ftype == 0x4000u32,
+        uid: std.sys.stat_uid(st),
+        gid: std.sys.stat_gid(st),
+        mode: raw_mode & 0o7777u32,
+        nlink: std.sys.stat_nlink(st),
+        dev: std.sys.stat_dev(st),
+        ino: std.sys.stat_ino(st),
+        size: if sz_i < 0i64 { 0u64 } else { sz_i.to_u64() },
+        mtime_sec: mt.sec,
+        mtime_nsec: mt.nsec,
+        ctime_sec: ct.sec,
+        ctime_nsec: ct.nsec,
+    }
+}
+
+pub fn euid() -> u32 fails { OsError } {
+    match std.os.current_euid() {
+        .Some(u) => u,
+        .None => fail OsError { msg: "effective UID unavailable on this platform" },
+    }
+}
+
+pub fn egid() -> u32 fails { OsError } {
+    match std.os.current_egid() {
+        .Some(g) => g,
+        .None => fail OsError { msg: "effective GID unavailable on this platform" },
+    }
+}
+
+/// Hardens the daemon/CLI process before reading config or secrets: `umask(0077)`, `RLIMIT_CORE=0`,
+/// `SIGPIPE` ignored, and Linux `PR_SET_DUMPABLE=0`.
+pub fn harden_process() needs { std.sys.Process, PosixHost } fails { OsError } {
+    std.sys.Process.ignore_sigpipe()
+    let _ = PosixSys.umask(0o077u32)
+    let lim = RLimit { rlim_cur: 0u64, rlim_max: 0u64 }
+    try {
+        let _ = PosixSys.setrlimit(RLIMIT_CORE, lim)?
+    } catch {
+        e => fail errno_to_os("setrlimit(RLIMIT_CORE=0)", e),
+    }
+    if std.os.target() is .Linux {
+        try {
+            let _ = PosixSys.prctl(PR_SET_DUMPABLE, 0u64, 0u64, 0u64, 0u64)?
+        } catch {
+            e => fail errno_to_os("prctl(PR_SET_DUMPABLE=0)", e),
+        }
+    }
+}
+
+/// Resolves the controller account's passwd home directory via `getpwuid_r` (immune to `$HOME` spoofing).
+pub fn account_home_for_uid(uid: u32) -> str needs { std.sys.Fs, PosixHost } fails { OsError } {
+    let cap: u64 = 16_384
+    let raw_home: str = loop (sz: u64 = cap) {
+        let buf: Vec<u8> = Vec.with_capacity(sz)
+        for _ in 0..sz { buf.push(0u8) }
+        let base_addr: u64 = PosixSys.memchr_ptr(buf.view_of(), 0i32, std.ffi.CSize.from_u64(1))
+        let pwd = PasswdBuf { words: [0u64; 12] }
+        let res = PasswdPtr { ptr: 0u64 }
+        let rc: i32 = PosixSys.getpwuid_r(uid, mut pwd, mut buf.items.slice_mut(0, sz), mut res)
+        if rc == std.os.ERANGE {
+            if sz >= 1_048_576 {
+                fail OsError { msg: "getpwuid_r buffer exceeded 1 MiB" }
+            }
+            continue(sz * 2)
+        }
+        if rc != 0i32 {
+            fail OsError { msg: "getpwuid_r failed: rc=${rc}" }
+        }
+        if res.ptr == 0u64 {
+            fail OsError { msg: "account not found for uid ${uid}", not_found: true }
+        }
+        let dir_ptr_u64: u64 = if std.os.target() is .Linux { pwd.words[4] } else { pwd.words[6] }
+        if dir_ptr_u64 == 0u64 {
+            fail OsError { msg: "account has no home directory" }
+        }
+        if base_addr == 0u64 || dir_ptr_u64 < base_addr || dir_ptr_u64 >= base_addr + sz {
+            fail OsError { msg: "passwd home directory pointer outside getpwuid_r buffer" }
+        }
+        let start_off: u64 = dir_ptr_u64 - base_addr
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        loop (off: u64 = start_off) {
+            if off >= sz || off - start_off >= 4096 { break }
+            let b: u8 = buf[off]
+            if b == 0u8 { break }
+            out.push_byte(b)
+            continue(off + 1)
+        }
+        let s: str = try { std.bytes.Bytes.into_str(move out)? } catch {
+            std.Malformed { .. } => fail OsError { msg: "passwd home directory is not valid UTF-8" },
+        }
+        break s
+    }
+    match try std.sys.Fs.resolve(raw_home) {
+        .Ok(r) => r,
+        .Err(_) => raw_home,
+    }
+}
+
+pub fn open_dir_nofollow(path: str) -> std.os.DirFd needs { PosixHost } fails { OsError } {
+    try { std.os.DirFd.open_dir_nofollow(path)? } catch {
+        e => fail errno_to_os("open_dir_nofollow(${path})", e),
+    }
+}
+
+pub fn openat_dir_nofollow(dir: std.os.DirFd, name: str) -> std.os.DirFd needs { PosixHost } fails { OsError } {
+    try { dir.open_dir_at_nofollow(name)? } catch {
+        e => fail errno_to_os("openat_dir_nofollow(${name})", e),
+    }
+}
+
+pub fn openat_nofollow_rdonly(dir: std.os.DirFd, name: str, nonblock: bool) -> std.os.Fd needs { PosixHost } fails { OsError } {
+    let nb: [u8] = name
+    let base_flags: i32 = std.os.O_RDONLY | std.os.o_nofollow() | std.os.O_CLOEXEC
+    let flags: i32 = if nonblock { base_flags | std.os.O_NONBLOCK } else { base_flags }
+    try { dir.open_at_bytes(nb, flags, 0u32)? } catch {
+        e => fail errno_to_os("openat_nofollow_rdonly(${name})", e),
+    }
+}
+
+pub fn openat_rdwr_nofollow(dir: std.os.DirFd, name: str, create_mode: Option<u32>) -> std.os.Fd needs { PosixHost } fails { OsError } {
+    let nb: [u8] = name
+    let (flags, mode): (i32, u32) = match create_mode {
+        .Some(m) => (std.os.O_RDWR | std.os.O_CREAT | std.os.o_nofollow() | std.os.O_CLOEXEC, m),
+        .None => (std.os.O_RDWR | std.os.o_nofollow() | std.os.O_CLOEXEC, 0u32),
+    }
+    try { dir.open_at_bytes(nb, flags, mode)? } catch {
+        e => fail errno_to_os("openat_rdwr_nofollow(${name})", e),
+    }
+}
+
+pub fn openat_create_new(dir: std.os.DirFd, name: str, mode: u32) -> std.os.Fd needs { PosixHost } fails { OsError } {
+    let nb: [u8] = name
+    let flags: i32 = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.o_nofollow() | std.os.O_CLOEXEC
+    try { dir.open_at_bytes(nb, flags, mode)? } catch {
+        e => fail errno_to_os("openat_create_new(${name})", e),
+    }
+}
+
+pub fn close_fd_quiet(move fd: std.os.Fd) needs { PosixHost } {
+    std.os.close_quiet(move fd)
+}
+
+pub fn close_dir_quiet(move dir: std.os.DirFd) needs { PosixHost } {
+    std.os.DirFd.close_quiet(move dir)
+}
+
+pub fn mkdirat_mode(dir: std.os.DirFd, name: str, mode: u32) needs { PosixHost } fails { OsError } {
+    let nb: [u8] = name
+    try { dir.mkdir_at_bytes(nb, mode)? } catch {
+        e => fail errno_to_os("mkdirat(${name})", e),
+    }
+}
+
+pub fn rename_in_dir(dir: std.os.DirFd, from: str, to: str) needs { PosixHost } fails { OsError } {
+    let fb: [u8] = from
+    let tb: [u8] = to
+    try { dir.rename_at_bytes(fb, dir, tb)? } catch {
+        e => fail errno_to_os("renameat(${from}->${to})", e),
+    }
+}
+
+pub fn unlink_in_dir(dir: std.os.DirFd, name: str) needs { PosixHost } fails { OsError } {
+    let nb: [u8] = name
+    try { dir.unlink_at_bytes(nb, 0i32)? } catch {
+        e => fail errno_to_os("unlinkat(${name})", e),
+    }
+}
+
+pub fn fchmod_fd(fd: std.os.Fd, mode: u32) needs { PosixHost } fails { OsError } {
+    try { std.os.fchmod(fd.borrow().raw_fd(), mode)? } catch {
+        e => fail errno_to_os("fchmod", e),
+    }
+}
+
+pub fn fchmod_dir(dir: std.os.DirFd, mode: u32) needs { PosixHost } fails { OsError } {
+    try { std.os.fchmod(dir.raw_fd(), mode)? } catch {
+        e => fail errno_to_os("fchmod_dir", e),
+    }
+}
+
+pub fn fchown_gid(fd: std.os.Fd, gid: u32) needs { PosixHost } fails { OsError } {
+    try {
+        let _ = PosixSys.fchown(fd.borrow().raw_fd(), std.u32.MAX, gid)?
+    } catch {
+        e => fail errno_to_os("fchown", e),
+    }
+}
+
+pub fn fchown_dir_gid(dir: std.os.DirFd, gid: u32) needs { PosixHost } fails { OsError } {
+    try {
+        let _ = PosixSys.fchown(dir.raw_fd(), std.u32.MAX, gid)?
+    } catch {
+        e => fail errno_to_os("fchown_dir", e),
+    }
+}
+
+pub fn lchown_gid(path: str, gid: u32) needs { PosixHost } fails { OsError } {
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail OsError { msg: "interior NUL in path" },
+        }
+        try {
+            let _ = PosixSys.lchown(cpath, std.u32.MAX, gid)?
+        } catch {
+            e => fail errno_to_os("lchown(${path})", e),
+        }
+    }
+}
+
+pub fn fstat_meta(fd: std.os.Fd) -> FileMeta needs { PosixHost } fails { OsError } {
+    let st = try { std.os.Fd.fstat(fd)? } catch {
+        e => fail errno_to_os("fstat", e),
+    }
+    meta_from_cstat(st)
+}
+
+pub fn fstat_dir_meta(dir: std.os.DirFd) -> FileMeta needs { PosixHost } fails { OsError } {
+    let st = try { dir.borrow().fstat()? } catch {
+        e => fail errno_to_os("fstat_dir", e),
+    }
+    meta_from_cstat(st)
+}
+
+pub fn fsync_dir(dir: std.os.DirFd) needs { PosixHost } fails { OsError } {
+    try { dir.sync()? } catch {
+        e => fail errno_to_os("fsync_dir", e),
+    }
+}
+
+pub fn lstat_meta(path: str) -> FileMeta needs { PosixHost } fails { OsError } {
+    let st = try { std.os.lstat(path)? } catch {
+        e => fail errno_to_os("lstat(${path})", e),
+    }
+    meta_from_cstat(st)
+}
+
+pub fn stat_path_identity(path: str) -> PathIdentity needs { PosixHost } fails { OsError } {
+    let m: FileMeta = lstat_meta(path)?
+    PathIdentity { dev: m.dev, ino: m.ino }
+}
+
+pub fn try_lock_exclusive(fd: std.os.Fd) -> bool needs { PosixHost } fails { OsError } {
+    try {
+        let _ = std.os.Libc.flock(fd.borrow().raw_fd(), std.os.LOCK_EX | std.os.LOCK_NB)?
+        true
+    } catch {
+        e => if e.code == std.os.EAGAIN {
+            false
+        } else {
+            fail errno_to_os("flock", e)
+        },
+    }
+}
+
+pub fn fsync_fd(fd: std.os.Fd) needs { PosixHost } fails { OsError } {
+    try {
+        std.os.sync(fd)?
+    } catch {
+        e => fail errno_to_os("sync", e),
+    }
+}
+
+pub fn read_fd_bounded(fd: std.os.Fd, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { OsError } {
+    try {
+        std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+    } catch {
+        e => fail io_to_os("read_regular_bounded_fd(max=${max_bytes})", e),
+    }
+}
+
+pub fn write_fd_all(fd: std.os.Fd, data: [u8]) needs { PosixHost } fails { OsError } {
+    loop (off: u64 = 0) {
+        if off >= data.len() { break }
+        let n_i: i64 = try { std.os.Libc.write(fd.borrow().raw_fd(), data[off..data.len()])? } catch {
+            e => if e.code == std.os.EINTR {
+                continue(off)
+            } else {
+                fail errno_to_os("write", e)
+            },
+        }
+        if n_i <= 0i64 {
+            fail OsError { msg: "short zero write to fd" }
+        }
+        continue(off + n_i.to_u64())
+    }
+}
+
+/// Free bytes available to non-root users on the filesystem containing `path`.
+pub fn available_bytes(path: str) -> u64 needs { PosixHost } fails { OsError } {
+    provide { std.mem.Arena } {
+        let cpath: std.ffi.CStr = try { std.ffi.CStr.from_str(path)? } catch {
+            std.Malformed { .. } => fail OsError { msg: "interior NUL in path" },
+        }
+        let buf = StatVfsBuf { words: [0u64; 16] }
+        try {
+            let _ = PosixSys.statvfs(cpath, mut buf)?
+        } catch {
+            e => fail errno_to_os("statvfs(${path})", e),
+        }
+        let frsize: u64 = buf.words[1]
+        let bavail: u64 = if std.os.target() is .Linux {
+            buf.words[4]
+        } else {
+            buf.words[3] & 0xFFFF_FFFFu64
+        }
+        if frsize == 0 || bavail == 0 { return 0u64 }
+        if bavail > std.u64.MAX / frsize { std.u64.MAX } else { bavail * frsize }
+    }
+}
+
+/// Queries the kernel's actual connected peer IP address via `std.os.Libc.getpeername` +
+/// `std.os.sockaddr_decode` (IPv4 and IPv6, native platform sockaddr layout).
+pub fn peer_ip_addr(fd: std.os.Fd) -> bspent.core.ip_guard.IpAddr needs { PosixHost } fails { OsError } {
+    let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
+    let len = std.os.SockLen { len: 128u32 }
+    try {
+        let _ = std.os.Libc.getpeername(fd.borrow().raw_fd(), mut addr, mut len)?
+    } catch {
+        e => fail errno_to_os("getpeername", e),
+    }
+    let decoded: std.sys.SocketAddr = try { std.os.sockaddr_decode(addr, len.len)? } catch {
+        e => fail errno_to_os("sockaddr_decode", e),
+    }
+    match decoded.ip() {
+        .V4(v4) => {
+            let o: [u8; 4] = v4.octets()
+            bspent.core.ip_guard.IpAddr.V4(bspent.core.ip_guard.Ipv4 { a: o[0], b: o[1], c: o[2], d: o[3] })
+        },
+        .V6(v6) => {
+            let o: [u8; 16] = v6.octets()
+            bspent.core.ip_guard.IpAddr.V6(bspent.core.ip_guard.Ipv6 {
+                s0: (o[0].to_u16() << 8) | o[1].to_u16(),
+                s1: (o[2].to_u16() << 8) | o[3].to_u16(),
+                s2: (o[4].to_u16() << 8) | o[5].to_u16(),
+                s3: (o[6].to_u16() << 8) | o[7].to_u16(),
+                s4: (o[8].to_u16() << 8) | o[9].to_u16(),
+                s5: (o[10].to_u16() << 8) | o[11].to_u16(),
+                s6: (o[12].to_u16() << 8) | o[13].to_u16(),
+                s7: (o[14].to_u16() << 8) | o[15].to_u16(),
+            })
+        },
+    }
+}
+
+pub fn canonicalize_root_and_check_sockets(root: str) -> CanonicalRoot needs { std.sys.Fs } fails { OsError } {
+    let canonical: str = try { std.sys.Fs.resolve(root)? } catch {
+        e => fail io_to_os("cannot canonicalize root '${root}'", e),
+    }
+    let agent_socket: str = std.path.join(std.path.join(canonical, "agent"), "agent.sock")
+    let admin_socket: str = std.path.join(std.path.join(canonical, "admin"), "admin.sock")
+    let ag_len: u64 = agent_socket.len()
+    if ag_len > MAX_CANONICAL_SOCKET_PATH_BYTES {
+        fail OsError {
+            msg: "canonical agent.sock path is ${ag_len} bytes (max ${MAX_CANONICAL_SOCKET_PATH_BYTES}): ${agent_socket}; choose a shorter --root directory",
+        }
+    }
+    let ad_len: u64 = admin_socket.len()
+    if ad_len > MAX_CANONICAL_SOCKET_PATH_BYTES {
+        fail OsError {
+            msg: "canonical admin.sock path is ${ad_len} bytes (max ${MAX_CANONICAL_SOCKET_PATH_BYTES}): ${admin_socket}; choose a shorter --root directory",
+        }
+    }
+    CanonicalRoot { path: canonical, agent_socket, admin_socket }
+}
+
+pub fn random_uuid_v4() -> str needs { std.sys.Random } fails { OsError } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch {
+        e => fail errno_to_os("random_uuid_v4", e),
+    }
+    if raw.len() != 16 {
+        fail OsError { msg: "short random read" }
+    }
+    raw[6] = (raw[6] & 0x0Fu8) | 0x40u8
+    raw[8] = (raw[8] & 0x3Fu8) | 0x80u8
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            out.push_byte('-')
+        }
+        let b: u8 = raw[i]
+        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail OsError { msg: "uuid utf8 error" } }
+}
+
+pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
+    let ts: std.time.Timestamp = std.sys.Clock.wall()
+    ts.ns / 1_000_000_000i64
+}
+
+pub fn now_mono_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Polls a single file descriptor for readability or writability until `deadline_ms` using a
+/// single zero-FD `poll(2)` syscall (avoiding per-wait `kqueue`/`epoll` create+register+close churn).
+pub fn wait_fd_poll(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    deadline_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let ev: i16 = if want_write { std.os.POLLOUT } else { std.os.POLLIN }
+    let raw: i32 = fd.raw_fd()
+    let z = std.os.PollFd { fd: -1i32, events: 0i16, revents: 0i16 }
+    loop {
+        let now_ms: u64 = now_mono_ms()
+        if now_ms >= deadline_ms { return false }
+        let rem_u64: u64 = deadline_ms - now_ms
+        let timeout_i32: i32 = if rem_u64 > 2_000_000_000u64 { 2_000_000_000i32 } else { rem_u64.to_i32() }
+        let batch = std.os.PollBatch {
+            items: [
+                std.os.PollFd { fd: raw, events: ev, revents: 0i16 },
+                z, z, z, z, z, z, z, z, z, z, z, z, z, z, z,
+            ],
+        }
+        match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_i32) {
+            .Ok(n) => return n > 0i32,
+            .Err(e) => {
+                if e.code == std.os.EINTR { continue }
+                return false
+            },
+        }
+    }
+}
+
+/// Non-blocking <=512B diagnostic event writer to stderr (never stalls daemon on full stderr pipe).
+pub fn write_stderr_event_nonblocking(line: str) -> bool needs { PosixHost } {
+    let bs: [u8] = line
+    if bs.len() == 0 || bs.len() > 512 { return false }
+    let pfd = std.os.PollFd { fd: 2i32, events: std.os.POLLOUT, revents: 0i16 }
+    let batch = std.os.PollBatch { items: [pfd; 16] }
+    let rc: i32 = match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0i32) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    let rev: i16 = batch.items[0].revents
+    if rc <= 0i32 || (rev & std.os.POLLOUT) == 0i16 || (rev & (std.os.POLLERR | std.os.POLLHUP)) != 0i16 {
+        return false
+    }
+    let written: i64 = match try std.os.Libc.write(2i32, bs) {
+        .Ok(v) => v,
+        .Err(_) => return false,
+    }
+    written == bs.len().to_i64()
+}
+
+/// Linux `NOTIFY_SOCKET` readiness/stopping datagram notifier (no-op on macOS).
+@derive(Eq, Show)
+pub struct ReadyNotifier {
+    pub target: Option<str>,
+}
+
+pub fn ReadyNotifier.none() -> ReadyNotifier {
+    ReadyNotifier { target: .None }
+}
+
+pub fn ReadyNotifier.from_env() -> ReadyNotifier needs { std.sys.Env } fails { OsError } {
+    if !(std.os.target() is .Linux) {
+        return ReadyNotifier { target: .None }
+    }
+    let .Some(raw) = std.sys.Env.var("NOTIFY_SOCKET") else {
+        return ReadyNotifier { target: .None }
+    }
+    let bs: [u8] = raw
+    if bs.len() == 0 {
+        fail OsError { msg: "invalid NOTIFY_SOCKET: empty" }
+    }
+    for i in 0..bs.len() {
+        if bs[i] == 0u8 {
+            fail OsError { msg: "invalid NOTIFY_SOCKET: contains NUL" }
+        }
+    }
+    if bs[0] == '/' {
+        if bs.len() > 107 {
+            fail OsError { msg: "invalid NOTIFY_SOCKET: path exceeds sun_path limit" }
+        }
+        return ReadyNotifier { target: .Some(raw) }
+    }
+    if bs[0] == '@' {
+        if bs.len() == 1 || bs.len() > 108 {
+            fail OsError { msg: "invalid NOTIFY_SOCKET: invalid abstract socket name" }
+        }
+        return ReadyNotifier { target: .Some(raw) }
+    }
+    fail OsError { msg: "invalid NOTIFY_SOCKET: must start with '/' or '@'" }
+}
+
+priv fn send_notify_dgram(target: str, msg: [u8]) -> bool needs { PosixHost } fails { OsError } {
+    if !(std.os.target() is .Linux) { return false }
+    // AF_UNIX=1, SOCK_DGRAM=2, SOCK_NONBLOCK=0x800, SOCK_CLOEXEC=0x80000 on Linux
+    let sock_raw: i32 = try { std.os.Libc.socket(std.os.AF_UNIX, 2i32 | 0x800i32 | 0x80000i32, 0i32)? } catch {
+        e => fail errno_to_os("notify socket", e),
+    }
+    let sock_fd: std.os.Fd = std.os.from_raw(sock_raw)
+    defer std.os.close_quiet(move sock_fd)
+    let addr = SockAddrStorage { bytes: [0u8; 128] }
+    addr.bytes[0] = 1u8
+    addr.bytes[1] = 0u8
+    let tb: [u8] = target
+    let addr_len: u32 = if tb[0] == '@' {
+        addr.bytes[2] = 0u8
+        for i in 1..tb.len() {
+            addr.bytes[2 + i] = tb[i]
+        }
+        (2 + tb.len()).to_u32()
+    } else {
+        for i in 0..tb.len() {
+            addr.bytes[2 + i] = tb[i]
+        }
+        (2 + tb.len() + 1).to_u32()
+    }
+    try {
+        let _ = PosixSys.sendto_raw(sock_fd.borrow().raw_fd(), msg, 0i32, addr, addr_len)?
+        true
+    } catch {
+        e => fail errno_to_os("notify send failed", e),
+    }
+}
+
+pub fn ReadyNotifier.notify_ready(n: ReadyNotifier) -> bool needs { PosixHost } fails { OsError } {
+    match n.target {
+        .None => false,
+        .Some(t) => send_notify_dgram(t, b"READY=1\n")?,
+    }
+}
+
+pub fn ReadyNotifier.notify_stopping(n: ReadyNotifier) needs { PosixHost } {
+    if n.target is .Some(t) {
+        if (try send_notify_dgram(t, b"STOPPING=1\n")) is .Err(_) { () }
+    }
+}
+
+/// Zero-timeout `poll(2)` check returning `true` if `fd` has unread bytes, EOF, hangup, or error
+/// (used on idle keep-alive pool checkout to discard stale or server-closed connections before reuse).
+pub fn fd_has_pending_read_or_hangup(fd: std.os.BorrowedFd) -> bool needs { std.os.Libc } {
+    let pfd = std.os.PollFd { fd: fd.raw_fd(), events: std.os.POLLIN, revents: 0i16 }
+    let batch = std.os.PollBatch { items: [pfd; 16] }
+    let rc: i32 = match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0i32) {
+        .Ok(v) => v,
+        .Err(_) => return true,
+    }
+    rc > 0i32 && batch.items[0].revents != 0i16
+}
+
+/// Non-blocking check returning `true` iff the peer's receive side of a Unix stream socket has
+/// definitively closed (or errored), even after an earlier `shutdown(SHUT_WR)` deregistered read
+/// interest. Uses `poll(events=0, timeout=0)` (`POLLHUP|POLLERR`) on Linux and 0-byte `write` on macOS.
+pub fn probe_reply_channel_closed(fd: std.os.BorrowedFd) -> bool needs { std.os.Libc } {
+    if std.os.target() is .Linux {
+        let pfd = std.os.PollFd { fd: fd.raw_fd(), events: 0i16, revents: 0i16 }
+        let batch = std.os.PollBatch { items: [pfd; 16] }
+        let rc: i32 = match try std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0i32) {
+            .Ok(v) => v,
+            .Err(_) => return false,
+        }
+        return rc > 0i32 && (batch.items[0].revents & (std.os.POLLERR | std.os.POLLHUP)) != 0i16
+    }
+    let empty: [u8; 0] = []
+    match try std.os.Libc.write(fd.raw_fd(), empty) {
+        .Ok(_) => false,
+        .Err(e) => !(e.code == std.os.EAGAIN || e.code == std.os.EINTR),
+    }
+}
+
+/// Returns `true` ONLY when the peer's receive side of a Unix stream socket is closed or errored,
+/// distinguishing `shutdown(SHUT_WR)` (write-half-close where the client still reads the reply)
+/// from full peer `close()` on both Linux and macOS.
+pub fn peer_reply_channel_closed(fd: std.os.BorrowedFd, ev: std.sys.PollEvent) -> bool needs { std.os.Libc } {
+    if ev.error { return true }
+    if std.os.target() is .Linux {
+        return ev.hangup
+    }
+    probe_reply_channel_closed(fd)
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "bspent.config"
+    version: "0.0.1"
+    caps: []
+    deps: [
+        Dep { name: "bspent.core" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

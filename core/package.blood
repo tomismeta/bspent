@@ -1,0 +1,6 @@
+Package {
+    name: "bspent.core"
+    version: "0.0.1"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

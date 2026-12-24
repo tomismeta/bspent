@@ -1,0 +1,1290 @@
+namespace bspent.runtime.wire
+
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 1024 * 1024
+pub const MAX_RESPONSE_HEAD_BYTES: u64 = 64 * 1024
+pub const MAX_POOLED_SAFE_READ_CONNS: u64 = 2u64
+pub const SAFE_READ_POOL_IDLE_TTL_MS: u64 = 15_000u64
+
+@derive(Eq, Show, Copy)
+pub struct RateLimitHeaders {
+    pub retry_after_secs: Option<u64>,
+    pub ratelimit_remaining: Option<u64>,
+    pub ratelimit_reset_unix: Option<i64>,
+}
+
+pub fn RateLimitHeaders.empty() -> RateLimitHeaders {
+    RateLimitHeaders {
+        retry_after_secs: .None,
+        ratelimit_remaining: .None,
+        ratelimit_reset_unix: .None,
+    }
+}
+
+@derive(Eq, Show)
+pub struct WireResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+    pub rate: RateLimitHeaders,
+}
+
+/// Typed outbound transport result preserving the exact pre-write vs post-write boundary
+/// (`AbortedBeforeWire` vs `UncertainAfterSend`) and partial/oversized rate-limit headers.
+@derive(Eq, Show)
+pub enum WireOutcome {
+    Complete(WireResponse),
+    AbortedBeforeWire {
+        reason: str,
+        dns_or_connect_outage: bool,
+    },
+    UncertainAfterSend {
+        reason: str,
+        outage: bool,
+    },
+    PartialResponse {
+        status: u16,
+        rate: RateLimitHeaders,
+        reason: str,
+    },
+    OversizedResponse {
+        status: u16,
+        rate: RateLimitHeaders,
+    },
+}
+
+/// Outbound HTTP/1.1 destination configuration (`DirectPublicHttps` or `LoopbackRelay`).
+@derive(Eq, Show)
+pub struct WireTarget {
+    pub host: str,
+    pub port: u16,
+    pub host_header: str,
+    pub use_tls: bool,
+    pub policy: bspent.core.ip_guard.DestinationPolicy,
+    pub timeout_ms: u64,
+}
+
+pub fn WireTarget.from_config(cfg: bspent.config.target.TargetConfig) -> WireTarget {
+    match cfg.loopback_relay {
+        .Some(lr) => {
+            // Validated at config load: http://127.0.0.1:<port> or http://[::1]:<port>
+            let (host, port_s): (str, str) = if lr.starts_with("http://127.0.0.1:") {
+                ("127.0.0.1", lr[17..lr.len()].clone())
+            } else {
+                ("::1", lr[13..lr.len()].clone())
+            }
+            let port: u16 = try { std.num.parse_u64(port_s)?.to_u16() } catch { std.Malformed { .. } => 80u16, std.Overflow {} => 80u16 }
+            let hh: str = if host == "::1" { "[::1]:${port}" } else { "${host}:${port}" }
+            let loopback_ip: bspent.core.ip_guard.IpAddr = if host == "::1" {
+                .V6(bspent.core.ip_guard.Ipv6 { s0: 0, s1: 0, s2: 0, s3: 0, s4: 0, s5: 0, s6: 0, s7: 1 })
+            } else {
+                .V4(bspent.core.ip_guard.Ipv4 { a: 127, b: 0, c: 0, d: 1 })
+            }
+            WireTarget {
+                host,
+                port,
+                host_header: hh,
+                use_tls: false,
+                policy: .LoopbackRelay(bspent.core.ip_guard.SocketAddr { ip: loopback_ip, port }),
+                timeout_ms: cfg.limits.request_timeout_ms,
+            }
+        },
+        .None => WireTarget {
+            host: cfg.origin.host.clone(),
+            port: cfg.origin.port,
+            host_header: cfg.origin.host_header.clone(),
+            use_tls: true,
+            policy: .DirectPublicHttps,
+            timeout_ms: cfg.limits.request_timeout_ms,
+        },
+    }
+}
+
+/// Full identity key for bounded read-only keep-alive pooling. Any change in target,
+/// destination policy, or authority `binding_epoch` (pause, resume, rotation, drift) prevents
+/// reuse and evicts stale idle connections.
+@derive(Eq, Show)
+pub struct PoolKey {
+    pub use_tls: bool,
+    pub host: str,
+    pub port: u16,
+    pub host_header: str,
+    pub policy: bspent.core.ip_guard.DestinationPolicy,
+    pub binding_epoch: u64,
+}
+
+priv fn pool_key_for(target: WireTarget, binding_epoch: u64) -> PoolKey {
+    PoolKey {
+        use_tls: target.use_tls,
+        host: target.host.clone(),
+        port: target.port,
+        host_header: target.host_header.clone(),
+        policy: target.policy,
+        binding_epoch,
+    }
+}
+
+priv enum PooledConn {
+    Plain(std.os.Fd),
+    Tls(tls.io.Stream),
+}
+
+priv fn close_pooled_conn(move conn: PooledConn) needs { std.sys.Net } {
+    match move conn {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Tls(stream) => tls.io.Stream.close(move stream),
+    }
+}
+
+priv struct PoolEntry {
+    pub key: PoolKey,
+    pub conn: PooledConn,
+    pub idle_since_ms: u64,
+}
+
+/// Bounded (<= 2) linear idle HTTP/1.1 keep-alive pool strictly for `safe_read` routes.
+/// Mutations, non-`safe_read` reads, probes, and lookups NEVER access this pool.
+pub linear struct SafeReadPool {
+    priv entries: Vec<PoolEntry>,
+    priv min_epoch: u64,
+    priv closed: bool,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn SafeReadPool.new() -> SafeReadPool {
+    SafeReadPool {
+        entries: Vec.new_linear<PoolEntry>(),
+        min_epoch: 0u64,
+        closed: false,
+        hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+pub fn SafeReadPool.len(p: SafeReadPool) -> u64 {
+    p.entries.len_linear()
+}
+
+pub fn SafeReadPool.min_epoch_for_test(p: SafeReadPool) -> u64 {
+    p.min_epoch
+}
+
+pub fn SafeReadPool.invalidate_all(mut p: SafeReadPool) needs { std.sys.Net } {
+    let old = std.mem.replace<Vec<PoolEntry>>(mut p.entries, Vec.new_linear<PoolEntry>())
+    old.drain_with { move e =>
+        let PoolEntry { conn, .. } = move e
+        close_pooled_conn(move conn)
+    }
+}
+
+/// Closes every idle pooled socket and raises `min_epoch` so any in-flight `safe_read` from an
+/// older authority epoch is closed immediately on completion instead of re-entering the pool.
+pub fn SafeReadPool.invalidate_for_epoch(mut p: SafeReadPool, min_epoch: u64) needs { std.sys.Net } {
+    if min_epoch > p.min_epoch {
+        p.min_epoch = min_epoch
+    }
+    p.invalidate_all()
+}
+
+/// Closes every idle pooled socket and permanently rejects future checkins (used on shutdown).
+pub fn SafeReadPool.mark_closed(mut p: SafeReadPool) needs { std.sys.Net } {
+    p.closed = true
+    p.invalidate_all()
+}
+
+pub fn SafeReadPool.close(move p: SafeReadPool) needs { std.sys.Net } {
+    let SafeReadPool { entries, .. } = move p
+    entries.drain_with { move e =>
+        let PoolEntry { conn, .. } = move e
+        close_pooled_conn(move conn)
+    }
+}
+
+priv fn pooled_conn_is_idle_healthy(conn: PooledConn) -> bool needs { std.os.Libc } {
+    match conn {
+        .Plain(fd) => !bspent.runtime.os.fd_has_pending_read_or_hangup(fd.borrow()),
+        .Tls(s) => {
+            s.is_alive()
+                && !s.peer_closed()
+                && !s.wants_write()
+                && s.pending_write() == 0u64
+                && s.buffered_read() == 0u64
+                && !bspent.runtime.os.fd_has_pending_read_or_hangup(s.borrow_fd())
+        },
+    }
+}
+
+priv fn SafeReadPool.checkout(
+    mut p: SafeReadPool,
+    expected: PoolKey,
+    now_ms: u64,
+) -> Option<PooledConn> needs { std.sys.Net, std.os.Libc } {
+    if p.closed || expected.binding_epoch < p.min_epoch {
+        p.invalidate_all()
+        p.misses += 1
+        return .None
+    }
+    let old = std.mem.replace<Vec<PoolEntry>>(mut p.entries, Vec.new_linear<PoolEntry>())
+    let kept = Vec.new_linear<PoolEntry>()
+    let chosen: Option<PooledConn> = .None
+    old.drain_with { move e =>
+        let PoolEntry { key, conn, idle_since_ms } = move e
+        let fresh: bool = key == expected
+            && now_ms >= idle_since_ms
+            && (now_ms - idle_since_ms) <= SAFE_READ_POOL_IDLE_TTL_MS
+        if !fresh {
+            close_pooled_conn(move conn)
+        } else if (chosen is .None) && pooled_conn_is_idle_healthy(conn) {
+            let prev_c = std.mem.replace<Option<PooledConn>>(mut chosen, .Some(move conn))
+            match move prev_c {
+                .Some(pc) => close_pooled_conn(move pc),
+                .None => (),
+            }
+        } else if pooled_conn_is_idle_healthy(conn) {
+            kept.push_linear(PoolEntry { key, conn: move conn, idle_since_ms })
+        } else {
+            close_pooled_conn(move conn)
+        }
+    }
+    let empty_prev = std.mem.replace<Vec<PoolEntry>>(mut p.entries, move kept)
+    empty_prev.drain_with { move e =>
+        let PoolEntry { conn, .. } = move e
+        close_pooled_conn(move conn)
+    }
+    if chosen is .Some(_) { p.hits += 1 } else { p.misses += 1 }
+    chosen
+}
+
+priv fn SafeReadPool.checkin(
+    mut p: SafeReadPool,
+    expected: PoolKey,
+    move conn: PooledConn,
+    now_ms: u64,
+) needs { std.sys.Net, std.os.Libc } {
+    if p.closed || expected.binding_epoch < p.min_epoch {
+        close_pooled_conn(move conn)
+        return
+    }
+    let old = std.mem.replace<Vec<PoolEntry>>(mut p.entries, Vec.new_linear<PoolEntry>())
+    let kept = Vec.new_linear<PoolEntry>()
+    old.drain_with { move e =>
+        let PoolEntry { key, conn: c, idle_since_ms } = move e
+        let fresh: bool = key == expected
+            && now_ms >= idle_since_ms
+            && (now_ms - idle_since_ms) <= SAFE_READ_POOL_IDLE_TTL_MS
+        if fresh && kept.len_linear() + 1u64 < MAX_POOLED_SAFE_READ_CONNS {
+            kept.push_linear(PoolEntry { key, conn: move c, idle_since_ms })
+        } else {
+            close_pooled_conn(move c)
+        }
+    }
+    if kept.len_linear() < MAX_POOLED_SAFE_READ_CONNS && pooled_conn_is_idle_healthy(conn) {
+        kept.push_linear(PoolEntry { key: expected.clone(), conn: move conn, idle_since_ms: now_ms })
+    } else {
+        close_pooled_conn(move conn)
+    }
+    let empty_prev = std.mem.replace<Vec<PoolEntry>>(mut p.entries, move kept)
+    empty_prev.drain_with { move e =>
+        let PoolEntry { conn: c, .. } = move e
+        close_pooled_conn(move c)
+    }
+}
+
+priv fn ip_from_sys(addr: std.sys.IpAddr) -> bspent.core.ip_guard.IpAddr {
+    match addr {
+        .V4(v4) => {
+            let o: [u8; 4] = v4.octets()
+            .V4(bspent.core.ip_guard.Ipv4 { a: o[0], b: o[1], c: o[2], d: o[3] })
+        },
+        .V6(v6) => {
+            let o: [u8; 16] = v6.octets()
+            .V6(bspent.core.ip_guard.Ipv6 {
+                s0: (o[0].to_u16() << 8) | o[1].to_u16(),
+                s1: (o[2].to_u16() << 8) | o[3].to_u16(),
+                s2: (o[4].to_u16() << 8) | o[5].to_u16(),
+                s3: (o[6].to_u16() << 8) | o[7].to_u16(),
+                s4: (o[8].to_u16() << 8) | o[9].to_u16(),
+                s5: (o[10].to_u16() << 8) | o[11].to_u16(),
+                s6: (o[12].to_u16() << 8) | o[13].to_u16(),
+                s7: (o[14].to_u16() << 8) | o[15].to_u16(),
+            })
+        },
+    }
+}
+
+priv fn trim_ascii_ows(bs: [u8]) -> [u8] {
+    let lo: u64 = 0u64
+    let hi: u64 = bs.len()
+    loop {
+        if lo >= hi || (bs[lo] != ' ' && bs[lo] != '\t') { break }
+        lo += 1
+    }
+    loop {
+        if hi <= lo || (bs[hi - 1u64] != ' ' && bs[hi - 1u64] != '\t') { break }
+        hi -= 1
+    }
+    bs[lo..hi]
+}
+
+priv fn parse_u64_bytes(bs: [u8]) -> Option<u64> {
+    if bs.len() == 0 { return .None }
+    let acc: u64 = 0u64
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        let d: u64 = (b - '0').to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 { return .None }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+priv fn parse_i64_bytes(bs: [u8]) -> Option<i64> {
+    if bs.len() == 0 { return .None }
+    let neg: bool = bs[0] == '-'
+    let start: u64 = if neg { 1u64 } else { 0u64 }
+    if start >= bs.len() { return .None }
+    let mag = parse_u64_bytes(bs[start..bs.len()])?
+    if neg {
+        if mag > 9_223_372_036_854_775_808u64 { return .None }
+        if mag == 9_223_372_036_854_775_808u64 { return .Some(std.i64.MIN) }
+        .Some(-mag.to_i64())
+    } else {
+        if mag > std.i64.MAX.to_u64() { return .None }
+        .Some(mag.to_i64())
+    }
+}
+
+priv fn ascii_eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca: u8 = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32u8 } else { a[i] }
+        let cb: u8 = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32u8 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+priv fn connection_header_has_close(val: [u8]) -> bool {
+    let pos: u64 = 0u64
+    loop {
+        if pos >= val.len() { break false }
+        let comma: u64 = for i in pos..val.len() {
+            if val[i] == ',' { break i }
+        } else {
+            val.len()
+        }
+        let tok = trim_ascii_ows(val[pos..comma])
+        if ascii_eq_ci(tok, b"close") {
+            return true
+        }
+        pos = comma + 1u64
+    }
+}
+
+/// Span-based zero-copy response header scanner operating directly on raw header bytes
+/// Inspects ONLY `Connection` header tokens in an interim `1xx` response head so sticky
+/// `Connection: close` semantics are retained without applying final-response `Content-Encoding`
+/// rejection to informational heads.
+priv fn interim_head_has_conn_close(hdr_bytes: [u8]) -> bool {
+    let pos: u64 = 0u64
+    loop {
+        if pos >= hdr_bytes.len() { break }
+        let line_end: u64 = for i in pos..hdr_bytes.len() {
+            if i + 1u64 < hdr_bytes.len() && hdr_bytes[i] == '\r' && hdr_bytes[i + 1u64] == '\n' {
+                break i
+            }
+        } else {
+            hdr_bytes.len()
+        }
+        let line: [u8] = hdr_bytes[pos..line_end]
+        pos = if line_end + 2u64 <= hdr_bytes.len() { line_end + 2u64 } else { hdr_bytes.len() }
+        if line.len() == 0 { continue }
+
+        let colon_opt: Option<u64> = for i in 0..line.len() {
+            if line[i] == ':' { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(ci) = colon_opt else { continue }
+        let name: [u8] = trim_ascii_ows(line[0..ci])
+        if ascii_eq_ci(name, b"connection") {
+            let val: [u8] = trim_ascii_ows(line[(ci + 1u64)..line.len()])
+            if connection_header_has_close(val) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// validated by `http.parse_reply_head_span`. Extracts ONLY the 3 rate-limit headers, refuses
+/// non-identity `Content-Encoding`, and tracks `Connection: close` with zero allocations on
+/// unrelated headers!
+priv fn extract_allowlisted_headers_span(
+    hdr_bytes: [u8],
+    now_ts: std.time.Timestamp,
+) -> Result<(RateLimitHeaders, bool), str> {
+    let rate = RateLimitHeaders.empty()
+    let conn_close: bool = false
+    let pos: u64 = 0u64
+    loop {
+        if pos >= hdr_bytes.len() { break }
+        let line_end: u64 = for i in pos..hdr_bytes.len() {
+            if i + 1u64 < hdr_bytes.len() && hdr_bytes[i] == '\r' && hdr_bytes[i + 1u64] == '\n' {
+                break i
+            }
+        } else {
+            hdr_bytes.len()
+        }
+        let line: [u8] = hdr_bytes[pos..line_end]
+        pos = if line_end + 2u64 <= hdr_bytes.len() { line_end + 2u64 } else { hdr_bytes.len() }
+        if line.len() == 0 { continue }
+
+        let colon_opt: Option<u64> = for i in 0..line.len() {
+            if line[i] == ':' { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(ci) = colon_opt else { continue }
+        let name: [u8] = trim_ascii_ows(line[0..ci])
+        let val: [u8] = trim_ascii_ows(line[(ci + 1u64)..line.len()])
+
+        if ascii_eq_ci(name, b"content-encoding") {
+            if val.len() > 0 && !ascii_eq_ci(val, b"identity") {
+                // Never reflect upstream header bytes into diagnostics/IPC (prevents
+                // mixed-case credential disclosure if an upstream echoes auth material in headers).
+                return .Err("unsupported Content-Encoding")
+            }
+        } else if ascii_eq_ci(name, b"connection") {
+            if connection_header_has_close(val) {
+                conn_close = true
+            }
+        } else if ascii_eq_ci(name, b"retry-after") {
+            if rate.retry_after_secs is .None {
+                match parse_u64_bytes(val) {
+                    .Some(secs) => rate.retry_after_secs = .Some(secs),
+                    .None => {
+                        if (try std.text.from_utf8_slice(val)) is .Ok(val_s) {
+                            if http.parse_date_at(val_s, now_ts) is .Some(dt) {
+                                let diff_ns: i64 = dt.ns - now_ts.ns
+                                let secs: u64 = if diff_ns <= 0i64 { 0u64 } else { (diff_ns / 1_000_000_000i64).to_u64() }
+                                rate.retry_after_secs = .Some(secs)
+                            }
+                        }
+                    },
+                }
+            }
+        } else if ascii_eq_ci(name, b"x-ratelimit-remaining") {
+            if rate.ratelimit_remaining is .None {
+                rate.ratelimit_remaining = parse_u64_bytes(val)
+            }
+        } else if ascii_eq_ci(name, b"x-ratelimit-reset") {
+            if rate.ratelimit_reset_unix is .None {
+                rate.ratelimit_reset_unix = parse_i64_bytes(val)
+            }
+        }
+    }
+    .Ok((rate, conn_close))
+}
+
+priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..=(buf.len() - 4) {
+        if buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return .Some(i + 4)
+        }
+    }
+    .None
+}
+
+/// Polls a single socket FD for readability/writability until `deadline_ms` expires using `poll(2)`.
+priv fn wait_fd_ready(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    deadline_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    bspent.runtime.os.wait_fd_poll(fd, want_write, deadline_ms)
+}
+
+/// Resolves host, applies pre-connect `ip_guard`, connects with non-blocking deadline, and verifies
+/// kernel `getpeername` post-connect `ip_guard` before returning the connected non-blocking FD.
+priv fn connect_guarded(
+    target: WireTarget,
+    deadline_ms: u64,
+) -> Result<std.os.Fd, str> needs { std.sys.Dns, std.sys.Net, std.sys.Clock, bspent.runtime.os.PosixHost } {
+    let addrs: Vec<std.sys.SocketAddr> = match try std.sys.SocketAddr.parse_ip(target.host, target.port) {
+        .Ok(sa) => [sa],
+        .Err(_) => {
+            let host_bytes: [u8] = target.host
+            if tls.looks_like_ipv4(host_bytes) {
+                return .Err("ip_guard blocked ambiguous numeric IPv4 host '${target.host}'")
+            }
+            let ips = match try std.sys.Dns.resolve(target.host) {
+                .Ok(list) => list,
+                .Err(e) => return .Err("dns resolve failed: ${e}"),
+            }
+            if ips.len() == 0 {
+                return .Err("dns returned zero addresses for ${target.host}")
+            }
+            match try std.sys.SocketAddr.from_dns(ips, target.port) {
+                .Ok(list) => list,
+                .Err(_) => return .Err("dns returned invalid IP address"),
+            }
+        },
+    }
+
+    let last_err: str = "no permitted addresses resolved"
+    for sa in addrs {
+        let ip_core = ip_from_sys(sa.ip())
+        if !bspent.core.ip_guard.addr_allowed(target.policy, bspent.core.ip_guard.SocketAddr { ip: ip_core, port: target.port }) {
+            return .Err("ip_guard blocked non-permitted resolved IP for ${target.host}")
+        }
+        let now_ms: u64 = bspent.runtime.os.now_mono_ms()
+        if now_ms >= deadline_ms {
+            return .Err("connect deadline exceeded")
+        }
+        let started = match try std.sys.Net.connect_start(sa) {
+            .Ok(st) => st,
+            .Err(e) => {
+                last_err = "connect_start failed: ${e}"
+                continue
+            },
+        }
+        let fd: std.os.Fd = match move started {
+            std.os.TcpConnectStart.Connected { fd } => move fd,
+            std.os.TcpConnectStart.InProgress { fd } => {
+                let ready: bool = wait_fd_ready(fd.borrow(), true, deadline_ms)
+                if !ready {
+                    std.sys.Net.close_quiet(move fd)
+                    last_err = "connect timed out"
+                    continue
+                }
+                match try std.sys.Net.connect_finish(fd) {
+                    .Ok(_) => move fd,
+                    .Err(e) => {
+                        std.sys.Net.close_quiet(move fd)
+                        last_err = "connect_finish failed: ${e}"
+                        continue
+                    },
+                }
+            },
+        }
+        // Mandatory post-connect kernel `getpeername` IP guard before a single TLS/HTTP byte leaves!
+        let peer_ip = match try bspent.runtime.os.peer_ip_addr(fd) {
+            .Ok(ip) => ip,
+            .Err(e) => {
+                std.sys.Net.close_quiet(move fd)
+                return .Err("post-connect getpeername failed: ${e.msg}")
+            },
+        }
+        if !bspent.core.ip_guard.addr_allowed(target.policy, bspent.core.ip_guard.SocketAddr { ip: peer_ip, port: target.port }) {
+            std.sys.Net.close_quiet(move fd)
+            return .Err("post-connect ip_guard blocked non-permitted peer IP")
+        }
+        if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { () }
+        return .Ok(move fd)
+    }
+    .Err(last_err)
+}
+
+/// Explicit stream termination classification so timeouts and transport errors can NEVER
+/// be misclassified as a clean EOF that completes an `.UntilClose` HTTP response.
+@derive(Eq, Show, Copy)
+pub enum StreamEnd {
+    More,
+    CleanEof,
+    Timeout,
+    TransportError,
+}
+
+/// Parses raw plaintext HTTP/1.1 response bytes (skipping coalesced `1xx` interim responses,
+/// enforcing `1 MiB` body cap, `64 KiB` head cap including cumulative interim headers, zero gzip,
+/// 3-header allowlist, exact consumed framing, and HTTP/1.1 keep-alive eligibility via `pkg/http`).
+priv struct ResponseDecoder {
+    pub is_head: bool,
+    pub head_offset: u64,
+    pub head_scan: u64,
+    pub interim_count: u8,
+    pub status: Option<u16>,
+    pub http_minor: u8,
+    pub conn_close: bool,
+    pub rate: RateLimitHeaders,
+    pub framing: Option<http.BodyFraming>,
+    pub body_start: u64,
+    pub chunked: http.ChunkedDecoder,
+    pub chunked_cursor: u64,
+    pub decoded_chunked: std.bytes.Bytes,
+    pub wire_consumed_end: u64,
+}
+
+priv fn ResponseDecoder.new(is_head: bool) -> ResponseDecoder {
+    ResponseDecoder {
+        is_head,
+        head_offset: 0u64,
+        head_scan: 0u64,
+        interim_count: 0u8,
+        status: .None,
+        http_minor: 0u8,
+        conn_close: false,
+        rate: RateLimitHeaders.empty(),
+        framing: .None,
+        body_start: 0u64,
+        chunked: http.ChunkedDecoder.new(),
+        chunked_cursor: 0u64,
+        decoded_chunked: std.bytes.Bytes.new(),
+        wire_consumed_end: 0u64,
+    }
+}
+
+/// Strict HTTP/1.1 keep-alive reuse check: requires final 2xx-5xx status
+/// (never `101 Switching Protocols` or `<200`), HTTP/1.1, no sticky `Connection: close` across
+/// interim or final heads, bounded framing (never `.UntilClose`), and ZERO unconsumed surplus bytes!
+priv fn ResponseDecoder.is_reusable(dec: ResponseDecoder, rx_len: u64) -> bool {
+    let .Some(st) = dec.status else { return false }
+    if st < 200u16 || st == 101u16 { return false }
+    if dec.http_minor != 1u8 || dec.conn_close { return false }
+    let .Some(fr) = dec.framing else { return false }
+    if fr is .UntilClose { return false }
+    dec.wire_consumed_end == rx_len
+}
+
+/// Incremental O(N) HTTP/1.1 response decoder using `http.parse_reply_head_span` (zero header copies).
+priv fn ResponseDecoder.step(
+    mut dec: ResponseDecoder,
+    buf: std.bytes.Bytes,
+    end: StreamEnd,
+    now_ts: std.time.Timestamp,
+) -> Option<WireOutcome> {
+    let view_b: [u8] = buf.view_of()
+    if dec.status is .None {
+        loop {
+            let slice: [u8] = view_b[dec.head_offset..view_b.len()]
+            let scan_rel: u64 = if dec.head_scan > dec.head_offset + 3u64 {
+                dec.head_scan - dec.head_offset - 3u64
+            } else {
+                0u64
+            }
+            let end_opt: Option<u64> = match find_crlfcrlf(slice[scan_rel..slice.len()]) {
+                .Some(rel_end) => .Some(scan_rel + rel_end),
+                .None => .None,
+            }
+            let .Some(hend) = end_opt else {
+                dec.head_scan = view_b.len()
+                if slice.len() > MAX_RESPONSE_HEAD_BYTES || view_b.len() > MAX_RESPONSE_HEAD_BYTES {
+                    return .Some(WireOutcome.UncertainAfterSend { reason: "response headers exceeded 64 KiB", outage: false })
+                }
+                return match end {
+                    .More => .None,
+                    .CleanEof => .Some(WireOutcome.UncertainAfterSend { reason: "EOF before response headers completed", outage: true }),
+                    .Timeout => .Some(WireOutcome.UncertainAfterSend { reason: "response read deadline exceeded before headers completed", outage: true }),
+                    .TransportError => .Some(WireOutcome.UncertainAfterSend { reason: "transport error before response headers completed", outage: true }),
+                }
+            }
+            if hend > MAX_RESPONSE_HEAD_BYTES || dec.head_offset + hend > MAX_RESPONSE_HEAD_BYTES {
+                return .Some(WireOutcome.UncertainAfterSend { reason: "response headers exceeded 64 KiB", outage: false })
+            }
+            let head = match try http.parse_reply_head_span(slice[0..hend], dec.is_head) {
+                .Ok(h) => h,
+                .Err(_) => return .Some(WireOutcome.UncertainAfterSend { reason: "malformed HTTP/1.1 response head", outage: false }),
+            }
+            if head.status >= 100u16 && head.status < 200u16 && head.status != 101u16 {
+                dec.interim_count += 1
+                if dec.interim_count > 4u8 {
+                    return .Some(WireOutcome.UncertainAfterSend { reason: "too many 1xx interim responses", outage: false })
+                }
+                // Retain sticky Connection: close signals from interim 1xx headers
+                // without applying final-response Content-Encoding rejection to informational heads.
+                if interim_head_has_conn_close(slice[head.head_start..head.head_end]) {
+                    dec.conn_close = true
+                }
+                dec.head_offset += head.body_start
+                dec.head_scan = dec.head_offset
+                continue
+            }
+            let (rate, conn_close) = match extract_allowlisted_headers_span(slice[head.head_start..head.head_end], now_ts) {
+                .Ok(pair) => pair,
+                .Err(why) => return .Some(WireOutcome.PartialResponse { status: head.status, rate: RateLimitHeaders.empty(), reason: why }),
+            }
+            dec.status = .Some(head.status)
+            dec.http_minor = head.minor
+            if conn_close { dec.conn_close = true }
+            dec.rate = rate
+            dec.framing = .Some(head.framing)
+            dec.body_start = dec.head_offset + head.body_start
+            dec.chunked_cursor = dec.body_start
+            dec.wire_consumed_end = dec.body_start
+            break
+        }
+    }
+
+    let .Some(status) = dec.status else { return .None }
+    let .Some(framing) = dec.framing else { return .None }
+    let rate: RateLimitHeaders = dec.rate
+
+    match framing {
+        .Empty => {
+            dec.wire_consumed_end = dec.body_start
+            .Some(WireOutcome.Complete(WireResponse { status, body: [], rate }))
+        },
+        .Sized { len } => {
+            if len > MAX_RESPONSE_BODY_BYTES {
+                return .Some(WireOutcome.OversizedResponse { status, rate })
+            }
+            let avail: u64 = if view_b.len() >= dec.body_start { view_b.len() - dec.body_start } else { 0u64 }
+            if avail < len {
+                return match end {
+                    .More => .None,
+                    .CleanEof => .Some(WireOutcome.PartialResponse { status, rate, reason: "truncated Content-Length body" }),
+                    .Timeout => .Some(WireOutcome.PartialResponse { status, rate, reason: "response read deadline exceeded mid-body" }),
+                    .TransportError => .Some(WireOutcome.PartialResponse { status, rate, reason: "transport error mid-body" }),
+                }
+            }
+            dec.wire_consumed_end = dec.body_start + len
+            let out: Vec<u8> = Vec.with_capacity(len)
+            for i in 0..len { out.push(view_b[dec.body_start + i]) }
+            .Some(WireOutcome.Complete(WireResponse { status, body: out, rate }))
+        },
+        .Chunked => {
+            if !dec.chunked.is_done() && view_b.len() > dec.chunked_cursor {
+                let delta: [u8] = view_b[dec.chunked_cursor..view_b.len()]
+                let feed_res: Option<WireOutcome> = try {
+                    let consumed: u64 = dec.chunked.feed_bounded(delta, mut dec.decoded_chunked, MAX_RESPONSE_BODY_BYTES)?
+                    dec.chunked_cursor += consumed
+                    dec.wire_consumed_end = dec.chunked_cursor
+                    .None
+                } catch {
+                    http.BodyTooLarge { .. } => .Some(WireOutcome.OversizedResponse { status, rate }),
+                    http.BadReply { .. } => .Some(WireOutcome.PartialResponse {
+                        status,
+                        rate,
+                        reason: "malformed chunked response body",
+                    }),
+                }
+                if feed_res is .Some(err_out) {
+                    return .Some(err_out)
+                }
+            }
+            if dec.chunked.is_done() {
+                let bview: [u8] = dec.decoded_chunked.view_of()
+                let out: Vec<u8> = Vec.with_capacity(bview.len())
+                for i in 0..bview.len() { out.push(bview[i]) }
+                .Some(WireOutcome.Complete(WireResponse { status, body: out, rate }))
+            } else {
+                match end {
+                    .More => .None,
+                    .CleanEof => .Some(WireOutcome.PartialResponse { status, rate, reason: "truncated chunked response body" }),
+                    .Timeout => .Some(WireOutcome.PartialResponse { status, rate, reason: "response read deadline exceeded during chunked body" }),
+                    .TransportError => .Some(WireOutcome.PartialResponse { status, rate, reason: "transport error during chunked body" }),
+                }
+            }
+        },
+        .UntilClose => {
+            let avail: u64 = if view_b.len() >= dec.body_start { view_b.len() - dec.body_start } else { 0u64 }
+            if avail > MAX_RESPONSE_BODY_BYTES {
+                return .Some(WireOutcome.OversizedResponse { status, rate })
+            }
+            match end {
+                .More => .None,
+                .CleanEof => {
+                    dec.wire_consumed_end = dec.body_start + avail
+                    let out: Vec<u8> = Vec.with_capacity(avail)
+                    for i in 0..avail { out.push(view_b[dec.body_start + i]) }
+                    .Some(WireOutcome.Complete(WireResponse { status, body: out, rate }))
+                },
+                .Timeout => .Some(WireOutcome.PartialResponse { status, rate, reason: "response read deadline exceeded on close-delimited body" }),
+                .TransportError => .Some(WireOutcome.PartialResponse { status, rate, reason: "transport error on close-delimited body" }),
+            }
+        },
+    }
+}
+
+/// Pure unit-testable helper exercising `ResponseDecoder` over arbitrary wire chunks and
+/// explicit terminal event (`StreamEnd`).
+pub fn decode_response_for_test(
+    chunks: [[u8]],
+    end: StreamEnd,
+    now_ts: std.time.Timestamp,
+) -> Option<WireOutcome> {
+    let rx = std.bytes.Bytes.new()
+    let dec = ResponseDecoder.new(false)
+    for i in 0..chunks.len() {
+        rx.push_bytes(chunks[i])
+        if dec.step(rx, .More, now_ts) is .Some(done) {
+            return .Some(done)
+        }
+    }
+    dec.step(rx, end, now_ts)
+}
+
+/// Pure unit-testable helper exercising `ResponseDecoder` with HTTP `HEAD` header-only framing.
+pub fn decode_head_response_for_test(
+    chunks: [[u8]],
+    end: StreamEnd,
+    now_ts: std.time.Timestamp,
+) -> Option<WireOutcome> {
+    let rx = std.bytes.Bytes.new()
+    let dec = ResponseDecoder.new(true)
+    for i in 0..chunks.len() {
+        rx.push_bytes(chunks[i])
+        if dec.step(rx, .More, now_ts) is .Some(done) {
+            return .Some(done)
+        }
+    }
+    dec.step(rx, end, now_ts)
+}
+
+/// Pure unit-testable helper verifying keep-alive reuse eligibility, including rejection of
+/// HTTP/1.0, `Connection: close`, `.UntilClose`, and surplus/pipelined trailing bytes.
+pub fn response_reusable_for_test(raw: [u8], now_ts: std.time.Timestamp) -> bool {
+    let rx = std.bytes.Bytes.with_capacity(raw.len())
+    rx.push_bytes(raw)
+    let dec = ResponseDecoder.new(false)
+    match dec.step(rx, .More, now_ts) {
+        .Some(.Complete(_)) => dec.is_reusable(rx.len()),
+        _ => false,
+    }
+}
+
+/// Vectored zero-copy plain TCP exchange (`send_vectored2` over `req_head` + `req_body`),
+/// returning the live `Fd` ONLY when `allow_reuse` is true and strict HTTP/1.1 framing holds.
+priv fn exchange_plain_vectored(
+    move fd: std.os.Fd,
+    req_head: [u8],
+    req_body: [u8],
+    deadline_ms: u64,
+    allow_reuse: bool,
+) -> (WireOutcome, Option<std.os.Fd>) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let total: u64 = req_head.len() + req_body.len()
+    let sent_total: u64 = 0u64
+    loop {
+        if sent_total >= total { break }
+        if bspent.runtime.os.now_mono_ms() >= deadline_ms {
+            std.sys.Net.close_quiet(move fd)
+            if sent_total == 0u64 {
+                return (WireOutcome.AbortedBeforeWire { reason: "write deadline exceeded before first byte", dns_or_connect_outage: true }, .None)
+            }
+            return (WireOutcome.UncertainAfterSend { reason: "write deadline exceeded mid-request", outage: true }, .None)
+        }
+        let send_res: Result<u64, std.sys.IoError> = if sent_total < req_head.len() {
+            try std.sys.Net.send_vectored2(fd, req_head[sent_total..req_head.len()], req_body)
+        } else {
+            try std.sys.Net.send_vectored2(fd, b"", req_body[(sent_total - req_head.len())..req_body.len()])
+        }
+        match send_res {
+            .Ok(n) => {
+                if n == 0u64 {
+                    std.sys.Net.close_quiet(move fd)
+                    if sent_total == 0u64 {
+                        return (WireOutcome.AbortedBeforeWire { reason: "peer closed before request write", dns_or_connect_outage: true }, .None)
+                    }
+                    return (WireOutcome.UncertainAfterSend { reason: "peer closed mid-request write", outage: true }, .None)
+                }
+                sent_total += n
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    if !wait_fd_ready(fd.borrow(), true, deadline_ms) {
+                        std.sys.Net.close_quiet(move fd)
+                        if sent_total == 0u64 {
+                            return (WireOutcome.AbortedBeforeWire { reason: "socket writable wait timed out", dns_or_connect_outage: true }, .None)
+                        }
+                        return (WireOutcome.UncertainAfterSend { reason: "socket writable wait timed out mid-request", outage: true }, .None)
+                    }
+                    continue
+                }
+                std.sys.Net.close_quiet(move fd)
+                if sent_total == 0u64 {
+                    return (WireOutcome.AbortedBeforeWire { reason: "socket send failed before first byte", dns_or_connect_outage: true }, .None)
+                }
+                return (WireOutcome.UncertainAfterSend { reason: "socket send failed mid-request", outage: true }, .None)
+            },
+        }
+    }
+
+    // Read phase: bytes already entered the kernel socket -> any loss is UncertainAfterSend / PartialResponse!
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let now_ts = std.sys.Clock.wall()
+    let decoder = ResponseDecoder.new(starts_with_head_method(req_head))
+    loop {
+        if decoder.step(rx, .More, now_ts) is .Some(done) {
+            if allow_reuse && (done is .Complete(_)) && decoder.is_reusable(rx.len()) {
+                return (done, .Some(move fd))
+            }
+            std.sys.Net.close_quiet(move fd)
+            return (done, .None)
+        }
+        if bspent.runtime.os.now_mono_ms() >= deadline_ms {
+            std.sys.Net.close_quiet(move fd)
+            return (decoder.step(rx, .Timeout, now_ts) ?? WireOutcome.UncertainAfterSend {
+                reason: "response read deadline exceeded",
+                outage: true,
+            }, .None)
+        }
+        match try std.sys.Net.recv_upto(fd, mut rx, 16_384) {
+            .Ok(0) => {
+                std.sys.Net.close_quiet(move fd)
+                return (decoder.step(rx, .CleanEof, now_ts) ?? WireOutcome.UncertainAfterSend {
+                    reason: "peer closed before complete response",
+                    outage: true,
+                }, .None)
+            },
+            .Ok(_) => {
+                if rx.len() > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEAD_BYTES + 65_536 {
+                    let dec = decoder.step(rx, .More, now_ts)
+                    std.sys.Net.close_quiet(move fd)
+                    return (dec ?? WireOutcome.UncertainAfterSend {
+                        reason: "response stream exceeded hard wire cap",
+                        outage: false,
+                    }, .None)
+                }
+            },
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    let _ = wait_fd_ready(fd.borrow(), false, deadline_ms)
+                    continue
+                }
+                std.sys.Net.close_quiet(move fd)
+                return (decoder.step(rx, .TransportError, now_ts) ?? WireOutcome.UncertainAfterSend {
+                    reason: "socket read error after request send",
+                    outage: true,
+                }, .None)
+            },
+        }
+    }
+}
+
+priv fn handshake_tls(
+    move fd: std.os.Fd,
+    host: str,
+    roots: std.sync.Shared<tls.TrustStore>,
+    deadline_ms: u64,
+) -> Result<tls.io.Stream, WireOutcome> needs { std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Random } {
+    let sni = match try tls.ServerName.parse(host) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(WireOutcome.AbortedBeforeWire { reason: "invalid TLS server name", dns_or_connect_outage: false })
+        },
+    }
+    let rand_vec = match try std.sys.Random.bytes(32) {
+        .Ok(v) => v,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move fd)
+            return .Err(WireOutcome.AbortedBeforeWire { reason: "TLS entropy unavailable", dns_or_connect_outage: false })
+        },
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0..32 { seed[i] = rand_vec[i] }
+
+    let client = tls.Client.from_shared(move sni, roots.share(), ["http/1.1"], [])
+    let now_ts = std.sys.Clock.wall()
+    let now_ms = bspent.runtime.os.now_mono_ms()
+    let rem_ms: u64 = if deadline_ms > now_ms { deadline_ms - now_ms } else { 1 }
+    let hs = tls.io.Handshake.from_client(client, move fd, seed, now_ts, now_ms, rem_ms)
+    tls.Client.close(move client)
+
+    // TLS 1.3 handshake via `pkg/tls/io` (before any HTTP byte is sent -> failure is AbortedBeforeWire!)
+    loop (cur: tls.io.Handshake = move hs) {
+        let cur_ms = bspent.runtime.os.now_mono_ms()
+        match try tls.io.Handshake.drive(move cur, cur_ms) {
+            .Ok(tls.io.Drive.Open { stream }) => break .Ok(move stream),
+            .Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                let want_w: bool = next_hs.wants_write()
+                let ok: bool = wait_fd_ready(next_hs.borrow_fd(), want_w, deadline_ms)
+                if !ok {
+                    tls.io.Handshake.close(move next_hs)
+                    break .Err(WireOutcome.AbortedBeforeWire { reason: "TLS 1.3 handshake timed out", dns_or_connect_outage: true })
+                }
+                continue(move next_hs)
+            },
+            .Err(_) => break .Err(WireOutcome.AbortedBeforeWire { reason: "TLS 1.3 handshake failed", dns_or_connect_outage: true }),
+        }
+    }
+}
+
+/// Coalesced zero-copy TLS 1.3 exchange (`tls.io.Stream.write_pair` over `req_head` + `req_body`),
+/// preserving the `write_entered` first-byte invariant and returning the live `Stream` ONLY when
+/// `allow_reuse` is true and every TLS + HTTP/1.1 reuse predicate passes!
+priv fn exchange_tls_vectored(
+    move stream: tls.io.Stream,
+    req_head: [u8],
+    req_body: [u8],
+    deadline_ms: u64,
+    allow_reuse: bool,
+) -> (WireOutcome, Option<tls.io.Stream>) needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    // CRITICAL INVARIANT: `tls.io.Stream.write_pair` seals and drains ciphertext internally, and
+    // on mid-drain error `fail_stream()` calls `clear_wire()` before returning `.Failed`. Once
+    // application bytes are submitted (`write_entered`), ANY transport failure, EOF, timeout, or
+    // flush failure MUST classify as `UncertainAfterSend`, NEVER `AbortedBeforeWire`!
+    let sealed_all: bool = false
+    let write_entered: bool = false
+    let after_write: Result<tls.io.Stream, WireOutcome> = loop (s: tls.io.Stream = move stream) {
+        if sealed_all && !s.wants_write() {
+            break .Ok(move s)
+        }
+        if bspent.runtime.os.now_mono_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            if !write_entered {
+                break .Err(WireOutcome.AbortedBeforeWire { reason: "TLS write deadline before application submission", dns_or_connect_outage: true })
+            }
+            break .Err(WireOutcome.UncertainAfterSend { reason: "TLS write deadline after application submission", outage: true })
+        }
+        if !sealed_all {
+            write_entered = true
+            let (s2, flow) = tls.io.Stream.write_pair(move s, req_head, req_body)
+            match flow {
+                .Moved { .. } => {
+                    sealed_all = true
+                    continue(move s2)
+                },
+                .Blocked => {
+                    let ok = wait_fd_ready(s2.borrow_fd(), true, deadline_ms)
+                    if !ok {
+                        tls.io.Stream.close(move s2)
+                        break .Err(WireOutcome.UncertainAfterSend { reason: "TLS writable wait timed out after application submission", outage: true })
+                    }
+                    continue(move s2)
+                },
+                .Ended | .Failed { .. } => {
+                    tls.io.Stream.close(move s2)
+                    break .Err(WireOutcome.UncertainAfterSend { reason: "TLS write_pair failed after application submission", outage: true })
+                },
+            }
+        } else {
+            match s.flush() {
+                .Done => break .Ok(move s),
+                .Pending => {
+                    let ok = wait_fd_ready(s.borrow_fd(), true, deadline_ms)
+                    if !ok {
+                        tls.io.Stream.close(move s)
+                        break .Err(WireOutcome.UncertainAfterSend { reason: "TLS flush timed out after request seal", outage: true })
+                    }
+                    continue(move s)
+                },
+                .Failed { .. } => {
+                    tls.io.Stream.close(move s)
+                    break .Err(WireOutcome.UncertainAfterSend { reason: "TLS flush failed after request seal", outage: true })
+                },
+            }
+        }
+    }
+    let read_stream: tls.io.Stream = match move after_write {
+        .Ok(s) => move s,
+        .Err(out) => return (out, .None),
+    }
+
+    // Read phase over `tls.io.Stream` (`Flow.Ended` = clean TLS close_notify; `Flow.Failed` = truncated/alert!)
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let resp_now = std.sys.Clock.wall()
+    let decoder = ResponseDecoder.new(starts_with_head_method(req_head))
+    loop (s: tls.io.Stream = move read_stream) {
+        if decoder.step(rx, .More, resp_now) is .Some(done) {
+            let can_keep: bool = allow_reuse
+                && (done is .Complete(_))
+                && decoder.is_reusable(rx.len())
+                && s.is_alive()
+                && !s.peer_closed()
+                && !s.wants_write()
+                && s.pending_write() == 0u64
+                && s.buffered_read() == 0u64
+            if can_keep {
+                return (done, .Some(move s))
+            }
+            tls.io.Stream.close(move s)
+            return (done, .None)
+        }
+        if bspent.runtime.os.now_mono_ms() >= deadline_ms {
+            tls.io.Stream.close(move s)
+            return (decoder.step(rx, .Timeout, resp_now) ?? WireOutcome.UncertainAfterSend {
+                reason: "TLS response read deadline exceeded",
+                outage: true,
+            }, .None)
+        }
+        let (s2, flow) = tls.io.Stream.read(move s, mut rx)
+        match flow {
+            .Moved { .. } => {
+                if rx.len() > MAX_RESPONSE_BODY_BYTES + MAX_RESPONSE_HEAD_BYTES + 65_536 {
+                    let dec = decoder.step(rx, .More, resp_now)
+                    tls.io.Stream.close(move s2)
+                    return (dec ?? WireOutcome.UncertainAfterSend { reason: "TLS response exceeded hard wire cap", outage: false }, .None)
+                }
+                continue(move s2)
+            },
+            .Blocked => {
+                let want_w: bool = s2.wants_write()
+                let _ = wait_fd_ready(s2.borrow_fd(), want_w, deadline_ms)
+                continue(move s2)
+            },
+            .Ended => {
+                tls.io.Stream.close(move s2)
+                return (decoder.step(rx, .CleanEof, resp_now) ?? WireOutcome.UncertainAfterSend {
+                    reason: "TLS peer closed cleanly before complete HTTP reply",
+                    outage: true,
+                }, .None)
+            },
+            .Failed { .. } => {
+                tls.io.Stream.close(move s2)
+                return (decoder.step(rx, .TransportError, resp_now) ?? WireOutcome.UncertainAfterSend {
+                    reason: "TLS stream failed or truncated without close_notify",
+                    outage: true,
+                }, .None)
+            },
+        }
+    }
+}
+
+/// Private single-shot transport executor (`Connection: close`, never touches keep-alive pool).
+priv fn execute_http_exchange_oneshot(
+    target: WireTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    req_head: [u8],
+    req_body: [u8],
+) -> WireOutcome needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
+    let deadline_ms: u64 = bspent.runtime.os.now_mono_ms() + target.timeout_ms
+    let fd: std.os.Fd = match connect_guarded(target, deadline_ms) {
+        .Ok(f) => move f,
+        .Err(why) => return WireOutcome.AbortedBeforeWire {
+            reason: why,
+            dns_or_connect_outage: !why.contains("ip_guard"),
+        },
+    }
+    if target.use_tls {
+        let stream = match handshake_tls(move fd, target.host, roots, deadline_ms) {
+            .Ok(s) => move s,
+            .Err(out) => return out,
+        }
+        let (out, leftover) = exchange_tls_vectored(move stream, req_head, req_body, deadline_ms, false)
+        match move leftover {
+            .Some(ls) => tls.io.Stream.close(move ls),
+            .None => (),
+        }
+        out
+    } else {
+        let (out, leftover) = exchange_plain_vectored(move fd, req_head, req_body, deadline_ms, false)
+        match move leftover {
+            .Some(lf) => std.sys.Net.close_quiet(move lf),
+            .None => (),
+        }
+        out
+    }
+}
+
+priv fn starts_with_head_method(req_head: [u8]) -> bool {
+    req_head.len() >= 5 && req_head[0] == 'H' && req_head[1] == 'E' && req_head[2] == 'A' && req_head[3] == 'D' && req_head[4] == ' '
+}
+
+priv fn starts_with_read_method(req_head: [u8]) -> bool {
+    if req_head.len() >= 4 && req_head[0] == 'G' && req_head[1] == 'E' && req_head[2] == 'T' && req_head[3] == ' ' {
+        return true
+    }
+    starts_with_head_method(req_head)
+}
+
+/// Executes one single-shot read-only (`GET` / `HEAD`) HTTP/1.1 exchange (non-`safe_read` reads,
+/// identity probes, and positive lookups). Refuses non-read methods so mutations can ONLY cross
+/// the wire via `dispatch_mutation_with_ticket`.
+pub fn execute_read_exchange(
+    target: WireTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    req_head: [u8],
+) -> WireOutcome needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
+    if !starts_with_read_method(req_head) {
+        return WireOutcome.AbortedBeforeWire {
+            reason: "execute_read_exchange permits only GET/HEAD requests",
+            dns_or_connect_outage: false,
+        }
+    }
+    execute_http_exchange_oneshot(target, roots, req_head, b"")
+}
+
+/// Executes one `safe_read` HTTP/1.1 exchange with optional bounded (<=2) keep-alive pooling.
+/// Strictly refuses non-read methods, performs ZERO automatic retries on transport failure, keys
+/// reuse by full destination + `binding_epoch`, and returns a connection ONLY on unambiguous
+/// HTTP/1.1 framing with zero surplus bytes.
+pub fn execute_safe_read_pooled(
+    target: WireTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    pool: std.sync.Shared<std.sync.Mutex<SafeReadPool>>,
+    binding_epoch: u64,
+    req_head: [u8],
+) -> WireOutcome needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
+    if !starts_with_read_method(req_head) {
+        return WireOutcome.AbortedBeforeWire {
+            reason: "execute_safe_read_pooled permits only GET/HEAD requests",
+            dns_or_connect_outage: false,
+        }
+    }
+    let key = pool_key_for(target, binding_epoch)
+    let now_ms: u64 = bspent.runtime.os.now_mono_ms()
+    let deadline_ms: u64 = now_ms + target.timeout_ms
+    let borrowed: Option<PooledConn> = std.sync.Shared.with_mutex(pool) { mut p =>
+        p.checkout(key.clone(), now_ms)
+    }
+
+    let conn: PooledConn = match move borrowed {
+        .Some(c) => move c,
+        .None => {
+            let fd: std.os.Fd = match connect_guarded(target, deadline_ms) {
+                .Ok(f) => move f,
+                .Err(why) => return WireOutcome.AbortedBeforeWire {
+                    reason: why,
+                    dns_or_connect_outage: !why.contains("ip_guard"),
+                },
+            }
+            if target.use_tls {
+                match handshake_tls(move fd, target.host, roots, deadline_ms) {
+                    .Ok(s) => PooledConn.Tls(move s),
+                    .Err(out) => return out,
+                }
+            } else {
+                PooledConn.Plain(move fd)
+            }
+        },
+    }
+
+    let (outcome, reusable): (WireOutcome, Option<PooledConn>) = match move conn {
+        .Plain(fd) => {
+            let (out, kept) = exchange_plain_vectored(move fd, req_head, b"", deadline_ms, true)
+            let pc: Option<PooledConn> = match move kept {
+                .Some(f) => .Some(PooledConn.Plain(move f)),
+                .None => .None,
+            }
+            (out, move pc)
+        },
+        .Tls(stream) => {
+            let (out, kept) = exchange_tls_vectored(move stream, req_head, b"", deadline_ms, true)
+            let pc: Option<PooledConn> = match move kept {
+                .Some(s) => .Some(PooledConn.Tls(move s)),
+                .None => .None,
+            }
+            (out, move pc)
+        },
+    }
+
+    match move reusable {
+        .Some(ret_conn) => {
+            let done_ms: u64 = bspent.runtime.os.now_mono_ms()
+            std.sync.Shared.with_mutex(pool) { mut p =>
+                p.checkin(key, move ret_conn, done_ms)
+            }
+        },
+        .None => (),
+    }
+    outcome
+}
+
+/// Consumes a linear `WriteTicket` (minted ONLY after durable SQLite + witness fsync) to dispatch
+/// exactly one physical single-shot HTTP/1.1 mutation using vectored zero-copy writes and
+/// returning a linear `DispatchedLease` whose `wire_sent` bit reflects whether any byte entered
+/// the wire. Mutations NEVER use the keep-alive pool.
+pub fn dispatch_mutation_with_ticket(
+    move ticket: bspent.core.work.WriteTicket,
+    target: WireTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+    req_head: [u8],
+    req_body: [u8],
+) -> (WireOutcome, bspent.core.work.DispatchedLease) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
+    let outcome = execute_http_exchange_oneshot(target, roots, req_head, req_body)
+    let lease = bspent.core.work.WriteTicket.dispatch_wire(move ticket)
+    (outcome, move lease)
+}

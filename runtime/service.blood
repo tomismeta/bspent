@@ -1,0 +1,72 @@
+namespace bspent.runtime.service
+
+pub const DEFAULT_SYSTEMD_WITNESS_DIR: str = "/var/lib/bspent/.bspent-targets"
+
+@derive(Eq, Show)
+pub struct ServiceError {
+    pub msg: str,
+}
+
+priv fn validate_systemd_path(p: str, is_executable: bool) fails { ServiceError } {
+    let bs: [u8] = p
+    if bs.len() == 0 || bs[0] != '/' {
+        fail ServiceError { msg: "systemd service path must be absolute" }
+    }
+    for i in 0..bs.len() {
+        let b: u8 = bs[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            fail ServiceError { msg: "systemd service path contains invalid control characters" }
+        }
+        if is_executable && (b == '\'' || b == '"' || b == '\\') {
+            fail ServiceError { msg: "systemd executable path cannot contain quotes or backslashes" }
+        }
+    }
+}
+
+priv fn quote_systemd_exec(p: str) -> str fails { ServiceError } {
+    validate_systemd_path(p, true)?
+    let escaped: str = p.replace("%", "%%")
+    "\":${escaped}\""
+}
+
+priv fn quote_systemd_arg(p: str) -> str fails { ServiceError } {
+    validate_systemd_path(p, false)?
+    let e1: str = p.replace("\\", "\\\\")
+    let e2: str = e1.replace("\"", "\\\"")
+    let e3: str = e2.replace("%", "%%")
+    "\"${e3}\""
+}
+
+priv fn systemd_service_core(bin: str, root: str) -> str {
+    "Type=notify\nNotifyAccess=main\nExecStart=${bin} --root ${root} run\nRestart=on-failure\nRestartSec=5s\nKillSignal=SIGTERM\nTimeoutStopSec=35s\nUMask=0077\nLimitCORE=0\nNoNewPrivileges=yes\n"
+}
+
+pub fn render_systemd_unit(binary_path: str, canonical_root: str, anchor_dir: str) -> str fails { ServiceError } {
+    let bin: str = quote_systemd_exec(binary_path)?
+    let root: str = quote_systemd_arg(canonical_root)?
+    let anchor: str = quote_systemd_arg(anchor_dir)?
+    let core: str = systemd_service_core(bin, root)
+    "[Unit]\nDescription=bspent target authority\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\n# Requires systemd >= 242.\nUser=bspent\nGroup=bspent-ops\nSupplementaryGroups=bspent-clients\n${core}CapabilityBoundingSet=\nAmbientCapabilities=\nPrivateTmp=yes\nPrivateDevices=yes\nProtectSystem=strict\nProtectHome=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectKernelLogs=yes\nProtectControlGroups=yes\nRestrictSUIDSGID=yes\nRestrictRealtime=yes\nLockPersonality=yes\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n# Ensure User=bspent has a persistent passwd home directory matching this ReadWritePaths witness directory:\nReadWritePaths=${root} ${anchor}\n# Optional encrypted credential delivery (pair with [target.auth] systemd_credential):\n# LoadCredentialEncrypted=target-token:/etc/credstore.encrypted/bspent-target\n\n[Install]\nWantedBy=multi-user.target\n"
+}
+
+pub fn render_systemd_user_unit(binary_path: str, canonical_root: str) -> str fails { ServiceError } {
+    let bin: str = quote_systemd_exec(binary_path)?
+    let root: str = quote_systemd_arg(canonical_root)?
+    let core: str = systemd_service_core(bin, root)
+    "[Unit]\nDescription=bspent target authority\n\n[Service]\n# Single-UID user service: enforces the duplicate-write fence only; does not isolate credentials or admin.sock from same-UID processes.\n# Requires systemd >= 242. For persistence across logout, enable user lingering (`loginctl enable-linger`) if required.\n${core}\n[Install]\nWantedBy=default.target\n"
+}
+
+priv fn xml_escape(s: str) -> str {
+    let s1: str = s.replace("&", "&amp;")
+    let s2: str = s1.replace("<", "&lt;")
+    let s3: str = s2.replace(">", "&gt;")
+    let s4: str = s3.replace("\"", "&quot;")
+    s4.replace("'", "&apos;")
+}
+
+pub fn render_launchd_plist(label: str, binary_path: str, canonical_root: str) -> str {
+    let bin: str = xml_escape(binary_path)
+    let root: str = xml_escape(canonical_root)
+    let lbl: str = xml_escape(label)
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<!-- Install under /Library/LaunchDaemons/ with UserName=_bspent and GroupName=bspent-ops for multi-UID custody. -->\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  <string>${lbl}</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>${bin}</string>\n    <string>--root</string>\n    <string>${root}</string>\n    <string>run</string>\n  </array>\n  <key>Umask</key>\n  <integer>63</integer>\n  <key>SoftResourceLimits</key>\n  <dict>\n    <key>Core</key>\n    <integer>0</integer>\n  </dict>\n  <key>HardResourceLimits</key>\n  <dict>\n    <key>Core</key>\n    <integer>0</integer>\n  </dict>\n  <key>KeepAlive</key>\n  <true/>\n  <key>RunAtLoad</key>\n  <true/>\n  <key>ExitTimeOut</key>\n  <integer>35</integer>\n</dict>\n</plist>\n"
+}

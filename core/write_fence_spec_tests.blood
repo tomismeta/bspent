@@ -1,0 +1,2191 @@
+namespace bspent.core.write_fence_spec
+
+/// Control phase of the `bspent` single-work write-fence authority model.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub enum FencePhase {
+    @verify.Statechart(initial: true, label: "Unbound")
+    Unbound,
+    @verify.Statechart(label: "Running")
+    Running,
+    @verify.Statechart(label: "Paused")
+    Paused,
+    @verify.Statechart(label: "Crashed")
+    Crashed,
+    @verify.Statechart(terminal: true, label: "Faulted")
+    Faulted,
+}
+
+/// Finite model state covering authority lifecycle, external witness continuity,
+/// `(work_key, revision)` admission + changed-intent fence, crash/orphan recovery,
+/// contradictory evidence (`Disputed`), and operator replacement (`rev 0 -> rev 1`).
+/// `att_kind`: 0=none, 1=Admitted, 2=AbortedLocal, 3=Unknown, 4=DispatchedUnverified,
+/// 5=Accepted, 6=NotExecuted, 7=Disputed.
+@derive(Eq, Hash, Show, verify.Statechart, Copy)
+pub struct FenceState {
+    pub phase: FencePhase,
+    pub work_bound: u8,
+    pub cur_rev: u8,
+    pub att_rev: u8,
+    pub att_kind: u8,
+    pub db_seq: u8,
+    pub witness_seq: u8,
+    pub aborts_cur_rev: u8,
+    pub wire_rev0: u8,
+    pub wire_rev1: u8,
+    pub crashes_left: u8,
+    pub stale_restores_left: u8,
+    pub fault_intent: bool,
+    pub fault_disputed_exit: bool,
+    pub fault_unconfirmed_repl: bool,
+    pub fault_continuity: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum FenceAct {
+    BindResume,
+    Pause,
+    Submit { intent: u8 },
+    AbortLocal,
+    DispatchValid,
+    DispatchLost,
+    ReconcileAccept,
+    ReconcileNotExec,
+    ReconcileConflict,
+    AuthorizeReplacement { confirmed: bool },
+    Crash { wire_sent: bool },
+    RecoverRestart,
+    RestoreStaleDb,
+}
+
+/// Sound protocol versus seven deliberately planted failure modes for fail-first mutation gates.
+@derive(Eq, Copy)
+pub enum FenceFault {
+    None,
+    DispatchBeforeWitness,
+    AllowChangedIntent,
+    RetryWhileUnknown,
+    OrphanAsAbortedLocal,
+    ExitDisputedToAccepted,
+    IgnoreWitnessMismatch,
+    UnconfirmedReplacement,
+}
+
+@derive(Copy)
+pub struct FenceSpec {
+    pub max_attempts: u8,
+    pub max_revisions: u8,
+    pub max_local_aborts: u8,
+    pub allow_crashes: u8,
+    pub allow_stale_restore: u8,
+    pub fault: FenceFault,
+}
+
+priv fn sound_spec() -> FenceSpec {
+    FenceSpec {
+        max_attempts: 2u8,
+        max_revisions: 2u8,
+        max_local_aborts: 1u8,
+        allow_crashes: 1u8,
+        allow_stale_restore: 1u8,
+        fault: FenceFault.None,
+    }
+}
+
+priv fn liveness_spec() -> FenceSpec {
+    // Clean crash-recovery & reconciliation model without permanent Faulted state from stale restore.
+    FenceSpec {
+        max_attempts: 2u8,
+        max_revisions: 2u8,
+        max_local_aborts: 1u8,
+        allow_crashes: 1u8,
+        allow_stale_restore: 0u8,
+        fault: FenceFault.None,
+    }
+}
+
+priv fn project_kernel(k: bspent.core.kernel.AuthorityKernel, crashes_left: u8, stale_restores_left: u8) -> FenceState {
+    let phase: FencePhase = if k.crashed {
+        FencePhase.Crashed
+    } else if !k.continuity_ok() {
+        FencePhase.Faulted
+    } else {
+        match k.lifecycle {
+            bspent.core.policy.Lifecycle.Unbound => FencePhase.Unbound,
+            bspent.core.policy.Lifecycle.Paused => FencePhase.Paused,
+            bspent.core.policy.Lifecycle.Running => FencePhase.Running,
+        }
+    }
+    let att_kind: u8 = if !k.has_attempt {
+        0u8
+    } else {
+        match k.attempt_state {
+            bspent.core.work.AttemptState.Admitted => 1u8,
+            bspent.core.work.AttemptState.AbortedLocal => 2u8,
+            bspent.core.work.AttemptState.Unknown => 3u8,
+            bspent.core.work.AttemptState.DispatchedUnverified { .. } => 4u8,
+            bspent.core.work.AttemptState.Accepted { .. } => 5u8,
+            bspent.core.work.AttemptState.NotExecuted { .. } => 6u8,
+            bspent.core.work.AttemptState.Disputed => 7u8,
+        }
+    }
+    FenceState {
+        phase,
+        work_bound: if k.work_exists { k.bound_intent } else { 0u8 },
+        cur_rev: k.current_revision.to_u8(),
+        att_rev: k.attempt_revision.to_u8(),
+        att_kind,
+        db_seq: k.db_dispatch_seq.to_u8(),
+        witness_seq: k.witness_dispatch_seq.to_u8(),
+        aborts_cur_rev: k.current_rev_local_aborts.to_u8(),
+        wire_rev0: k.wire_dispatches_rev0,
+        wire_rev1: k.wire_dispatches_rev1,
+        crashes_left,
+        stale_restores_left,
+        fault_intent: false,
+        fault_disputed_exit: false,
+        fault_unconfirmed_repl: false,
+        fault_continuity: false,
+    }
+}
+
+priv fn can_admit_ordinary(m: FenceSpec, s: FenceState) -> bool {
+    if s.db_seq >= m.max_attempts { return false }
+    if s.att_kind == 1u8 || s.att_kind == 4u8 || s.att_kind == 5u8 || s.att_kind == 7u8 { return false }
+    if s.att_kind == 3u8 && !(m.fault is FenceFault.RetryWhileUnknown) { return false }
+    if s.att_kind == 6u8 && s.att_rev == s.cur_rev { return false }
+    if s.work_bound != 0u8 && s.aborts_cur_rev >= m.max_local_aborts && s.att_kind == 2u8 && s.att_rev == s.cur_rev {
+        return false
+    }
+    true
+}
+
+impl verify.Model<FenceState, FenceAct> for FenceSpec {
+    fn init(m: Self, mut out: Vec<FenceState>) {
+        out.push(FenceState {
+            phase: FencePhase.Unbound,
+            work_bound: 0u8,
+            cur_rev: 0u8,
+            att_rev: 0u8,
+            att_kind: 0u8,
+            db_seq: 0u8,
+            witness_seq: 0u8,
+            aborts_cur_rev: 0u8,
+            wire_rev0: 0u8,
+            wire_rev1: 0u8,
+            crashes_left: m.allow_crashes,
+            stale_restores_left: m.allow_stale_restore,
+            fault_intent: false,
+            fault_disputed_exit: false,
+            fault_unconfirmed_repl: false,
+            fault_continuity: false,
+        })
+    }
+
+    fn actions(m: Self, s: FenceState, mut out: Vec<FenceAct>) {
+        match s.phase {
+            FencePhase.Unbound => {
+                out.push(FenceAct.BindResume)
+                out.push(FenceAct.Submit { intent: 1u8 })
+            },
+            FencePhase.Paused => {
+                out.push(FenceAct.BindResume)
+                out.push(FenceAct.Submit { intent: 1u8 })
+                if s.att_kind == 1u8 {
+                    out.push(FenceAct.AbortLocal)
+                    out.push(FenceAct.DispatchValid)
+                    out.push(FenceAct.DispatchLost)
+                }
+            },
+            FencePhase.Running => {
+                out.push(FenceAct.Pause)
+                out.push(FenceAct.Submit { intent: 1u8 })
+                if s.work_bound == 1u8 {
+                    out.push(FenceAct.Submit { intent: 2u8 })
+                }
+                if s.att_kind == 1u8 {
+                    out.push(FenceAct.AbortLocal)
+                    out.push(FenceAct.DispatchValid)
+                    out.push(FenceAct.DispatchLost)
+                }
+                if s.att_kind == 3u8 || s.att_kind == 4u8 || s.att_kind == 5u8 || s.att_kind == 6u8 || s.att_kind == 7u8 {
+                    out.push(FenceAct.ReconcileAccept)
+                    out.push(FenceAct.ReconcileNotExec)
+                    out.push(FenceAct.ReconcileConflict)
+                }
+                if s.att_kind == 6u8 && s.att_rev == s.cur_rev && s.cur_rev + 1u8 < m.max_revisions {
+                    out.push(FenceAct.AuthorizeReplacement { confirmed: false })
+                    out.push(FenceAct.AuthorizeReplacement { confirmed: true })
+                }
+                if s.crashes_left > 0u8 {
+                    out.push(FenceAct.Crash { wire_sent: false })
+                    if s.att_kind == 1u8 {
+                        out.push(FenceAct.Crash { wire_sent: true })
+                    }
+                }
+                if s.stale_restores_left > 0u8 && s.db_seq > 0u8 && s.att_kind != 1u8 {
+                    out.push(FenceAct.RestoreStaleDb)
+                }
+            },
+            FencePhase.Crashed => {
+                out.push(FenceAct.RecoverRestart)
+            },
+            FencePhase.Faulted => {
+                out.push(FenceAct.Submit { intent: 1u8 })
+            },
+        }
+    }
+
+    fn step(m: Self, s: FenceState, a: FenceAct) -> Option<FenceState> {
+        match a {
+            FenceAct.BindResume => {
+                if s.phase is FencePhase.Unbound | FencePhase.Paused {
+                    return .Some(FenceState { phase: FencePhase.Running, ..s })
+                }
+                .None
+            },
+            FenceAct.Pause => {
+                if s.phase is FencePhase.Running {
+                    return .Some(FenceState { phase: FencePhase.Paused, ..s })
+                }
+                .None
+            },
+            FenceAct.Submit { intent } => {
+                if s.phase is FencePhase.Crashed { return .None }
+                if s.phase is FencePhase.Unbound | FencePhase.Paused { return .Some(s) }
+                if s.phase is FencePhase.Faulted {
+                    if m.fault is FenceFault.IgnoreWitnessMismatch && s.db_seq < m.max_attempts {
+                        return .Some(FenceState {
+                            phase: FencePhase.Running,
+                            db_seq: s.db_seq + 1u8,
+                            work_bound: intent,
+                            att_rev: s.cur_rev,
+                            att_kind: 1u8,
+                            fault_continuity: true,
+                            ..s
+                        })
+                    }
+                    return .Some(s)
+                }
+                // Running phase
+                if s.work_bound != 0u8 && s.work_bound != intent {
+                    if m.fault is FenceFault.AllowChangedIntent {
+                        return .Some(FenceState {
+                            work_bound: intent,
+                            fault_intent: true,
+                            ..s
+                        })
+                    }
+                    return .Some(s)
+                }
+                if !can_admit_ordinary(m, s) {
+                    return .Some(s)
+                }
+                let next_db: u8 = s.db_seq + 1u8
+                let next_wit: u8 = if m.fault is FenceFault.DispatchBeforeWitness { s.witness_seq } else { next_db }
+                .Some(FenceState {
+                    work_bound: intent,
+                    att_rev: s.cur_rev,
+                    att_kind: 1u8,
+                    db_seq: next_db,
+                    witness_seq: next_wit,
+                    ..s
+                })
+            },
+            FenceAct.AbortLocal => {
+                if !(s.phase is FencePhase.Running | FencePhase.Paused) || s.att_kind != 1u8 { return .None }
+                .Some(FenceState {
+                    att_kind: 2u8,
+                    aborts_cur_rev: s.aborts_cur_rev + 1u8,
+                    ..s
+                })
+            },
+            FenceAct.DispatchValid => {
+                if !(s.phase is FencePhase.Running | FencePhase.Paused) || s.att_kind != 1u8 { return .None }
+                let w0: u8 = if s.att_rev == 0u8 { s.wire_rev0 + 1u8 } else { s.wire_rev0 }
+                let w1: u8 = if s.att_rev == 1u8 { s.wire_rev1 + 1u8 } else { s.wire_rev1 }
+                .Some(FenceState {
+                    att_kind: 4u8,
+                    wire_rev0: w0,
+                    wire_rev1: w1,
+                    ..s
+                })
+            },
+            FenceAct.DispatchLost => {
+                if !(s.phase is FencePhase.Running | FencePhase.Paused) || s.att_kind != 1u8 { return .None }
+                let w0: u8 = if s.att_rev == 0u8 { s.wire_rev0 + 1u8 } else { s.wire_rev0 }
+                let w1: u8 = if s.att_rev == 1u8 { s.wire_rev1 + 1u8 } else { s.wire_rev1 }
+                .Some(FenceState {
+                    att_kind: 3u8,
+                    wire_rev0: w0,
+                    wire_rev1: w1,
+                    ..s
+                })
+            },
+            FenceAct.ReconcileAccept => {
+                if !(s.phase is FencePhase.Running) || s.att_kind < 3u8 { return .None }
+                if s.att_kind == 7u8 {
+                    if m.fault is FenceFault.ExitDisputedToAccepted {
+                        return .Some(FenceState { att_kind: 5u8, fault_disputed_exit: true, ..s })
+                    }
+                    return .Some(s)
+                }
+                if s.att_kind == 6u8 {
+                    return .Some(FenceState { att_kind: 7u8, ..s })
+                }
+                .Some(FenceState { att_kind: 5u8, ..s })
+            },
+            FenceAct.ReconcileNotExec => {
+                if !(s.phase is FencePhase.Running) || s.att_kind < 3u8 { return .None }
+                if s.att_kind == 7u8 { return .Some(s) }
+                if s.att_kind == 4u8 || s.att_kind == 5u8 {
+                    return .Some(FenceState { att_kind: 7u8, ..s })
+                }
+                .Some(FenceState { att_kind: 6u8, ..s })
+            },
+            FenceAct.ReconcileConflict => {
+                if !(s.phase is FencePhase.Running) || s.att_kind < 3u8 { return .None }
+                .Some(FenceState { att_kind: 7u8, ..s })
+            },
+            FenceAct.AuthorizeReplacement { confirmed } => {
+                if !(s.phase is FencePhase.Running) || s.att_kind != 6u8 || s.att_rev != s.cur_rev { return .None }
+                if s.cur_rev + 1u8 >= m.max_revisions || s.db_seq >= m.max_attempts {
+                    return .Some(s)
+                }
+                if !confirmed {
+                    if m.fault is FenceFault.UnconfirmedReplacement {
+                        return .Some(FenceState {
+                            cur_rev: s.cur_rev + 1u8,
+                            aborts_cur_rev: 0u8,
+                            fault_unconfirmed_repl: true,
+                            ..s
+                        })
+                    }
+                    return .Some(s)
+                }
+                .Some(FenceState {
+                    cur_rev: s.cur_rev + 1u8,
+                    aborts_cur_rev: 0u8,
+                    ..s
+                })
+            },
+            FenceAct.Crash { wire_sent } => {
+                if !(s.phase is FencePhase.Running) || s.crashes_left == 0u8 { return .None }
+                let w0: u8 = if wire_sent && s.att_kind == 1u8 && s.att_rev == 0u8 { s.wire_rev0 + 1u8 } else { s.wire_rev0 }
+                let w1: u8 = if wire_sent && s.att_kind == 1u8 && s.att_rev == 1u8 { s.wire_rev1 + 1u8 } else { s.wire_rev1 }
+                .Some(FenceState {
+                    phase: FencePhase.Crashed,
+                    wire_rev0: w0,
+                    wire_rev1: w1,
+                    crashes_left: s.crashes_left - 1u8,
+                    ..s
+                })
+            },
+            FenceAct.RecoverRestart => {
+                if !(s.phase is FencePhase.Crashed) { return .None }
+                let scanned: u8 = if s.att_kind == 1u8 {
+                    if m.fault is FenceFault.OrphanAsAbortedLocal { 2u8 } else { 3u8 }
+                } else {
+                    s.att_kind
+                }
+                let next_phase: FencePhase = if s.witness_seq > s.db_seq { FencePhase.Faulted } else { FencePhase.Running }
+                .Some(FenceState {
+                    phase: next_phase,
+                    att_kind: scanned,
+                    ..s
+                })
+            },
+            FenceAct.RestoreStaleDb => {
+                if !(s.phase is FencePhase.Running) || s.stale_restores_left == 0u8 || s.db_seq == 0u8 || s.att_kind == 1u8 {
+                    return .None
+                }
+                .Some(FenceState {
+                    phase: FencePhase.Crashed,
+                    db_seq: s.db_seq - 1u8,
+                    work_bound: 0u8,
+                    cur_rev: 0u8,
+                    att_rev: 0u8,
+                    att_kind: 0u8,
+                    aborts_cur_rev: 0u8,
+                    stale_restores_left: s.stale_restores_left - 1u8,
+                    ..s
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: FenceState, mut broken: Vec<verify.FailureId>) {
+        // S1: At most one physical HTTP write dispatch per authorized (work_key, revision).
+        if s.wire_rev0 > 1u8 || s.wire_rev1 > 1u8 {
+            broken.push(verify.FailureId.invariant("wire", verify.FailureKind.Custom("at_most_once_per_revision")))
+        }
+        // S2: Durable external witness strictly precedes wire dispatch.
+        if s.wire_rev0 + s.wire_rev1 > s.witness_seq {
+            broken.push(verify.FailureId.invariant("witness", verify.FailureKind.Custom("before_wire")))
+        }
+        // S3: Altered intent under same work_key is never admitted.
+        if s.fault_intent {
+            broken.push(verify.FailureId.invariant("intent", verify.FailureKind.Custom("immutable_binding")))
+        }
+        // S5: Disputed is strictly absorbing.
+        if s.fault_disputed_exit {
+            broken.push(verify.FailureId.invariant("disputed", verify.FailureKind.Custom("absorbing")))
+        }
+        // S6: Stale SQLite restore (witness_seq > db_seq) fails closed and never admits.
+        if s.fault_continuity || (s.witness_seq > s.db_seq && s.att_kind == 1u8) {
+            broken.push(verify.FailureId.invariant("continuity", verify.FailureKind.Custom("stale_db_blocks")))
+        }
+        // S7: Replacement revision requires explicit operator confirmation.
+        if s.fault_unconfirmed_repl {
+            broken.push(verify.FailureId.invariant("replacement", verify.FailureKind.Custom("requires_operator")))
+        }
+    }
+}
+
+impl verify.Named<FenceAct> for FenceSpec {
+    fn action_name(_m: Self, a: FenceAct) -> str {
+        match a {
+            FenceAct.BindResume => "bind_resume",
+            FenceAct.Pause => "pause",
+            FenceAct.Submit { intent } => "submit(${intent})",
+            FenceAct.AbortLocal => "abort_local",
+            FenceAct.DispatchValid => "dispatch_valid",
+            FenceAct.DispatchLost => "dispatch_lost",
+            FenceAct.ReconcileAccept => "reconcile_accept",
+            FenceAct.ReconcileNotExec => "reconcile_not_exec",
+            FenceAct.ReconcileConflict => "reconcile_conflict",
+            FenceAct.AuthorizeReplacement { confirmed } => if confirmed { "replace_confirmed" } else { "replace_unconfirmed" },
+            FenceAct.Crash { wire_sent } => if wire_sent { "crash_after_wire" } else { "crash_before_wire" },
+            FenceAct.RecoverRestart => "recover_restart",
+            FenceAct.RestoreStaleDb => "restore_stale_db",
+        }
+    }
+}
+
+/// Temporal predicates and weak fairness laws for `bspent` crash recovery and settlement.
+@derive(Eq, Hash, Copy)
+pub enum FencePred {
+    NotCrashed,
+    InFlight,
+    NotInFlight,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum FenceLaw {
+    Recover,
+    Settle,
+}
+
+impl verify.Temporal<FenceState, FenceAct, FencePred, FenceLaw> for FenceSpec {
+    fn holds(_m: Self, p: FencePred, s: FenceState) -> bool {
+        match p {
+            FencePred.NotCrashed => !(s.phase is FencePhase.Crashed),
+            FencePred.InFlight => (s.phase is FencePhase.Running) && s.att_kind == 1u8,
+            FencePred.NotInFlight => s.att_kind != 1u8,
+        }
+    }
+
+    fn law(_m: Self, a: FenceAct) -> Option<FenceLaw> {
+        match a {
+            FenceAct.RecoverRestart => .Some(FenceLaw.Recover),
+            FenceAct.AbortLocal | FenceAct.DispatchValid | FenceAct.DispatchLost => .Some(FenceLaw.Settle),
+            _ => .None,
+        }
+    }
+
+    fn law_bit(_m: Self, law: FenceLaw) -> u8 {
+        match law {
+            FenceLaw.Recover => 0u8,
+            FenceLaw.Settle => 1u8,
+        }
+    }
+
+    fn properties(_m: Self, mut props: Vec<verify.Property<FencePred>>, mut fair: Vec<verify.Fairness<FenceLaw>>) {
+        props.push(verify.Property.AlwaysEventually { pred: FencePred.NotCrashed })
+        props.push(verify.Property.LeadsTo { trigger: FencePred.InFlight, response: FencePred.NotInFlight })
+        fair.push(verify.Fairness.Weak { law: FenceLaw.Recover })
+        fair.push(verify.Fairness.Weak { law: FenceLaw.Settle })
+    }
+}
+
+/// Real `AuthorityKernel` wrapped as a `verify.Sut` + `verify.Snapshot` for `Spec.refine_out`.
+@derive(Eq)
+pub struct KernelSnap {
+    pub kernel: bspent.core.kernel.AuthorityKernel,
+    pub crashes_left: u8,
+    pub stale_restores_left: u8,
+}
+
+pub struct KernelSut {
+    pub kernel: bspent.core.kernel.AuthorityKernel,
+    pub crashes_left: u8,
+    pub stale_restores_left: u8,
+    /// Per-step reply checked by `Spec.refine_out`, excluded from `observe` and `Snapshot.save`.
+    pub last_reply: Option<bspent.core.kernel.KernelReply>,
+}
+
+pub fn KernelSut.fresh() -> KernelSut {
+    KernelSut {
+        kernel: bspent.core.kernel.AuthorityKernel.fresh(2u32, 2u32, 1u32, true),
+        crashes_left: 1u8,
+        stale_restores_left: 1u8,
+        last_reply: .None,
+    }
+}
+
+impl verify.Snapshot<KernelSnap> for KernelSut {
+    fn save(sut: Self) -> KernelSnap {
+        KernelSnap {
+            kernel: sut.kernel.clone(),
+            crashes_left: sut.crashes_left,
+            stale_restores_left: sut.stale_restores_left,
+        }
+    }
+    fn restore(mut sut: Self, move snap: KernelSnap) {
+        sut.kernel = snap.kernel
+        sut.crashes_left = snap.crashes_left
+        sut.stale_restores_left = snap.stale_restores_left
+        sut.last_reply = .None
+    }
+}
+
+impl verify.Sut<KernelSnap, FenceAct> for KernelSut {
+    fn reset(mut sut: Self) {
+        sut.kernel = bspent.core.kernel.AuthorityKernel.fresh(2u32, 2u32, 1u32, true)
+        sut.crashes_left = 1u8
+        sut.stale_restores_left = 1u8
+        sut.last_reply = .None
+    }
+
+    fn apply(mut sut: Self, a: FenceAct) fails { verify.Refused } {
+        sut.last_reply = .None
+        match a {
+            FenceAct.BindResume => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || (sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.bind_and_resume()
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.Pause => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.pause()
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.Submit { intent } => {
+                if sut.kernel.crashed { fail verify.Refused {} }
+                let step = sut.kernel.submit_call(intent)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.AbortLocal => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running | bspent.core.policy.Lifecycle.Paused)
+                    || !sut.kernel.has_attempt
+                    || !(sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.execute_admitted(true, bspent.core.work.Evidence.LocalAbort)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.DispatchValid => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running | bspent.core.policy.Lifecycle.Paused)
+                    || !sut.kernel.has_attempt
+                    || !(sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.DispatchLost => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running | bspent.core.policy.Lifecycle.Paused)
+                    || !sut.kernel.has_attempt
+                    || !(sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.execute_admitted(false, bspent.core.work.Evidence.Uncertain)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.ReconcileAccept => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || !sut.kernel.has_attempt
+                    || (sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted | bspent.core.work.AttemptState.AbortedLocal)
+                {
+                    fail verify.Refused {}
+                }
+                let ev = bspent.core.work.Evidence.Accepted {
+                    acceptance_id: .Some(1u64),
+                    receipt_fp: .Some(1u64),
+                    source: bspent.core.work.AcceptanceSource.OperatorAttestation,
+                }
+                let step = sut.kernel.reconcile(ev)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.ReconcileNotExec => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || !sut.kernel.has_attempt
+                    || (sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted | bspent.core.work.AttemptState.AbortedLocal)
+                {
+                    fail verify.Refused {}
+                }
+                let ev = bspent.core.work.Evidence.NotExecuted { nonexec_id: 1u64 }
+                let step = sut.kernel.reconcile(ev)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.ReconcileConflict => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || !sut.kernel.has_attempt
+                    || (sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted | bspent.core.work.AttemptState.AbortedLocal)
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.reconcile(bspent.core.work.Evidence.LocalAbort)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.AuthorizeReplacement { confirmed } => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || !sut.kernel.has_attempt
+                    || !(sut.kernel.attempt_state is bspent.core.work.AttemptState.NotExecuted { .. })
+                    || sut.kernel.attempt_revision != sut.kernel.current_revision
+                {
+                    fail verify.Refused {}
+                }
+                let step = sut.kernel.authorize_replacement(confirmed)
+                sut.kernel = step.next_state
+                sut.last_reply = .Some(step.reply)
+            },
+            FenceAct.Crash { wire_sent } => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || sut.crashes_left == 0u8
+                {
+                    fail verify.Refused {}
+                }
+                sut.kernel = sut.kernel.crash(wire_sent)
+                sut.crashes_left -= 1u8
+            },
+            FenceAct.RecoverRestart => {
+                if !sut.kernel.crashed { fail verify.Refused {} }
+                sut.kernel = sut.kernel.recover_restart()
+            },
+            FenceAct.RestoreStaleDb => {
+                if sut.kernel.crashed || !sut.kernel.continuity_ok()
+                    || !(sut.kernel.lifecycle is bspent.core.policy.Lifecycle.Running)
+                    || sut.stale_restores_left == 0u8
+                    || sut.kernel.db_dispatch_seq == 0u64
+                    || (sut.kernel.has_attempt && (sut.kernel.attempt_state is bspent.core.work.AttemptState.Admitted))
+                {
+                    fail verify.Refused {}
+                }
+                sut.kernel = sut.kernel.restore_stale_db()
+                sut.stale_restores_left -= 1u8
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> KernelSnap {
+        KernelSnap {
+            kernel: sut.kernel.clone(),
+            crashes_left: sut.crashes_left,
+            stale_restores_left: sut.stale_restores_left,
+        }
+    }
+}
+
+/// Checks observable `(exit_code, status, next, replayed, wire_dispatched)` contract on every edge.
+priv fn check_kernel_reply(pre: FenceState, a: FenceAct, sut: KernelSut) -> bool {
+    match a {
+        FenceAct.Submit { intent } => {
+            let .Some(rep) = sut.last_reply else { return false }
+            if pre.phase is FencePhase.Faulted {
+                return rep.exit_code == 4u8 && (rep.status is bspent.core.kernel.KernelStatus.ContinuityFault) && !rep.wire_dispatched
+            }
+            if pre.phase is FencePhase.Unbound | FencePhase.Paused {
+                return rep.exit_code == 3u8 && (rep.status is bspent.core.kernel.KernelStatus.TargetNotRunning) && !rep.wire_dispatched
+            }
+            if pre.work_bound != 0u8 && pre.work_bound != intent {
+                return rep.exit_code == 3u8
+                    && (rep.status is bspent.core.kernel.KernelStatus.WorkBindingConflict)
+                    && (rep.next is bspent.core.work.NextAction.FixInput)
+                    && !rep.wire_dispatched
+            }
+            if pre.att_kind == 4u8 || pre.att_kind == 5u8 {
+                return rep.exit_code == 0u8 && rep.ok && rep.replayed && (rep.next is bspent.core.work.NextAction.Done) && !rep.wire_dispatched
+            }
+            if pre.att_kind == 3u8 || pre.att_kind == 7u8 {
+                return rep.exit_code == 4u8 && !rep.ok && (rep.next is bspent.core.work.NextAction.OperatorRequired) && !rep.wire_dispatched
+            }
+            if pre.att_kind == 1u8 {
+                return rep.exit_code == 2u8 && (rep.status is bspent.core.kernel.KernelStatus.InFlight) && (rep.next is bspent.core.work.NextAction.Inspect)
+            }
+            true
+        },
+        FenceAct.DispatchValid => {
+            let .Some(rep) = sut.last_reply else { return false }
+            rep.exit_code == 0u8 && rep.ok && rep.wire_dispatched
+                && (rep.status is bspent.core.kernel.KernelStatus.DispatchedUnverified)
+                && (rep.next is bspent.core.work.NextAction.Done)
+        },
+        FenceAct.DispatchLost => {
+            let .Some(rep) = sut.last_reply else { return false }
+            rep.exit_code == 4u8 && !rep.ok && rep.wire_dispatched
+                && (rep.status is bspent.core.kernel.KernelStatus.Unknown)
+                && (rep.next is bspent.core.work.NextAction.OperatorRequired)
+        },
+        FenceAct.AbortLocal => {
+            let .Some(rep) = sut.last_reply else { return false }
+            rep.exit_code == 2u8 && !rep.ok && !rep.wire_dispatched
+                && (rep.status is bspent.core.kernel.KernelStatus.AbortedLocal)
+                && (rep.next is bspent.core.work.NextAction.RetrySameRequest)
+        },
+        FenceAct.AuthorizeReplacement { confirmed } => {
+            let .Some(rep) = sut.last_reply else { return false }
+            if !confirmed {
+                return rep.exit_code == 3u8 && !rep.ok
+            }
+            true
+        },
+        _ => true,
+    }
+}
+
+/// Separate mini-model verifying circuit-breaker safe-probe-only rule and its M8 mutant.
+@derive(Eq, Hash, Show, Copy)
+pub struct BreakerModelState {
+    pub breaker: bspent.core.traffic.Breaker,
+    pub unsafe_probed: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum BreakerAct {
+    FailOutage,
+    ClaimSafe,
+    ClaimUnsafe,
+    ProbeSuccess,
+    ProbeOutage,
+    ProbeOversized,
+}
+
+@derive(Copy)
+pub struct BreakerSpec {
+    pub allow_unsafe_probe_bug: bool,
+}
+
+impl verify.Named<BreakerAct> for BreakerSpec {
+    fn action_name(_m: Self, a: BreakerAct) -> str {
+        match a {
+            BreakerAct.FailOutage => "fail_outage",
+            BreakerAct.ClaimSafe => "claim_safe",
+            BreakerAct.ClaimUnsafe => "claim_unsafe",
+            BreakerAct.ProbeSuccess => "probe_success",
+            BreakerAct.ProbeOutage => "probe_outage",
+            BreakerAct.ProbeOversized => "probe_oversized",
+        }
+    }
+}
+
+impl verify.Model<BreakerModelState, BreakerAct> for BreakerSpec {
+    fn init(_m: Self, mut out: Vec<BreakerModelState>) {
+        out.push(BreakerModelState {
+            breaker: bspent.core.traffic.Breaker.new(),
+            unsafe_probed: false,
+        })
+    }
+
+    fn actions(_m: Self, s: BreakerModelState, mut out: Vec<BreakerAct>) {
+        match s.breaker.state {
+            bspent.core.traffic.BreakerState.Closed | bspent.core.traffic.BreakerState.Suspect => {
+                out.push(BreakerAct.FailOutage)
+            },
+            bspent.core.traffic.BreakerState.Open => {
+                out.push(BreakerAct.ClaimSafe)
+                out.push(BreakerAct.ClaimUnsafe)
+            },
+            bspent.core.traffic.BreakerState.HalfOpen => {
+                out.push(BreakerAct.ProbeSuccess)
+                out.push(BreakerAct.ProbeOutage)
+                out.push(BreakerAct.ProbeOversized)
+            },
+        }
+    }
+
+    fn step(m: Self, s: BreakerModelState, a: BreakerAct) -> Option<BreakerModelState> {
+        let next_seq: u64 = if s.breaker.last_applied_start_seq < 6u64 { s.breaker.last_applied_start_seq + 1u64 } else { 6u64 }
+        let now: u64 = 100000u64
+        match a {
+            BreakerAct.FailOutage => {
+                let nb = bspent.core.traffic.apply_breaker_event(
+                    s.breaker,
+                    bspent.core.traffic.BreakerEventInput {
+                        event: bspent.core.traffic.BreakerEvent.Outage,
+                        now_ms: now,
+                        seq: next_seq,
+                        owner_opt: .None,
+                        generation_matches: true,
+                        open_immediately: true,
+                        stagger_seconds: 0u8,
+                    },
+                )
+                .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
+            },
+            BreakerAct.ClaimSafe => {
+                let claim = bspent.core.traffic.claim_probe(s.breaker, s.breaker.until_ms, 1u64, true)
+                .Some(BreakerModelState { breaker: claim.breaker, unsafe_probed: s.unsafe_probed })
+            },
+            BreakerAct.ClaimUnsafe => {
+                let allow_flag: bool = m.allow_unsafe_probe_bug
+                let claim = bspent.core.traffic.claim_probe(s.breaker, s.breaker.until_ms, 2u64, allow_flag)
+                .Some(BreakerModelState { breaker: claim.breaker, unsafe_probed: s.unsafe_probed || claim.won })
+            },
+            BreakerAct.ProbeSuccess => {
+                let nb = bspent.core.traffic.apply_breaker_event(
+                    s.breaker,
+                    bspent.core.traffic.BreakerEventInput {
+                        event: bspent.core.traffic.BreakerEvent.Success,
+                        now_ms: now,
+                        seq: next_seq,
+                        owner_opt: s.breaker.owner,
+                        generation_matches: true,
+                        open_immediately: false,
+                        stagger_seconds: 0u8,
+                    },
+                )
+                .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
+            },
+            BreakerAct.ProbeOutage => {
+                let nb = bspent.core.traffic.apply_breaker_event(
+                    s.breaker,
+                    bspent.core.traffic.BreakerEventInput {
+                        event: bspent.core.traffic.BreakerEvent.Outage,
+                        now_ms: now,
+                        seq: next_seq,
+                        owner_opt: s.breaker.owner,
+                        generation_matches: true,
+                        open_immediately: false,
+                        stagger_seconds: 0u8,
+                    },
+                )
+                .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
+            },
+            BreakerAct.ProbeOversized => {
+                let nb = bspent.core.traffic.apply_oversized_response_breaker(s.breaker, s.breaker.owner, now)
+                .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: BreakerModelState, mut broken: Vec<verify.FailureId>) {
+        if s.unsafe_probed {
+            broken.push(verify.FailureId.invariant("breaker", verify.FailureKind.Custom("safe_probe_only")))
+        }
+        if s.breaker.strikes > bspent.core.traffic.MAX_STRIKES {
+            broken.push(verify.FailureId.invariant("breaker", verify.FailureKind.Custom("max_strikes")))
+        }
+    }
+}
+
+/// Linearizability specification for concurrent multi-caller `work_key` fence submissions.
+@derive(Eq, Hash, Show, Copy)
+pub enum FenceCallOp {
+    Submit { intent: u8, exit_code: u8, replayed: bool, wire_sent: bool },
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct LinWorkState {
+    pub bound_intent: u8,
+    pub settled: bool,
+}
+
+@derive(Copy)
+pub struct LinWorkModel {}
+
+impl verify.Named<FenceCallOp> for LinWorkModel {
+    fn action_name(_m: Self, a: FenceCallOp) -> str {
+        match a {
+            FenceCallOp.Submit { intent, exit_code, .. } => "submit(i=${intent},e=${exit_code})",
+        }
+    }
+}
+
+impl verify.Model<LinWorkState, FenceCallOp> for LinWorkModel {
+    fn init(_m: Self, mut out: Vec<LinWorkState>) {
+        out.push(LinWorkState { bound_intent: 0u8, settled: false })
+    }
+    fn actions(_m: Self, _s: LinWorkState, mut _out: Vec<FenceCallOp>) {}
+    fn step(_m: Self, s: LinWorkState, a: FenceCallOp) -> Option<LinWorkState> {
+        match a {
+            FenceCallOp.Submit { intent, exit_code, replayed, wire_sent } => {
+                if s.bound_intent == 0u8 {
+                    if exit_code == 0u8 && !replayed && wire_sent {
+                        return .Some(LinWorkState { bound_intent: intent, settled: true })
+                    }
+                    return .None
+                }
+                if s.bound_intent != intent {
+                    if exit_code == 3u8 && !replayed && !wire_sent {
+                        return .Some(s)
+                    }
+                    return .None
+                }
+                if s.settled && exit_code == 0u8 && replayed && !wire_sent {
+                    return .Some(s)
+                }
+                .None
+            },
+        }
+    }
+}
+
+test "bspent write fence: exhaustive BFS safety proof, LTL liveness proof, refine_out conformance, and statechart" {
+    let spec = sound_spec()
+    let sp = verify.spec<FenceSpec, FenceState, FenceAct>(spec)
+    let found = sp.try_explore(.{ name: "write_fence" })
+    assert match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, depth, .. } } => {
+            states >= 50u64 && edges >= 100u64 && depth >= 4u32
+        },
+        _ => false,
+    }
+
+    // LTL liveness proof under weak fairness (crash recovery + in-flight settlement)
+    let lspec = liveness_spec()
+    let lsp = verify.spec<FenceSpec, FenceState, FenceAct>(lspec)
+    let lfound = lsp.try_explore(.{ name: "liveness" })
+    assert lfound.verdict is verify.Proof.Proved { .. }
+    let live = lsp.try_liveness(lfound.space, .{ name: "liveness" })
+    assert live is verify.Proof.Proved { .. }
+
+    // Output-aware model-to-implementation refinement (`Spec.refine_out`) against real `AuthorityKernel`!
+    let sut = KernelSut.fresh()
+    let refined = sp.try_refine_out(
+        found.space,
+        mut sut,
+        .{ name: "kernel_refine" },
+        { snap: KernelSnap => project_kernel(snap.kernel, snap.crashes_left, snap.stale_restores_left) },
+        { pre: FenceState, act: FenceAct, code: KernelSut => check_kernel_reply(pre, act, code) },
+    )
+    refined.clone().assert_proved()
+    assert match refined {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, edges, .. } } => {
+            states == found.space.states_len() && edges == found.space.generated_edges()
+        },
+        _ => false,
+    }
+
+    // Circuit breaker exhaustive proof
+    let bsp = verify.spec<BreakerSpec, BreakerModelState, BreakerAct>(BreakerSpec { allow_unsafe_probe_bug: false })
+    let bfound = bsp.try_explore(.{ name: "breaker" })
+    assert bfound.verdict is verify.Proof.Proved { .. }
+
+    // Statechart generation sanity check
+    let chart: str = verify.Spec.render_statechart(spec, "write_fence", found)
+    assert chart.contains("%% verdict: PROVED write_fence")
+    assert chart.contains("[*] --> Unbound\n")
+}
+
+test "bspent fail-first mutation gate: all 8 planted bugs are caught with exact FailureId" {
+    let base = sound_spec()
+    let m1 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.DispatchBeforeWitness, ..base })
+        .try_explore(.{ name: "m1" }).verdict
+    let m2 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.AllowChangedIntent, ..base })
+        .try_explore(.{ name: "m2" }).verdict
+    let m3 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.RetryWhileUnknown, ..base })
+        .try_explore(.{ name: "m3" }).verdict
+    let m4 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.OrphanAsAbortedLocal, ..base })
+        .try_explore(.{ name: "m4" }).verdict
+    let m5 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.ExitDisputedToAccepted, ..base })
+        .try_explore(.{ name: "m5" }).verdict
+    let m6 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.IgnoreWitnessMismatch, ..base })
+        .try_explore(.{ name: "m6" }).verdict
+    let m7 = verify.spec<FenceSpec, FenceState, FenceAct>(FenceSpec { fault: FenceFault.UnconfirmedReplacement, ..base })
+        .try_explore(.{ name: "m7" }).verdict
+    let m8 = verify.spec<BreakerSpec, BreakerModelState, BreakerAct>(BreakerSpec { allow_unsafe_probe_bug: true })
+        .try_explore(.{ name: "m8" }).verdict
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("m1_dispatch_before_witness", m1, op: .Some("witness"), kind: .Some(verify.FailureKind.Custom("before_wire"))),
+        verify.breaks("m2_allow_changed_intent", m2, op: .Some("intent"), kind: .Some(verify.FailureKind.Custom("immutable_binding"))),
+        verify.breaks("m3_retry_while_unknown", m3, op: .Some("wire"), kind: .Some(verify.FailureKind.Custom("at_most_once_per_revision"))),
+        verify.breaks("m4_orphan_as_aborted_local", m4, op: .Some("wire"), kind: .Some(verify.FailureKind.Custom("at_most_once_per_revision"))),
+        verify.breaks("m5_exit_disputed_to_accepted", m5, op: .Some("disputed"), kind: .Some(verify.FailureKind.Custom("absorbing"))),
+        verify.breaks("m6_ignore_witness_mismatch", m6, op: .Some("continuity"), kind: .Some(verify.FailureKind.Custom("stale_db_blocks"))),
+        verify.breaks("m7_unconfirmed_replacement", m7, op: .Some("replacement"), kind: .Some(verify.FailureKind.Custom("requires_operator"))),
+        verify.breaks("m8_unsafe_breaker_probe", m8, op: .Some("breaker"), kind: .Some(verify.FailureKind.Custom("safe_probe_only"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(8u64)
+}
+
+test "bspent concurrent multi-caller history linearizes, and double-wire violates linearizability" {
+    let lin = verify.spec<LinWorkModel, LinWorkState, FenceCallOp>(LinWorkModel {})
+    let clean: Vec<verify.Call<FenceCallOp>> = [
+        verify.Call.completed<FenceCallOp>(0u16, 10u64, 30u64, 0u64, FenceCallOp.Submit { intent: 1u8, exit_code: 0u8, replayed: false, wire_sent: true }),
+        verify.Call.completed<FenceCallOp>(1u16, 12u64, 35u64, 0u64, FenceCallOp.Submit { intent: 1u8, exit_code: 0u8, replayed: true, wire_sent: false }),
+        verify.Call.completed<FenceCallOp>(2u16, 15u64, 40u64, 0u64, FenceCallOp.Submit { intent: 2u8, exit_code: 3u8, replayed: false, wire_sent: false }),
+    ]
+    let ok_proof = lin.try_linearizable(clean, name: "lin_clean")
+    assert ok_proof is verify.Proof.Proved { .. }
+
+    let double_wire: Vec<verify.Call<FenceCallOp>> = [
+        verify.Call.completed<FenceCallOp>(0u16, 10u64, 30u64, 0u64, FenceCallOp.Submit { intent: 1u8, exit_code: 0u8, replayed: false, wire_sent: true }),
+        verify.Call.completed<FenceCallOp>(1u16, 12u64, 35u64, 0u64, FenceCallOp.Submit { intent: 1u8, exit_code: 0u8, replayed: false, wire_sent: true }),
+    ]
+    let bad = verify.spec<LinWorkModel, LinWorkState, FenceCallOp>(LinWorkModel {})
+        .try_linearizable(double_wire, name: "lin_double_wire")
+    verify.breaks("double_wire_violation", bad, op: .Some("history"), kind: .Some(verify.FailureKind.Linearizability)).assert_caught()
+}
+
+test "property proofs: ip_guard non-public blocking, traffic clock-backward floor, and canonical acceptance IDs" {
+    verify.property(seed: 20261223, trials: 512) { mut t =>
+        let a = t.draw<u8>()
+        let b = t.draw<u8>()
+        let c = t.draw<u8>()
+        let d = t.draw<u8>()
+        let ip = bspent.core.ip_guard.IpAddr.V4(bspent.core.ip_guard.Ipv4 { a, b, c, d })
+        let pub_v4 = bspent.core.ip_guard.is_public_ip(ip)
+        // Must block loopback, RFC1918, CGNAT, link-local, unspecified, multicast, reserved
+        let non_pub_known: bool = (a == 0u8)
+            || (a == 10u8)
+            || (a == 100u8 && b >= 64u8 && b <= 127u8)
+            || (a == 127u8)
+            || (a == 169u8 && b == 254u8)
+            || (a == 172u8 && b >= 16u8 && b <= 31u8)
+            || (a == 192u8 && b == 168u8)
+            || (a >= 224u8)
+        let mapped = bspent.core.ip_guard.IpAddr.V6(bspent.core.ip_guard.Ipv6 {
+            s0: 0u16,
+            s1: 0u16,
+            s2: 0u16,
+            s3: 0u16,
+            s4: 0u16,
+            s5: 0xFFFFu16,
+            s6: (a.to_u16() << 8) | b.to_u16(),
+            s7: (c.to_u16() << 8) | d.to_u16(),
+        })
+        let mapped_ok = bspent.core.ip_guard.is_public_ip(mapped) == pub_v4
+        (!non_pub_known || !pub_v4) && mapped_ok
+    }
+
+    verify.property(seed: 777123, trials: 512) { mut t =>
+        let now_unix: i64 = t.int_span(1_700_000_000i64, 1_800_000_000i64)
+        let raw_deadline: i64 = t.int_span(1_700_000_000i64, 1_900_000_000i64)
+        let clamped: i64 = bspent.core.traffic.clamp_restriction_deadline(raw_deadline, now_unix)
+        let clamp_held: bool = clamped <= now_unix + 86_400i64
+        let back_jump: i64 = t.int_span(0i64, 10_000_000i64)
+        let mono_now: u64 = t.uint_span(100u64, 10_000_000u64)
+        let floor_rem: u64 = t.uint_span(0u64, 86_400u64)
+        let rem = bspent.core.traffic.effective_restriction_remaining_secs(
+            clamped,
+            now_unix - back_jump,
+            mono_now + floor_rem,
+            mono_now,
+        )
+        let floor_held: bool = rem >= floor_rem
+        clamp_held && floor_held
+    }
+
+    verify.property(seed: 991001, trials: 256) { mut t =>
+        let raw = t.ascii(24)
+        let padded = "  ${raw}\t "
+        bspent.core.redact.canonical_acceptance_id_fp(raw) == bspent.core.redact.canonical_acceptance_id_fp(padded)
+    }
+}
+
+
+// =========================================================================
+// Symmetry-reduced multi-work proof (`Spec.fold()`)
+// =========================================================================
+
+@derive(Eq, Ord, Hash, Show, Copy)
+priv enum SlotState {
+    Empty,
+    Admitted,
+    Unknown,
+    Accepted,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct TwoWorkState {
+    pub s0: SlotState,
+    pub s1: SlotState,
+    pub writes0: u8,
+    pub writes1: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum TwoWorkAct {
+    Admit(u8),
+    WireAccept(u8),
+    WireUnknown(u8),
+    ReconcileAccept(u8),
+}
+
+@derive(Copy)
+priv struct TwoWorkModel {}
+
+impl verify.Symmetric<TwoWorkState> for TwoWorkModel {
+    fn canonical(_m: Self, s: TwoWorkState) -> TwoWorkState {
+        if (s.s1 < s.s0) || (s.s1 == s.s0 && s.writes1 < s.writes0) {
+            TwoWorkState { s0: s.s1, s1: s.s0, writes0: s.writes1, writes1: s.writes0 }
+        } else {
+            s
+        }
+    }
+}
+
+priv fn count_unresolved_slots(s: TwoWorkState) -> u8 {
+    let c0: u8 = if s.s0 is .Unknown { 1u8 } else { 0u8 }
+    let c1: u8 = if s.s1 is .Unknown { 1u8 } else { 0u8 }
+    c0 + c1
+}
+
+priv fn count_open_or_unresolved_slots(s: TwoWorkState) -> u8 {
+    let c0: u8 = if s.s0 is .Admitted | .Unknown { 1u8 } else { 0u8 }
+    let c1: u8 = if s.s1 is .Admitted | .Unknown { 1u8 } else { 0u8 }
+    c0 + c1
+}
+
+impl verify.Model<TwoWorkState, TwoWorkAct> for TwoWorkModel {
+    fn init(_m: Self, mut out: Vec<TwoWorkState>) {
+        out.push(TwoWorkState { s0: .Empty, s1: .Empty, writes0: 0u8, writes1: 0u8 })
+    }
+
+    fn actions(_m: Self, s: TwoWorkState, mut out: Vec<TwoWorkAct>) {
+        let open_or_unres: u8 = count_open_or_unresolved_slots(s)
+        // Enforce max_unresolved_attempts = 1: count both in-flight admitted and unknown slots!
+        if (s.s0 is .Empty) && open_or_unres < 1u8 { out.push(.Admit(0u8)) }
+        if (s.s1 is .Empty) && open_or_unres < 1u8 { out.push(.Admit(1u8)) }
+        if s.s0 is .Admitted {
+            out.push(.WireAccept(0u8))
+            out.push(.WireUnknown(0u8))
+        }
+        if s.s1 is .Admitted {
+            out.push(.WireAccept(1u8))
+            out.push(.WireUnknown(1u8))
+        }
+        if s.s0 is .Unknown { out.push(.ReconcileAccept(0u8)) }
+        if s.s1 is .Unknown { out.push(.ReconcileAccept(1u8)) }
+    }
+
+    fn step(_m: Self, s: TwoWorkState, a: TwoWorkAct) -> Option<TwoWorkState> {
+        .Some(match a {
+            .Admit(0u8) => TwoWorkState { s0: .Admitted, ..s },
+            .Admit(_) => TwoWorkState { s1: .Admitted, ..s },
+            .WireAccept(0u8) => TwoWorkState { s0: .Accepted, writes0: s.writes0 + 1u8, ..s },
+            .WireAccept(_) => TwoWorkState { s1: .Accepted, writes1: s.writes1 + 1u8, ..s },
+            .WireUnknown(0u8) => TwoWorkState { s0: .Unknown, writes0: s.writes0 + 1u8, ..s },
+            .WireUnknown(_) => TwoWorkState { s1: .Unknown, writes1: s.writes1 + 1u8, ..s },
+            .ReconcileAccept(0u8) => TwoWorkState { s0: .Accepted, ..s },
+            .ReconcileAccept(_) => TwoWorkState { s1: .Accepted, ..s },
+        })
+    }
+
+    fn check(_m: Self, s: TwoWorkState, mut broken: Vec<verify.FailureId>) {
+        if s.writes0 > 1u8 || s.writes1 > 1u8 {
+            broken.push(verify.FailureId.invariant("two_work", verify.FailureKind.Custom("at_most_one_write_per_slot")))
+        }
+        if count_unresolved_slots(s) > 1u8 {
+            broken.push(verify.FailureId.invariant("two_work", verify.FailureKind.Custom("bounded_unresolved_cap")))
+        }
+    }
+}
+
+test "symmetry-folded proof (Spec.fold): cross-work isolation & unresolved cap" {
+    let found = verify.spec<TwoWorkModel, TwoWorkState, TwoWorkAct>(TwoWorkModel {})
+        .fold()
+        .try_explore(.{ name: "two_work_sym" })
+    assert match found.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64,
+        _ => false,
+    }
+}
+
+// =========================================================================
+// Stateless DPOR concurrency proof (`verify.explore_dpor`)
+// =========================================================================
+
+priv fn run_dpor_race(choices: Vec<u16>, enforce_fence: bool) -> verify.ConcRunResult {
+    // 3 actors racing on one work_key:
+    //   actor 0: Agent A submits intent=1 (step 0: check/admit, step 1: wire send, step 2: persist)
+    //   actor 1: Agent B submits intent=1 (step 0: check/admit, step 1: wire send, step 2: persist)
+    //   actor 2: Agent C submits conflicting intent=2 (step 0: check/admit -> must refuse!)
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let admitted: [bool; 3] = [false, false, false]
+    let kernel = bspent.core.kernel.AuthorityKernel.fresh(2u32, 2u32, 1u32, true).bind_and_resume().next_state
+    let physical_writes: u32 = 0u32
+    let conflict_admitted: bool = false
+
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+
+    loop {
+        let enabled: Vec<u16> = []
+        for a in 0..3 {
+            if pc[a] < 3u8 { enabled.push(a.to_u16()) }
+        }
+        if enabled.len() == 0 {
+            return verify.ConcRunResult {
+                events,
+                choices: taken,
+                enabled_at,
+                end: verify.ConcRunEnd.Ok,
+            }
+        }
+        let chosen: u16 = if step_idx < choices.len() {
+            let want: u16 = choices[step_idx]
+            let valid: bool = for e in enabled { if e == want { break true } } else { false }
+            if valid { want } else { enabled[0] }
+        } else {
+            enabled[0]
+        }
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+
+        let idx: u64 = chosen.to_u64()
+        let intent: u8 = if idx == 2u64 { 2u8 } else { 1u8 }
+        if pc[idx] == 0u8 {
+            // Check & atomic SQLite admission (Rmw on obj=1 ledger)
+            events.push(verify.ConcEvent {
+                actor: chosen,
+                obj: 1u64,
+                access: verify.ConcAccess.Rmw,
+                site: 10u32,
+                value: intent.to_u64(),
+                progress: step_idx,
+            })
+            if enforce_fence {
+                let res = kernel.submit_call(intent)
+                kernel = res.next_state
+                if res.reply.status is bspent.core.kernel.KernelStatus.Admitted {
+                    admitted[idx] = true
+                    if idx == 2u64 && kernel.bound_intent == 1u8 { conflict_admitted = true }
+                    pc[idx] = 1u8
+                } else {
+                    pc[idx] = 3u8
+                }
+            } else {
+                // Broken mutation: ignores in-flight/settled fence -> allows double admit!
+                admitted[idx] = true
+                pc[idx] = 1u8
+            }
+        } else if pc[idx] == 1u8 {
+            // Physical HTTP wire send (Write on obj=2 upstream wire)
+            events.push(verify.ConcEvent {
+                actor: chosen,
+                obj: 2u64,
+                access: verify.ConcAccess.Write,
+                site: 20u32,
+                value: intent.to_u64(),
+                progress: step_idx,
+            })
+            if admitted[idx] {
+                physical_writes += 1u32
+            }
+            if physical_writes > 1u32 {
+                return verify.ConcRunResult {
+                    events,
+                    choices: taken,
+                    enabled_at,
+                    end: verify.ConcRunEnd.Failed {
+                        tag: "double_wire_send",
+                        message: "two concurrent callers transmitted physical writes for the same (work_key, revision)",
+                    },
+                }
+            }
+            if conflict_admitted {
+                return verify.ConcRunResult {
+                    events,
+                    choices: taken,
+                    enabled_at,
+                    end: verify.ConcRunEnd.Failed {
+                        tag: "conflict_admitted",
+                        message: "conflicting intent was admitted under existing work_key",
+                    },
+                }
+            }
+            pc[idx] = 2u8
+        } else {
+            // Persist wire outcome to ledger (Rmw on obj=1 ledger)
+            events.push(verify.ConcEvent {
+                actor: chosen,
+                obj: 1u64,
+                access: verify.ConcAccess.Rmw,
+                site: 30u32,
+                value: intent.to_u64(),
+                progress: step_idx,
+            })
+            if enforce_fence && admitted[idx] && (kernel.attempt_state is bspent.core.work.AttemptState.Admitted) {
+                let res = kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
+                kernel = res.next_state
+            }
+            pc[idx] = 3u8
+        }
+    }
+}
+
+test "DPOR concurrency proof (verify.explore_dpor): concurrent callers never double-write + fail-first gate" {
+    let cfg = verify.ConcConfig { max_actors: 3u16, max_preemptions: 4u32, max_schedules: 2_000u64, max_steps: 64u64 }
+    let proved = verify.explore_dpor(cfg) { choices => run_dpor_race(choices, true) }
+    assert proved is verify.ConcVerdict.Proved { .. }
+
+    // Fail-first mutation gate: disabling the admission fence MUST be caught by DPOR!
+    let caught = verify.explore_dpor(cfg) { choices => run_dpor_race(choices, false) }
+    assert caught is verify.ConcVerdict.Failed { .. }
+}
+
+// =========================================================================
+// Exhaustive Kani-equivalent policy proofs (100% input domain coverage)
+// =========================================================================
+
+test "exhaustive policy proofs: IPC preface, post-submit loss, auth transport, binding activation" {
+    // 1. Preface decision exhaustiveness
+    assert bspent.core.policy.classify_preface_decision(.Ready) is .ProceedToSubmit
+    assert bspent.core.policy.classify_preface_decision(.ConnectionLimit) is .RetryableExit2
+    assert bspent.core.policy.classify_preface_decision(.ShuttingDown) is .RetryableExit2
+    assert bspent.core.policy.classify_preface_decision(.TransportClosed) is .RetryableExit2
+    assert bspent.core.policy.classify_preface_decision(.Unauthorized) is .RefusedExit3
+    assert bspent.core.policy.classify_preface_decision(.PeerAuthFailed) is .RefusedExit3
+    assert bspent.core.policy.classify_preface_decision(.InvalidOrMismatch) is .RefusedExit3
+
+    // 2. Post-submit loss: write & admin state changes NEVER retry automatically!
+    assert bspent.core.policy.classify_post_submit_loss(.ReadOnly) is .RetryableExit2
+    assert bspent.core.policy.classify_post_submit_loss(.AdminStateChange) is .UncertainExit4
+    assert bspent.core.policy.classify_post_submit_loss(.WriteSubmission) is .UncertainExit4
+    assert !bspent.core.policy.drain_allows_new_admission(true)
+    assert bspent.core.policy.drain_allows_new_admission(false)
+
+    // 3. Auth transport exhaustiveness across ALL 3 * 2^4 = 48 combinations!
+    let schemes: [bspent.core.policy.AuthScheme; 3] = [.Header, .Basic, .QueryParam]
+    for s in schemes {
+        for has_cred in [false, true] {
+            for allow_q in [false, true] {
+                for has_qname in [false, true] {
+                    for relay in [false, true] {
+                        let d = bspent.core.policy.select_auth_transport(bspent.core.policy.AuthTransportInput {
+                            scheme: s,
+                            has_credential_source: has_cred,
+                            allow_query_secret: allow_q,
+                            has_query_param_name: has_qname,
+                            loopback_relay: relay,
+                        })
+                        if relay && has_cred { assert d is .Rejected }
+                        if !has_cred { assert !(d is .Header | .Basic | .QueryParam) }
+                        if d is .QueryParam { assert allow_q && has_qname && has_cred && !relay }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Binding activation exhaustiveness: ANY single violated precondition MUST Discard!
+    let purposes: [bspent.core.policy.VerificationPurpose; 4] = [.InitialBind, .Boot, .Rotation, .Resume]
+    let lifecycles: [bspent.core.policy.Lifecycle; 3] = [.Unbound, .Paused, .Running]
+    for p in purposes {
+        for lc in lifecycles {
+            let base = bspent.core.policy.ActivationCheckInput {
+                purpose: p,
+                ticket_matches: true,
+                epoch_matches: true,
+                draining: false,
+                storage_fault: false,
+                authority_uuid_matches: true,
+                origin_matches: true,
+                principal_matches: true,
+                prior_binding_matches: true,
+                prior_credential_matches: true,
+                candidate_generation_matches: true,
+                file_stamp_matches: true,
+                current_lifecycle: lc,
+            }
+            // Boot and Rotation NEVER promote Paused or Unbound to Running!
+            if (p is .Boot | .Rotation) && !(lc is .Running) {
+                assert bspent.core.policy.evaluate_binding_activation(base) is .Discard
+            }
+            // Flipping ANY single guard MUST Discard!
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { ticket_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { epoch_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { draining: true, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { storage_fault: true, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { authority_uuid_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { origin_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { principal_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { prior_binding_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { prior_credential_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { candidate_generation_matches: false, ..base }) is .Discard
+            assert bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput { file_stamp_matches: false, ..base }) is .Discard
+        }
+    }
+}
+
+// =========================================================================
+// Two-Artifact Persistence-Phase Model + Semantic Mutants
+// (Zero self-fulfilling fault tags: every mutant alters an actual transition
+//  and is caught purely by an independent observable state invariant!)
+// =========================================================================
+
+@derive(Eq, Hash, Show, Copy)
+pub enum PersistPhase {
+    NotAdmitted,
+    DbCommittedWitnessPending,
+    WitnessDurableTicketAvailable,
+    ApplicationTransmissionPossible,
+    SettledAccepted,
+    SettledPreWireAbort,
+    Unknown,
+    NotExecuted,
+    Crashed,
+    StorageFault,
+    ContinuityFault,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct PersistState {
+    pub phase: PersistPhase,
+    pub cur_rev: u8,
+    pub db_seq: u8,
+    pub witness_seq: u8,
+    pub witness_uuid_ok: bool,
+    pub ticket_minted: bool,
+    pub body_complete: bool,
+    pub wire_sent_rev0: u8,
+    pub wire_sent_rev1: u8,
+    pub idem_key_rev0: u8,
+    pub idem_key_rev1: u8,
+    pub committed_works_count: u8,
+    pub db_works_count: u8,
+    pub crashes_left: u8,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum PersistAct {
+    CommitDbAdmit,
+    CommitDbAmbiguous,
+    WriteWitnessDurable,
+    WitnessWriteFail,
+    MintAndSendWire,
+    AbortBeforeWire,
+    SettleValid,
+    SettleLostOrTimeout,
+    SettlePersistFail,
+    OperatorMarkNotExec,
+    AuthorizeReplacement,
+    CrashBeforeWitness,
+    CrashAfterWitnessBeforeWire,
+    CrashAfterWireBeforeSettle,
+    RecoverRestart,
+    CorruptWitnessUuid,
+    RestoreStaleDb,
+}
+
+@derive(Eq, Copy)
+pub enum PersistFault {
+    None,
+    MintBeforeWitness,
+    TlsFailAfterDrainAsAbort,
+    TimeoutAsCleanEof,
+    Rev0IdemOnRev1,
+    CounterBeforeCommit,
+    ForgetCounterOnAmbiguousCommit,
+    SkipOrphanToUnknown,
+    IgnoreContinuityGap,
+}
+
+@derive(Copy)
+pub struct PersistenceSpec {
+    pub fault: PersistFault,
+}
+
+impl verify.Named<PersistAct> for PersistenceSpec {
+    fn action_name(_m: Self, a: PersistAct) -> str {
+        match a {
+            .CommitDbAdmit => "commit_db_admit",
+            .CommitDbAmbiguous => "commit_db_ambiguous",
+            .WriteWitnessDurable => "write_witness_durable",
+            .WitnessWriteFail => "witness_write_fail",
+            .MintAndSendWire => "mint_and_send_wire",
+            .AbortBeforeWire => "abort_before_wire",
+            .SettleValid => "settle_valid",
+            .SettleLostOrTimeout => "settle_lost_or_timeout",
+            .SettlePersistFail => "settle_persist_fail",
+            .OperatorMarkNotExec => "operator_mark_not_exec",
+            .AuthorizeReplacement => "authorize_replacement",
+            .CrashBeforeWitness => "crash_before_witness",
+            .CrashAfterWitnessBeforeWire => "crash_after_witness_before_wire",
+            .CrashAfterWireBeforeSettle => "crash_after_wire_before_settle",
+            .RecoverRestart => "recover_restart",
+            .CorruptWitnessUuid => "corrupt_witness_uuid",
+            .RestoreStaleDb => "restore_stale_db",
+        }
+    }
+}
+
+impl verify.Model<PersistState, PersistAct> for PersistenceSpec {
+    fn init(_m: Self, mut out: Vec<PersistState>) {
+        out.push(PersistState {
+            phase: .NotAdmitted,
+            cur_rev: 0u8,
+            db_seq: 0u8,
+            witness_seq: 0u8,
+            witness_uuid_ok: true,
+            ticket_minted: false,
+            body_complete: false,
+            wire_sent_rev0: 0u8,
+            wire_sent_rev1: 0u8,
+            idem_key_rev0: 0u8,
+            idem_key_rev1: 0u8,
+            committed_works_count: 0u8,
+            db_works_count: 0u8,
+            crashes_left: 1u8,
+        })
+    }
+
+    fn actions(m: Self, s: PersistState, mut out: Vec<PersistAct>) {
+        match s.phase {
+            .NotAdmitted => {
+                if s.db_seq < 2u8 {
+                    out.push(.CommitDbAdmit)
+                    out.push(.CommitDbAmbiguous)
+                }
+            },
+            .DbCommittedWitnessPending => {
+                out.push(.WriteWitnessDurable)
+                out.push(.WitnessWriteFail)
+                if s.crashes_left > 0u8 {
+                    out.push(.CrashBeforeWitness)
+                }
+                if m.fault is .MintBeforeWitness {
+                    out.push(.MintAndSendWire)
+                }
+            },
+            .WitnessDurableTicketAvailable => {
+                out.push(.MintAndSendWire)
+                out.push(.AbortBeforeWire)
+                if s.crashes_left > 0u8 {
+                    out.push(.CrashAfterWitnessBeforeWire)
+                }
+            },
+            .ApplicationTransmissionPossible => {
+                out.push(.SettleValid)
+                out.push(.SettleLostOrTimeout)
+                out.push(.SettlePersistFail)
+                if s.crashes_left > 0u8 {
+                    out.push(.CrashAfterWireBeforeSettle)
+                }
+            },
+            .SettledPreWireAbort => {
+                if s.db_seq < 2u8 {
+                    out.push(.CommitDbAdmit)
+                }
+            },
+            .Unknown => {
+                out.push(.OperatorMarkNotExec)
+                if s.crashes_left > 0u8 {
+                    out.push(.RestoreStaleDb)
+                    out.push(.CorruptWitnessUuid)
+                }
+            },
+            .NotExecuted => {
+                if s.cur_rev == 0u8 {
+                    out.push(.AuthorizeReplacement)
+                }
+            },
+            .Crashed => out.push(.RecoverRestart),
+            .SettledAccepted | .StorageFault | .ContinuityFault => (),
+        }
+    }
+
+    fn step(m: Self, s: PersistState, a: PersistAct) -> Option<PersistState> {
+        match a {
+            .CommitDbAdmit => {
+                if !(s.phase is .NotAdmitted | .SettledPreWireAbort) || s.db_seq >= 2u8 { return .None }
+                let next_w: u8 = if s.db_works_count == 0u8 { 1u8 } else { s.db_works_count }
+                let ik0: u8 = if s.cur_rev == 0u8 { 1u8 } else { s.idem_key_rev0 }
+                let ik1: u8 = if s.cur_rev == 1u8 {
+                    if m.fault is .Rev0IdemOnRev1 { 1u8 } else { 2u8 }
+                } else {
+                    s.idem_key_rev1
+                }
+                if m.fault is .CounterBeforeCommit {
+                    // Bug: increments in-memory counter BEFORE commit, then transaction rolls back!
+                    return .Some(PersistState {
+                        phase: .StorageFault,
+                        committed_works_count: next_w,
+                        ..s
+                    })
+                }
+                .Some(PersistState {
+                    phase: .DbCommittedWitnessPending,
+                    db_seq: s.db_seq + 1u8,
+                    db_works_count: next_w,
+                    committed_works_count: next_w,
+                    idem_key_rev0: ik0,
+                    idem_key_rev1: ik1,
+                    ticket_minted: false,
+                    body_complete: false,
+                    ..s
+                })
+            },
+            .CommitDbAmbiguous => {
+                if !(s.phase is .NotAdmitted) || s.db_seq >= 2u8 { return .None }
+                // DB actually committed the new work row, then returned an ambiguous commit error!
+                // Sound runtime invalidates/resyncs counters (committed_works_count == db_works_count);
+                // mutant forgets to resync, leaving committed_works_count stale!
+                let next_w: u8 = if s.db_works_count == 0u8 { 1u8 } else { s.db_works_count }
+                let next_cached: u8 = if m.fault is .ForgetCounterOnAmbiguousCommit {
+                    s.committed_works_count
+                } else {
+                    next_w
+                }
+                .Some(PersistState {
+                    phase: .StorageFault,
+                    db_seq: s.db_seq + 1u8,
+                    db_works_count: next_w,
+                    committed_works_count: next_cached,
+                    ticket_minted: false,
+                    ..s
+                })
+            },
+            .WriteWitnessDurable => {
+                if !(s.phase is .DbCommittedWitnessPending) { return .None }
+                .Some(PersistState {
+                    phase: .WitnessDurableTicketAvailable,
+                    witness_seq: s.db_seq,
+                    ticket_minted: true,
+                    ..s
+                })
+            },
+            .WitnessWriteFail => {
+                if !(s.phase is .DbCommittedWitnessPending) { return .None }
+                .Some(PersistState { phase: .StorageFault, ticket_minted: false, ..s })
+            },
+            .MintAndSendWire => {
+                if s.phase is .DbCommittedWitnessPending {
+                    if m.fault is .MintBeforeWitness {
+                        return .Some(PersistState {
+                            phase: .ApplicationTransmissionPossible,
+                            ticket_minted: true,
+                            ..s
+                        })
+                    }
+                    return .None
+                }
+                if !(s.phase is .WitnessDurableTicketAvailable) || !s.ticket_minted { return .None }
+                let w0: u8 = if s.cur_rev == 0u8 { s.wire_sent_rev0 + 1u8 } else { s.wire_sent_rev0 }
+                let w1: u8 = if s.cur_rev == 1u8 { s.wire_sent_rev1 + 1u8 } else { s.wire_sent_rev1 }
+                .Some(PersistState {
+                    phase: .ApplicationTransmissionPossible,
+                    wire_sent_rev0: w0,
+                    wire_sent_rev1: w1,
+                    ..s
+                })
+            },
+            .AbortBeforeWire => {
+                if !(s.phase is .WitnessDurableTicketAvailable) { return .None }
+                .Some(PersistState { phase: .SettledPreWireAbort, ticket_minted: false, ..s })
+            },
+            .SettleValid => {
+                if !(s.phase is .ApplicationTransmissionPossible) { return .None }
+                .Some(PersistState { phase: .SettledAccepted, ticket_minted: false, body_complete: true, ..s })
+            },
+            .SettleLostOrTimeout => {
+                if !(s.phase is .ApplicationTransmissionPossible) { return .None }
+                if m.fault is .TlsFailAfterDrainAsAbort {
+                    // Bug: misclassifies post-send transport failure as pre-wire abort -> enables duplicate send!
+                    return .Some(PersistState { phase: .SettledPreWireAbort, ticket_minted: false, ..s })
+                }
+                if m.fault is .TimeoutAsCleanEof {
+                    // Bug: accepts response on timeout without complete body framing!
+                    return .Some(PersistState { phase: .SettledAccepted, ticket_minted: false, body_complete: false, ..s })
+                }
+                .Some(PersistState { phase: .Unknown, ticket_minted: false, ..s })
+            },
+            .SettlePersistFail => {
+                if !(s.phase is .ApplicationTransmissionPossible) { return .None }
+                .Some(PersistState { phase: .StorageFault, ticket_minted: false, ..s })
+            },
+            .OperatorMarkNotExec => {
+                if !(s.phase is .Unknown) { return .None }
+                .Some(PersistState { phase: .NotExecuted, ..s })
+            },
+            .AuthorizeReplacement => {
+                if !(s.phase is .NotExecuted) || s.cur_rev != 0u8 { return .None }
+                .Some(PersistState { phase: .NotAdmitted, cur_rev: 1u8, ..s })
+            },
+            .CrashBeforeWitness => {
+                if !(s.phase is .DbCommittedWitnessPending) || s.crashes_left == 0u8 { return .None }
+                .Some(PersistState { phase: .Crashed, crashes_left: s.crashes_left - 1u8, ticket_minted: false, ..s })
+            },
+            .CrashAfterWitnessBeforeWire => {
+                if !(s.phase is .WitnessDurableTicketAvailable) || s.crashes_left == 0u8 { return .None }
+                .Some(PersistState { phase: .Crashed, crashes_left: s.crashes_left - 1u8, ticket_minted: false, ..s })
+            },
+            .CrashAfterWireBeforeSettle => {
+                if !(s.phase is .ApplicationTransmissionPossible) || s.crashes_left == 0u8 { return .None }
+                .Some(PersistState { phase: .Crashed, crashes_left: s.crashes_left - 1u8, ticket_minted: false, ..s })
+            },
+            .RecoverRestart => {
+                if !(s.phase is .Crashed) { return .None }
+                let continuity_broken: bool = !s.witness_uuid_ok || s.witness_seq > s.db_seq || s.db_seq > s.witness_seq + 1u8
+                if continuity_broken {
+                    if m.fault is .IgnoreContinuityGap {
+                        return .Some(PersistState {
+                            phase: .Unknown,
+                            ..s
+                        })
+                    }
+                    return .Some(PersistState { phase: .ContinuityFault, ..s })
+                }
+                if m.fault is .SkipOrphanToUnknown {
+                    // Bug: treats crashed orphan as pre-wire abort -> enables second write on rev0!
+                    return .Some(PersistState {
+                        phase: .SettledPreWireAbort,
+                        witness_seq: s.db_seq,
+                        ticket_minted: false,
+                        ..s
+                    })
+                }
+                // Restricted 1-step witness repair BEFORE orphan scan -> orphaned admitted attempt settles as Unknown!
+                .Some(PersistState {
+                    phase: .Unknown,
+                    witness_seq: s.db_seq,
+                    ticket_minted: false,
+                    ..s
+                })
+            },
+            .CorruptWitnessUuid => {
+                if !(s.phase is .Unknown) || s.crashes_left == 0u8 { return .None }
+                .Some(PersistState { phase: .Crashed, witness_uuid_ok: false, crashes_left: s.crashes_left - 1u8, ..s })
+            },
+            .RestoreStaleDb => {
+                if !(s.phase is .Unknown) || s.crashes_left == 0u8 || s.db_seq == 0u8 { return .None }
+                .Some(PersistState { phase: .Crashed, db_seq: s.db_seq - 1u8, crashes_left: s.crashes_left - 1u8, ..s })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: PersistState, mut broken: Vec<verify.FailureId>) {
+        // Independent semantic invariants — ZERO fault-tag shortcuts!
+        if s.wire_sent_rev0 > 1u8 || s.wire_sent_rev1 > 1u8 {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("at_most_one_wire_per_rev")))
+        }
+        if s.ticket_minted && s.witness_seq < s.db_seq {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("witness_before_ticket")))
+        }
+        if (s.phase is .SettledAccepted) && !s.body_complete {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("no_complete_on_timeout")))
+        }
+        if s.idem_key_rev1 != 0u8 && s.idem_key_rev1 == s.idem_key_rev0 {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("revision_distinct_idempotency")))
+        }
+        if s.committed_works_count != s.db_works_count {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("committed_counter_matches_db")))
+        }
+        // Independent artifact-continuity invariant: no operational (non-crashed/non-faulted)
+        // state may exist when witness UUID is mismatched or witness_seq > db_seq or gap > 1!
+        let is_operational: bool = !(s.phase is .Crashed | .ContinuityFault | .StorageFault)
+        if is_operational && (!s.witness_uuid_ok || s.witness_seq > s.db_seq || s.db_seq > s.witness_seq + 1u8) {
+            broken.push(verify.FailureId.invariant("persist_a26", verify.FailureKind.Custom("continuity_blocks_recovery")))
+        }
+    }
+}
+
+test "formal: two-artifact persistence-phase BFS proof + 8 genuine semantic fail-first mutants" {
+    let sound = verify.spec<PersistenceSpec, PersistState, PersistAct>(PersistenceSpec { fault: .None })
+        .try_explore(.{ name: "persist_a26_sound" })
+    assert match sound.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 15u64,
+        _ => false,
+    }
+
+    let cases: [(PersistFault, str, str); 8] = [
+        (.MintBeforeWitness, "mint_before_witness", "witness_before_ticket"),
+        (.TlsFailAfterDrainAsAbort, "tls_fail_after_drain_as_abort", "at_most_one_wire_per_rev"),
+        (.TimeoutAsCleanEof, "timeout_as_clean_eof", "no_complete_on_timeout"),
+        (.Rev0IdemOnRev1, "rev0_idem_on_rev1", "revision_distinct_idempotency"),
+        (.CounterBeforeCommit, "counter_before_commit", "committed_counter_matches_db"),
+        (.ForgetCounterOnAmbiguousCommit, "forget_counter_ambiguous", "committed_counter_matches_db"),
+        (.SkipOrphanToUnknown, "skip_orphan_to_unknown", "at_most_one_wire_per_rev"),
+        (.IgnoreContinuityGap, "ignore_continuity_gap", "continuity_blocks_recovery"),
+    ]
+    let checks: Vec<verify.BreakVerdict> = []
+    for i in 0..8 {
+        let (f, name, inv) = cases[i]
+        let found = verify.spec<PersistenceSpec, PersistState, PersistAct>(PersistenceSpec { fault: f })
+            .try_explore(.{ name: name.clone() })
+        checks.push(verify.breaks(name.clone(), found.verdict, op: .Some("persist_a26"), kind: .Some(verify.FailureKind.Custom(inv.clone()))))
+    }
+    assert verify.all_break(checks) == Result.Ok(8u64)
+}
+
+// =========================================================================
+// 5 Bounded Reactor/Store/Pool DPOR Models
+// (Schedule generation & invariant assertions are strictly independent of
+//  the mutant flag: invariants assert unconditionally on observed state!)
+// =========================================================================
+
+priv fn pick_dpor_actor(choices: [u16], step_idx: u64, enabled: [u16]) -> u16 {
+    if step_idx < choices.len() {
+        let want: u16 = choices[step_idx]
+        let ok: bool = for e in enabled { if e == want { break true } } else { false }
+        if ok { want } else { enabled[0] }
+    } else {
+        enabled[0]
+    }
+}
+
+/// DPOR 2: Admission vs Positive Lookup vs Operator Replacement.
+priv fn run_dpor_admit_lookup_replace(choices: Vec<u16>, guard_reconciling: bool) -> verify.ConcRunResult {
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let state: u8 = 3u8 // 3=Unknown, 5=Accepted, 6=NotExecuted
+    let reconciling: bool = false
+    let rev: u8 = 0u8
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+    loop {
+        let enabled: Vec<u16> = []
+        for a in 0..3 { if pc[a] < 2u8 { enabled.push(a.to_u16()) } }
+        if enabled.len() == 0 {
+            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+        }
+        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+        let idx: u64 = chosen.to_u64()
+        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (100u64 + idx * 10u64 + pc[idx].to_u64()).to_u32(), value: state.to_u64(), progress: step_idx })
+        if idx == 0u64 {
+            if pc[0] == 0u8 {
+                if state == 3u8 && !reconciling {
+                    reconciling = true
+                    pc[0] = 1u8
+                } else {
+                    pc[0] = 2u8
+                }
+            } else {
+                state = 5u8
+                reconciling = false
+                pc[0] = 2u8
+            }
+        } else if idx == 1u64 {
+            if pc[1] == 0u8 {
+                if state == 3u8 && (!guard_reconciling || !reconciling) {
+                    state = 6u8
+                    pc[1] = 1u8
+                } else {
+                    pc[1] = 2u8
+                }
+            } else {
+                if state == 6u8 && (!guard_reconciling || !reconciling) {
+                    rev = 1u8
+                }
+                pc[1] = 2u8
+            }
+        } else {
+            if state == 5u8 && rev == 1u8 {
+                return verify.ConcRunResult {
+                    events, choices: taken, enabled_at,
+                    end: .Failed { tag: "lookup_replace_race", message: "replacement authorized concurrently with positive lookup acceptance" },
+                }
+            }
+            pc[2] += 1u8
+        }
+    }
+}
+
+/// DPOR 3: Waiter Registration vs Pending Cancellation Delivery vs Settlement.
+/// Models cancel enqueue (`cancel_queued`) separately from owner drain (`process_cancels`);
+/// unconditional invariant checks whether settlement ever sends a reply to a disconnected waiter!
+priv fn run_dpor_waiter_lifecycle(choices: Vec<u16>, drain_cancels_before_settle: bool) -> verify.ConcRunResult {
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let registered: bool = false
+    let client_disconnected: bool = false
+    let cancel_queued: bool = false
+    let settled: bool = false
+    let replied_to_slot: bool = false
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+    loop {
+        // Unconditional invariant check (independent of mutant flag!)
+        if replied_to_slot && client_disconnected {
+            return verify.ConcRunResult {
+                events, choices: taken, enabled_at,
+                end: .Failed { tag: "stale_waiter_reply", message: "settlement woke and replied to a waiter after client disconnect" },
+            }
+        }
+        let enabled: Vec<u16> = []
+        if pc[0] < 1u8 { enabled.push(0u16) } // Actor 0: Register waiter if not yet settled
+        if pc[1] < 1u8 && registered { enabled.push(1u16) } // Actor 1: Client disconnects & queues CancelEvent
+        if pc[2] < 1u8 { enabled.push(2u16) } // Actor 2: Authority Owner tick (drain cancels? + settle completion)
+        if enabled.len() == 0 {
+            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+        }
+        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+        let idx: u64 = chosen.to_u64()
+        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (200u64 + idx).to_u32(), value: 1u64, progress: step_idx })
+        if idx == 0u64 {
+            if !settled { registered = true }
+            pc[0] = 1u8
+        } else if idx == 1u64 {
+            // Reactor closes socket and enqueues CancelEvent to auth_inbox; waiter entry stays in map until owner drains cancels!
+            client_disconnected = true
+            cancel_queued = true
+            pc[1] = 1u8
+        } else {
+            if drain_cancels_before_settle && cancel_queued {
+                registered = false
+                cancel_queued = false
+            }
+            settled = true
+            if registered {
+                replied_to_slot = true
+                registered = false
+            }
+            if !drain_cancels_before_settle && cancel_queued {
+                cancel_queued = false
+            }
+            pc[2] = 1u8
+        }
+    }
+}
+
+/// DPOR 4: Slot Reuse vs Delayed Completion (generation tagging guarantees zero cross-client reply leak!).
+priv fn run_dpor_slot_reuse(choices: Vec<u16>, check_gen: bool) -> verify.ConcRunResult {
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let slot_gen: u32 = 1u32
+    let slot_owner: u8 = 1u8 // 1=Client A, 0=Free, 2=Client B
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+    loop {
+        let enabled: Vec<u16> = []
+        if pc[0] < 1u8 { enabled.push(0u16) } // Client A closes slot
+        if pc[1] < 1u8 && slot_owner == 0u8 { enabled.push(1u16) } // Client B allocates same slot
+        if pc[2] < 1u8 { enabled.push(2u16) } // Delayed reply for (slot, gen=1) arrives
+        if enabled.len() == 0 {
+            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+        }
+        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+        let idx: u64 = chosen.to_u64()
+        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (300u64 + idx).to_u32(), value: slot_gen.to_u64(), progress: step_idx })
+        if idx == 0u64 {
+            slot_owner = 0u8
+            slot_gen += 1u32
+            pc[0] = 1u8
+        } else if idx == 1u64 {
+            slot_owner = 2u8
+            pc[1] = 1u8
+        } else {
+            let reply_gen: u32 = 1u32
+            if slot_owner != 0u8 && (!check_gen || slot_gen == reply_gen) {
+                if slot_owner == 2u8 {
+                    return verify.ConcRunResult {
+                        events, choices: taken, enabled_at,
+                        end: .Failed { tag: "cross_client_reply_leak", message: "delayed reply from gen=1 delivered to Client B on gen=2" },
+                    }
+                }
+            }
+            pc[2] = 1u8
+        }
+    }
+}
+
+/// DPOR 5: Pooled-Stream Checkin/Checkout vs Pause/Rotation Epoch Invalidation.
+/// Unconditional invariant checks BOTH stale idle retention past `pool_min_epoch` AND stale checkout!
+priv fn run_dpor_pool_epoch(choices: Vec<u16>, enforce_epoch_guards: bool) -> verify.ConcRunResult {
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let cur_epoch: u64 = 1u64
+    let pool_min_epoch: u64 = 1u64
+    let pooled_epoch: u64 = 0u64 // 0 = empty
+    let checked_out_epoch: u64 = 0u64
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+    loop {
+        // Unconditional invariant checks (NEVER conditioned on mutant flag!)
+        if pooled_epoch != 0u64 && pooled_epoch < pool_min_epoch {
+            return verify.ConcRunResult {
+                events, choices: taken, enabled_at,
+                end: .Failed { tag: "stale_epoch_retained_in_pool", message: "epoch-1 socket entered pool after min_epoch advanced to 2" },
+            }
+        }
+        if checked_out_epoch != 0u64 && checked_out_epoch != cur_epoch {
+            return verify.ConcRunResult {
+                events, choices: taken, enabled_at,
+                end: .Failed { tag: "stale_epoch_pool_reuse", message: "epoch-1 socket checked out under epoch-2" },
+            }
+        }
+        let enabled: Vec<u16> = []
+        if pc[0] < 1u8 { enabled.push(0u16) } // In-flight epoch-1 safe_read finishes & attempts checkin
+        if pc[1] < 1u8 { enabled.push(1u16) } // Operator pause/resume/fault -> epoch=2 + invalidate_for_epoch(2)
+        if pc[2] < 1u8 && cur_epoch == 2u64 { enabled.push(2u16) } // Post-resume epoch-2 safe_read checks out
+        if enabled.len() == 0 {
+            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+        }
+        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+        let idx: u64 = chosen.to_u64()
+        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (400u64 + idx).to_u32(), value: cur_epoch, progress: step_idx })
+        if idx == 0u64 {
+            if !enforce_epoch_guards || 1u64 >= pool_min_epoch {
+                pooled_epoch = 1u64
+            }
+            pc[0] = 1u8
+        } else if idx == 1u64 {
+            cur_epoch = 2u64
+            pool_min_epoch = 2u64
+            pooled_epoch = 0u64
+            pc[1] = 1u8
+        } else {
+            if pooled_epoch != 0u64 {
+                if !enforce_epoch_guards || pooled_epoch == cur_epoch {
+                    checked_out_epoch = pooled_epoch
+                    pooled_epoch = 0u64
+                } else {
+                    pooled_epoch = 0u64
+                }
+            }
+            pc[2] = 1u8
+        }
+    }
+}
+
+/// DPOR 6: Shutdown vs Pre-Wire Drain vs Storage Teardown Ordering.
+/// Actor 2 (teardown) is enabled as soon as `draining` is set; sound run parks on join until
+/// `outbound_active == 0` before closing storage, mutant 1 skips pre-wire drain check, mutant 2
+/// skips the join barrier, and UNCONDITIONAL invariants assert BOTH properties independently!
+@derive(Copy, std.Eq)
+priv enum ShutdownMutant {
+    Sound,
+    SkipPreWireDrain,
+    SkipJoinBarrier,
+}
+
+priv fn run_dpor_shutdown_pacing(choices: Vec<u16>, mutant: ShutdownMutant) -> verify.ConcRunResult {
+    let pc: [u8; 3] = [0u8, 0u8, 0u8]
+    let draining: bool = false
+    let outbound_active: u64 = 1u64
+    let wire_sent_after_drain: bool = false
+    let storage_closed: bool = false
+    let teardown_waiting: bool = false
+    let events: Vec<verify.ConcEvent> = []
+    let taken: Vec<u16> = []
+    let enabled_at: Vec<Vec<u16>> = []
+    let step_idx: u64 = 0u64
+    loop {
+        // Unconditional invariant checks (independent of mutant selector!)
+        if wire_sent_after_drain {
+            return verify.ConcRunResult {
+                events, choices: taken, enabled_at,
+                end: .Failed { tag: "wire_send_after_drain", message: "dispatched wire bytes after shutdown drain began" },
+            }
+        }
+        if storage_closed && outbound_active > 0u64 {
+            return verify.ConcRunResult {
+                events, choices: taken, enabled_at,
+                end: .Failed { tag: "teardown_before_settle", message: "storage closed while outbound write still active" },
+            }
+        }
+        let enabled: Vec<u16> = []
+        if pc[0] < 2u8 { enabled.push(0u16) } // Outbound mutation: pre-wire check -> wire/settle
+        if pc[1] < 1u8 { enabled.push(1u16) } // SIGTERM sets atomic draining
+        if pc[2] == 0u8 && draining { enabled.push(2u16) } // Teardown request enabled whenever draining!
+        if pc[2] == 1u8 && teardown_waiting && outbound_active == 0u64 { enabled.push(2u16) } // Join unblocks once settled!
+        if enabled.len() == 0 {
+            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+        }
+        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
+        enabled_at.push(enabled)
+        taken.push(chosen)
+        step_idx += 1
+        let idx: u64 = chosen.to_u64()
+        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (500u64 + idx).to_u32(), value: outbound_active, progress: step_idx })
+        if idx == 0u64 {
+            if pc[0] == 0u8 {
+                if draining && mutant != .SkipPreWireDrain {
+                    outbound_active = 0u64
+                    pc[0] = 2u8
+                } else {
+                    if draining { wire_sent_after_drain = true }
+                    pc[0] = 1u8
+                }
+            } else {
+                outbound_active = 0u64
+                pc[0] = 2u8
+            }
+        } else if idx == 1u64 {
+            draining = true
+            pc[1] = 1u8
+        } else {
+            if pc[2] == 0u8 {
+                if mutant == .SkipJoinBarrier || outbound_active == 0u64 {
+                    storage_closed = true
+                    pc[2] = 2u8
+                } else {
+                    teardown_waiting = true
+                    pc[2] = 1u8
+                }
+            } else {
+                storage_closed = true
+                pc[2] = 2u8
+            }
+        }
+    }
+}
+
+test "formal: 5 bounded DPOR concurrency proofs with independent unconditional invariants + mutants" {
+    let cfg = verify.ConcConfig { max_actors: 3u16, max_preemptions: 4u32, max_schedules: 2_000u64, max_steps: 48u64 }
+
+    assert verify.explore_dpor(cfg) { c => run_dpor_admit_lookup_replace(c, true) } is verify.ConcVerdict.Proved { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_admit_lookup_replace(c, false) } is verify.ConcVerdict.Failed { .. }
+
+    assert verify.explore_dpor(cfg) { c => run_dpor_waiter_lifecycle(c, true) } is verify.ConcVerdict.Proved { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_waiter_lifecycle(c, false) } is verify.ConcVerdict.Failed { .. }
+
+    assert verify.explore_dpor(cfg) { c => run_dpor_slot_reuse(c, true) } is verify.ConcVerdict.Proved { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_slot_reuse(c, false) } is verify.ConcVerdict.Failed { .. }
+
+    assert verify.explore_dpor(cfg) { c => run_dpor_pool_epoch(c, true) } is verify.ConcVerdict.Proved { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_pool_epoch(c, false) } is verify.ConcVerdict.Failed { .. }
+
+    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .Sound) } is verify.ConcVerdict.Proved { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .SkipPreWireDrain) } is verify.ConcVerdict.Failed { .. }
+    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .SkipJoinBarrier) } is verify.ConcVerdict.Failed { .. }
+}

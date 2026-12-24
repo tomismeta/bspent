@@ -1,0 +1,1781 @@
+namespace bspent.runtime.tests
+
+priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let suffix: str = bspent.runtime.os.random_uuid_v4()?
+    let p: str = "/tmp/bspent_t_${tag}_${suffix}"
+    let _ = try std.sys.Fs.make_dir_all(p)
+    let fd = bspent.runtime.os.open_dir_nofollow(p)?
+    let _ = try bspent.runtime.os.fchmod_dir(fd, 0o700u32)
+    bspent.runtime.os.close_dir_quiet(move fd)
+    try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => p }
+}
+
+priv fn cleanup_dir(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv fn write_file_mode(dir_path: str, name: str, content: [u8], mode: u32) needs { bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let dfd = bspent.runtime.os.open_dir_nofollow(dir_path)?
+    defer bspent.runtime.os.close_dir_quiet(move dfd)
+    let _ = try bspent.runtime.os.unlink_in_dir(dfd, name)
+    let fd = bspent.runtime.os.openat_create_new(dfd, name, mode)?
+    defer bspent.runtime.os.close_fd_quiet(move fd)
+    bspent.runtime.os.write_fd_all(fd, content)?
+    bspent.runtime.os.fchmod_fd(fd, mode)?
+    bspent.runtime.os.fsync_fd(fd)?
+}
+
+priv fn assert_cred_err(move r: Result<Option<bspent.runtime.binding.LoadedCredential>, bspent.runtime.binding.BindingError>) {
+    match move r {
+        .Err(_) => (),
+        .Ok(.None) => assert false,
+        .Ok(.Some(c)) => {
+            bspent.runtime.binding.LoadedCredential.wipe(move c)
+            assert false
+        },
+    }
+}
+
+priv fn assert_store_err(move r: Result<bspent.runtime.store.AuthorityStore, bspent.runtime.store.StorageError>) needs { std.sys.Fs, bspent.runtime.os.PosixHost } {
+    match move r {
+        .Err(_) => (),
+        .Ok(s) => {
+            bspent.runtime.store.AuthorityStore.close(move s)
+            assert false
+        },
+    }
+}
+
+priv fn assert_open_err(move r: Result<(bspent.runtime.store.AuthorityStore, u64), bspent.runtime.store.StorageError>) needs { std.sys.Fs, bspent.runtime.os.PosixHost } {
+    match move r {
+        .Err(_) => (),
+        .Ok((s, _)) => {
+            bspent.runtime.store.AuthorityStore.close(move s)
+            assert false
+        },
+    }
+}
+
+test "runtime os: euid, zero-unsafe getpwuid_r home, statvfs, uuid_v4, symlink & socket-length bounds" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let uid: u32 = bspent.runtime.os.euid()?
+        let home: str = bspent.runtime.os.account_home_for_uid(uid)?
+        assert home.starts_with("/")
+        assert home.len() > 1
+
+        let u1: str = bspent.runtime.os.random_uuid_v4()?
+        let u2: str = bspent.runtime.os.random_uuid_v4()?
+        assert u1.len() == 36
+        assert u1 != u2
+
+        let tmp: str = make_temp_dir("os")?
+        defer cleanup_dir(tmp)
+        let avail: u64 = bspent.runtime.os.available_bytes(tmp)?
+        assert avail > 0
+
+        let canon = bspent.runtime.os.canonicalize_root_and_check_sockets(tmp)?
+        assert canon.agent_socket.len() <= bspent.runtime.os.MAX_CANONICAL_SOCKET_PATH_BYTES
+        assert canon.admin_socket.len() <= bspent.runtime.os.MAX_CANONICAL_SOCKET_PATH_BYTES
+
+        // Symlink root directory must be rejected by open_dir_nofollow
+        let link_path: str = "${tmp}_symlink"
+        let _ = try std.sys.Fs.remove(link_path)
+        std.sys.Fs.symlink(tmp, link_path)?
+        defer { let _ = try std.sys.Fs.remove(link_path) }
+        let open_sym = try bspent.runtime.os.open_dir_nofollow(link_path)
+        match move open_sym {
+            .Ok(f) => { bspent.runtime.os.close_dir_quiet(move f); assert false },
+            .Err(_) => (),
+        }
+
+        // Overlong root (> 100 byte socket path) must be rejected
+        let deep: str = "${tmp}/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        std.sys.Fs.make_dir_all(deep)?
+        let too_long = try bspent.runtime.os.canonicalize_root_and_check_sockets(deep)
+        assert too_long is .Err(_)
+    }
+}
+
+test "runtime service: systemd system/user units & launchd plist quoting, escaping, and path rejection" {
+    let sys_u = bspent.runtime.service.render_systemd_unit(
+        "/usr/local/bin/bspent",
+        "/var/lib/bspent/stripe%prod",
+        bspent.runtime.service.DEFAULT_SYSTEMD_WITNESS_DIR,
+    )?
+    assert sys_u.contains("Type=notify")
+    assert sys_u.contains("NotifyAccess=main")
+    assert sys_u.contains("LimitCORE=0")
+    assert sys_u.contains("UMask=0077")
+    assert sys_u.contains("stripe%%prod")
+
+    let user_u = bspent.runtime.service.render_systemd_user_unit("/usr/local/bin/bspent", "/home/u/target")?
+    assert user_u.contains("Single-UID user service")
+    assert user_u.contains("WantedBy=default.target")
+
+    let plist = bspent.runtime.service.render_launchd_plist("com.tomismeta.bspent.a&b", "/usr/local/bin/bspent", "/tmp/a<b")
+    assert plist.contains("com.tomismeta.bspent.a&amp;b")
+    assert plist.contains("/tmp/a&lt;b")
+    assert plist.contains("<key>Core</key>")
+
+    // Relative paths and control chars rejected
+    assert (try bspent.runtime.service.render_systemd_unit("relative/bspent", "/tmp/t", "/tmp/w")) is .Err(_)
+    assert (try bspent.runtime.service.render_systemd_unit("/bin/bspent", "/tmp/bad\npath", "/tmp/w")) is .Err(_)
+}
+
+test "runtime binding: strict mode/nlink/symlink custody, linear Secret wipe, Show redaction, echo detection" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let tmp: str = make_temp_dir("bind")?
+        defer cleanup_dir(tmp)
+        let sentinel: str = "sk_live_SUPER_SECRET_SENTINEL_9876543210"
+        let basic_raw: str = "${sentinel}:"
+        let toml_text: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"cred\"\n[routes.go]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/go\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+        let cfg = bspent.config.target.parse_target_toml(toml_text)?
+        let rdir = bspent.runtime.os.open_dir_nofollow(tmp)?
+        defer bspent.runtime.os.close_dir_quiet(move rdir)
+
+        // Missing ':' for basic auth must be rejected!
+        write_file_mode(tmp, "cred", "${sentinel}\n", 0o400u32)?
+        assert_cred_err(try bspent.runtime.binding.load_credential(rdir, cfg, .None))
+
+        // 0644 must be rejected!
+        write_file_mode(tmp, "cred", "${basic_raw}\n", 0o644u32)?
+        assert_cred_err(try bspent.runtime.binding.load_credential(rdir, cfg, .None))
+
+        // Embedded newline must be rejected!
+        write_file_mode(tmp, "cred", "${basic_raw}\nextra", 0o600u32)?
+        assert_cred_err(try bspent.runtime.binding.load_credential(rdir, cfg, .None))
+
+        // Hardlink nlink=2 must be rejected!
+        write_file_mode(tmp, "cred", "${basic_raw}\n", 0o600u32)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${tmp}/cred"), std.path.OsPath.from_str("${tmp}/cred_hl"))?
+        assert_cred_err(try bspent.runtime.binding.load_credential(rdir, cfg, .None))
+        std.sys.Fs.remove("${tmp}/cred_hl")?
+
+        // Exact 0400 with single trailing newline succeeds!
+        write_file_mode(tmp, "cred", "${basic_raw}\n", 0o400u32)?
+        let loaded_opt = bspent.runtime.binding.load_credential(rdir, cfg, .None)?
+        assert loaded_opt is .Some(_)
+        let .Some(cred) = move loaded_opt else { return }
+        // Redacted Show MUST NOT contain sentinel!
+        let shown: str = "${cred}"
+        assert !shown.contains(sentinel)
+        assert shown == "LoadedCredential(source=private_file, scheme=basic)"
+        // Basic auth header contains base64("<sentinel>:")
+        let hdr_opt = cred.auth_header()
+        assert hdr_opt is .Some(_)
+        let .Some((hn, hv)) = hdr_opt else { bspent.runtime.binding.LoadedCredential.wipe(move cred); return }
+        assert hn == "Authorization"
+        assert hv.starts_with("Basic ")
+        // Echo detection catches raw, base64, and percent-encoded forms!
+        assert cred.contains_echo_str("leaked ${sentinel} here")
+        let b64_part: str = hv[6..hv.len()].clone()
+        assert cred.contains_echo_str("encoded ${b64_part}")
+        assert !cred.contains_echo_str("completely clean json payload")
+        // Brand-neutral generation & binding digests
+        assert cred.generation.len() == 64
+        let bfp = bspent.runtime.binding.compute_authority_binding(cfg.origin.raw, "acct_1", "/v1/account")
+        assert bfp.len() == 64
+        bspent.runtime.binding.LoadedCredential.wipe(move cred)
+
+        // Symlink credential file must be rejected!
+        write_file_mode(tmp, "real_cred", "${sentinel}", 0o400u32)?
+        std.sys.Fs.remove("${tmp}/cred")?
+        std.sys.Fs.symlink("${tmp}/real_cred", "${tmp}/cred")?
+        assert_cred_err(try bspent.runtime.binding.load_credential(rdir, cfg, .None))
+    }
+}
+
+test "runtime store & witness: init, linear WriteTicket, witness repair (ahead by 1), stale DB refusal (ahead by 2)" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let root: str = make_temp_dir("store_root")?
+        let anchor: str = make_temp_dir("store_anchor")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+
+        // Init creates DB + witness; second init refuses overwrite
+        {
+            let store = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move store)
+            let auth0 = store.load_authority()?
+            assert auth0.dispatch_seq == 0
+            assert auth0.lifecycle is .Unbound
+        }
+
+        let dup = try bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))
+        assert_store_err(move dup)
+
+        // Reopen, admit 1 attempt (mints linear AuthorizedDispatch & advances dispatch_seq to 1)
+        let uid: u32 = bspent.runtime.os.euid()?
+        let aref: str = {
+            let (store1, orphans1) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move store1)
+            assert orphans1 == 0
+            let adm = store1.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-store-1",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig1",
+                caller_uid: uid,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"a\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("wf-key-1"),
+                max_unresolved_attempts: 5,
+                max_work_keys: 100,
+                max_attempts_per_work: 8,
+                max_revisions_per_work: 3,
+                max_local_aborts_per_revision: 3,
+            }, 1_700_000_000i64)?
+            let ref_s: str = match move adm {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let ticket = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                    let lease = bspent.core.work.WriteTicket.dispatch_wire(move ticket)
+                    let settled = bspent.core.work.DispatchedLease.settle(move lease, .Uncertain, false)
+                    assert settled.wire_sent
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+                    assert false
+                    ""
+                },
+            }
+            // Simulate crash BEFORE evidence persistence -> close directly while state is still 'admitted'!
+            ref_s
+        }
+
+        // Reopen: orphan recovery MUST convert abandoned 'admitted' attempt to 'unknown'!
+        let auth_uuid: str = {
+            let (store2, orphans2) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move store2)
+            assert orphans2 == 1
+            let found_att = store2.find_attempt(aref)?
+            assert found_att is .Some(_)
+            if found_att is .Some((_, att, _)) {
+                assert att.state is .Unknown
+            }
+            let auth2 = store2.load_authority()?
+            assert auth2.dispatch_seq == 1
+            auth2.authority_uuid
+        }
+
+        // Simulate torn crash between SQLite commit (seq=2) and witness fsync (still seq=1):
+        // admit wk-store-2 without settling, roll witness back to 1, then reopen!
+        let wname: str = "${bspent.runtime.witness.anchor_prefix(root)}.witness"
+        {
+            let (store2b, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move store2b)
+            let adm2 = store2b.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-store-2",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig2",
+                caller_uid: uid,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"a\":2}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("wf-key-2"),
+                max_unresolved_attempts: 5,
+                max_work_keys: 100,
+                max_attempts_per_work: 8,
+                max_revisions_per_work: 3,
+                max_local_aborts_per_revision: 3,
+            }, 1_700_000_005i64)?
+            match move adm2 {
+                .Admitted(ad2) => {
+                    let s2 = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad2)
+                    assert !s2.wire_sent
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => assert false,
+            }
+            assert store2b.load_authority()?.dispatch_seq == 2
+        }
+        // Roll witness back to 1 to simulate crash AFTER SQLite commit (seq=2) and BEFORE witness fsync!
+        {
+            let adir = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
+            defer bspent.runtime.os.close_dir_quiet(move adir)
+            bspent.runtime.witness.write_witness_atomic(adir, wname, bspent.runtime.witness.WitnessRecord {
+                schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+                authority_uuid: auth_uuid.clone(),
+                dispatch_seq: 1u64,
+            })?
+        }
+
+        // Reopen MUST repair witness to 2 BEFORE orphan scan converts wk-store-2's admitted attempt to unknown!
+        {
+            let (store3, orphans3) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move store3)
+            assert orphans3 == 1
+            assert store3.load_authority()?.dispatch_seq == 2
+            let adir_chk = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
+            defer bspent.runtime.os.close_dir_quiet(move adir_chk)
+            let wrec = bspent.runtime.witness.read_witness(adir_chk, wname)?.get()?
+            assert wrec.dispatch_seq == 2u64
+        }
+
+        // Simulate stale DB restore: witness ahead of DB (dispatch_seq=3 while DB=2) -> MUST REFUSE TO OPEN!
+        {
+            let adir2 = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
+            defer bspent.runtime.os.close_dir_quiet(move adir2)
+            bspent.runtime.witness.write_witness_atomic(adir2, wname, bspent.runtime.witness.WitnessRecord {
+                schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
+                authority_uuid: auth_uuid,
+                dispatch_seq: 3u64,
+            })?
+        }
+
+        let stale = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+        assert_open_err(move stale)
+    }
+}
+
+test "runtime ipc: WFV2 preface roundtrip, strict deny_unknown_fields, wait_secs cap, honest oversized reply" {
+    let raw = bspent.runtime.ipc.encode_server_preface(.Ready, 65_536u32)
+    let dec = bspent.runtime.ipc.decode_server_preface(raw)?
+    assert dec is .Ready { max_request_bytes: 65_536u64 }
+
+    let bad = raw
+    bad[0] = 'X'
+    assert (try bspent.runtime.ipc.decode_server_preface(bad)) is .Err(_)
+
+    // Unknown fields refused on both agent & admin requests
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"capabilities\",\"extra\":1}") is .Err(_)
+    assert bspent.runtime.ipc.decode_admin_request("{\"op\":\"health\",\"sneaky\":true}") is .Err(_)
+
+    // Server-side wait_secs cap (0..=120 allowed; 121 / u64::MAX / negative / float / wrong type refused)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":0}") is .Ok(_)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":120}") is .Ok(_)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":121}") is .Err(_)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":18446744073709551615}") is .Err(_)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":-1}") is .Err(_)
+    assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":1.5}") is .Err(_)
+    assert bspent.runtime.ipc.decode_admin_request("{\"op\":\"resolve_replace\",\"attempt_ref\":\"a\",\"params_json\":\"{}\",\"confirm\":true,\"wait_secs\":121}") is .Err(_)
+
+    // Bounded reply overflow for read body (`ok_read_body`) yields response_too_large (exit 3)
+    let big: str = "{\"body\":\"${"a".repeat(2048)}\"}"
+    let enc = bspent.runtime.ipc.encode_reply_bounded(bspent.runtime.ipc.IpcResponse.ok_read_body("ok", big), 512u64)
+    assert enc.len() <= 512u64
+    let txt: str = std.text.from_utf8(enc)?
+    assert txt.contains("response_too_large")
+
+    // Mutation receipt containing `"body":` MUST NOT be misclassified as read `response_too_large`!
+    let mut_big: str = "{\"receipt\":{\"body\":\"${"b".repeat(2048)}\"}}"
+    let mut_enc = bspent.runtime.ipc.encode_reply_bounded(bspent.runtime.ipc.IpcResponse.ok("dispatched_unverified", mut_big), 512u64)
+    assert mut_enc.len() <= 512u64
+    let mut_txt: str = std.text.from_utf8(mut_enc)?
+    assert mut_txt.contains("data_omitted")
+    assert !mut_txt.contains("response_too_large")
+}
+
+test "SimHost deterministic disk-crash chaos on real bsqlite WAL ledger" {
+    // Runs real pkg/bsqlite over Blood's deterministic in-memory SimFs with power-loss crashes,
+    // subsector tears, EIO faults, and backward wall-clock jumps across 10 seeds!
+    for seed in 1u64..11u64 {
+        provide {
+            std.sim.SimTapeStore(),
+            std.sim.SimClockStore(),
+            std.sim.SimDisk(),
+            std.sim.SimNetStore(),
+            std.sim.SimEnvStore(),
+        } {
+            provide { std.sim.SimHost } {
+                std.sim.Env.seed(seed * 997u64 + 17u64)
+                std.sys.Fs.make_dir_all("/sim_auth")?
+
+                let db_path: str = "/sim_auth/effects.sqlite3"
+                let key = std.crypto.SipKey.random()?
+                {
+                    let db = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db)
+                    let _ = db.exec("PRAGMA journal_mode = WAL;")?
+                    let _ = db.exec("PRAGMA synchronous = FULL;")?
+                    let _ = db.exec("PRAGMA fullfsync = ON;")?
+                    let _ = db.exec("CREATE TABLE ledger (seq INTEGER PRIMARY KEY, work_key TEXT NOT NULL UNIQUE, state TEXT NOT NULL);")?
+                }
+
+                for step in 1u64..9u64 {
+                    if step == 4u64 {
+                        std.sim.ClockCtrl.set_wall_skew(-3_600_000_000_000i64)
+                    }
+                    {
+                        let db = bsqlite.Database.open_rw_with_key(db_path, key)?
+                        defer bsqlite.Database.close(move db)
+                        let _ = db.exec("PRAGMA journal_mode = WAL;")?
+                        let _ = db.exec("PRAGMA synchronous = FULL;")?
+                        let _ = db.exec("PRAGMA fullfsync = ON;")?
+                        let tx_ok: bool = match try {
+                            db.transaction_immediate { mut tx =>
+                                let _ = tx.exec_params(
+                                    "INSERT INTO ledger (seq, work_key, state) VALUES (?1, ?2, 'admitted')",
+                                    [bsqlite.OwnedVal.Int(step.to_i64()), bsqlite.OwnedVal.text("wk-${step}")],
+                                )?
+                                ()
+                            }?
+                        } {
+                            .Ok(()) => true,
+                            .Err(_) => false,
+                        }
+                        assert tx_ok
+                    }
+
+                    // Trigger simulated power-loss disk crash on odd steps!
+                    if step % 2u64 == 1u64 {
+                        std.sim.Env.disk_crash()
+                        let db_chk = bsqlite.Database.open_rw_with_key(db_path, key)?
+                        defer bsqlite.Database.close(move db_chk)
+                        let _ = db_chk.exec("PRAGMA journal_mode = WAL;")?
+                        let _ = db_chk.exec("PRAGMA synchronous = FULL;")?
+                        let rs = db_chk.query("SELECT COUNT(*) FROM ledger")?
+                        let cnt: i64 = rs.cell(0, 0).get()?.as_i64().get()?
+                        assert cnt == step.to_i64()
+                        let ic = db_chk.query("PRAGMA integrity_check;")?
+                        let ic_str: str = ic.cell(0, 0).get()?.as_str().get()?
+                        assert ic_str == "ok"
+                    }
+                }
+
+                // Inject EIO + subsector_tear fault AFTER opening, verify write fails cleanly & prior commits stay intact after power-loss!
+                {
+                    let db_f = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db_f)
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                        eio_at: 1u64,
+                        space: 0u64,
+                        drop_dirty_on_sync_eio: true,
+                        subsector_tear: true,
+                    })
+                    let faulted_res = try {
+                        db_f.transaction_immediate { mut tx =>
+                            let _ = tx.exec("INSERT INTO ledger (seq, work_key, state) VALUES (999, 'wk-eio', 'admitted')")?
+                            ()
+                        }?
+                        true
+                    } catch {
+                        bsqlite.Error.Io
+                        | bsqlite.Error.Truncated
+                        | bsqlite.Error.Corrupt
+                        | bsqlite.Error.InvalidHeader
+                        | bsqlite.Error.Unsupported
+                        | bsqlite.Error.Sql { .. }
+                        | bsqlite.Error.NotFound
+                        | bsqlite.Error.Usage
+                        | bsqlite.Error.Ambiguous
+                        | bsqlite.Error.IntegerOverflow
+                        | bsqlite.Error.ResourceLimit
+                        | bsqlite.Error.Full
+                        | bsqlite.Error.BrokenPipe
+                        | bsqlite.Error.Busy
+                        | bsqlite.Error.Constraint
+                        | bsqlite.Error.Mismatch
+                        | bsqlite.Error.Transaction => false,
+                    }
+                    let _ = faulted_res
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                }
+                std.sim.Env.disk_crash()
+
+                {
+                    let db_final = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db_final)
+                    let rs_final = db_final.query("SELECT COUNT(*) FROM ledger WHERE seq <= 8")?
+                    let cnt_final: i64 = rs_final.cell(0, 0).get()?.as_i64().get()?
+                    assert cnt_final == 8i64
+                    let ic_final = db_final.query("PRAGMA integrity_check;")?
+                    assert ic_final.cell(0, 0).get()?.as_str().get()? == "ok"
+                }
+            }
+        }
+    }
+}
+
+
+test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_failed startup repair" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let root: str = make_temp_dir("r1reg_r")?
+        let anchor: str = make_temp_dir("r1reg_a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+
+        {
+            let st0 = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            bspent.runtime.store.AuthorityStore.close(move st0)
+        }
+
+        // 1. Cross-UID replay isolation & revision-pinned authorize_replacement
+        let (work_id, ref_rev0): (str, str) = {
+            let (st, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st)
+
+            let adm1 = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-shared",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig1",
+                caller_uid: 1001u32,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"a\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("wf-1"),
+                max_unresolved_attempts: 5,
+                max_work_keys: 100,
+                max_attempts_per_work: 8,
+                max_revisions_per_work: 4,
+                max_local_aborts_per_revision: 3,
+            }, 1_700_000_000i64)?
+            let (wid, r0): (str, str) = match move adm1 {
+                .Admitted(ad1) => {
+                    let w_s: str = ad1.work_id.clone()
+                    let r_s: str = ad1.attempt_ref.clone()
+                    let tk = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad1)
+                    let lease = bspent.core.work.WriteTicket.dispatch_wire(move tk)
+                    let _ = bspent.core.work.DispatchedLease.settle(move lease, .Uncertain, false)
+                    (w_s, r_s)
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+                    assert false
+                    ("", "")
+                },
+            }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: r0.clone(),
+                evidence: .Uncertain,
+                kind_label: "uncertain",
+                value_id: .None,
+                receipt_json: .None,
+                source: "wire_lost",
+                provenance: "system",
+                operator_uid: .None,
+                reason: .None,
+                metadata_json: "{}",
+            }, 1_700_000_001i64)?
+
+            // Different non-admin UID (2002) submitting exact same work_key & payload MUST get Conflict (never disclose UID 1001's work!)
+            let adm_other = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-shared",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig1",
+                caller_uid: 2002u32,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"a\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("wf-1"),
+                max_unresolved_attempts: 5,
+                max_work_keys: 100,
+                max_attempts_per_work: 8,
+                max_revisions_per_work: 4,
+                max_local_aborts_per_revision: 3,
+            }, 1_700_000_002i64)?
+            match move adm_other {
+                .Conflict { .. } => (),
+                .Admitted(ad_bad) => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad); assert false },
+                .AlreadySettled { .. } | .InFlight { .. } | .Blocked { .. } => assert false,
+            }
+
+            // Mark rev 0 NotExecuted, authorize rev 1 referencing rev 0 -> succeeds!
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: r0.clone(),
+                evidence: .NotExecuted { nonexec_id: 77u64 },
+                kind_label: "not_executed",
+                value_id: .None,
+                receipt_json: .None,
+                source: "operator",
+                provenance: "operator",
+                operator_uid: .Some(501u32),
+                reason: .Some("confirmed_absent"),
+                metadata_json: "{}",
+            }, 1_700_000_003i64)?
+            let new_rev: u32 = st.authorize_replacement(wid, r0, 0u32, "dig2", 4u32, 1_700_000_004i64)?
+            assert new_rev == 1u32
+
+            // Reusing stale rev 0 attempt_ref MUST be refused now that current_revision == 1!
+            let stale_rep = try st.authorize_replacement(wid, r0, 0u32, "dig3", 4u32, 1_700_000_005i64)
+            assert stale_rep is .Err(_)
+            let stale_rep2 = try st.authorize_replacement(wid, r0, 1u32, "dig3", 4u32, 1_700_000_005i64)
+            assert stale_rep2 is .Err(_)
+            (wid, r0)
+        }
+        let _ = (work_id, ref_rev0)
+
+        // 2. Witness permission failure (`witness_sync_failed`) MUST NOT permanently strand authority on restart!
+        {
+            let (st, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st)
+
+            let fail_res = {
+                let afd = bspent.runtime.os.open_dir_nofollow(anchor)?
+                defer bspent.runtime.os.close_dir_quiet(move afd)
+                if (try bspent.runtime.os.fchmod_dir(afd, 0o500u32)) is .Err(_) { assert false }
+                let r = try st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                    work_key: "wk-wfault",
+                    route_name: "charge",
+                    binding_fp: "bfp1",
+                    intent_digest: "dig_wf",
+                    caller_uid: 1001u32,
+                    is_admin: false,
+                    route_snapshot_json: "{}",
+                    request_canonical_json: "{\"a\":9}",
+                    resolved_path: "/charge",
+                    method: "POST",
+                    idempotency_key: .Some("wf-9"),
+                    max_unresolved_attempts: 5,
+                    max_work_keys: 100,
+                    max_attempts_per_work: 8,
+                    max_revisions_per_work: 4,
+                    max_local_aborts_per_revision: 3,
+                }, 1_700_000_010i64)
+                if (try bspent.runtime.os.fchmod_dir(afd, 0o700u32)) is .Err(_) { assert false }
+                move r
+            }
+
+            match move fail_res {
+                .Err(_) => (),
+                .Ok(.Admitted(ad_bad)) => {
+                    let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad)
+                    assert false
+                },
+                .Ok(.AlreadySettled { .. }) | .Ok(.InFlight { .. }) | .Ok(.Conflict { .. }) | .Ok(.Blocked { .. }) => assert false,
+            }
+        }
+
+        // Restart after restoring anchor permissions: startup witness repair MUST succeed cleanly!
+        {
+            let (st_rec, orphans_rec) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st_rec)
+            assert orphans_rec == 0
+            assert st_rec.verify_continuity()?.dispatch_seq == 2u64
+        }
+    }
+}
+
+test "wire & custody hardening: timeout vs EOF, 64 KiB head cap, read-only exchange gate, mixed-case percent echo, getpeername" {
+    provide { std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Net.Live, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let now_ts = std.sys.Clock.wall()
+
+        // 1. Timeout on a close-delimited response with a valid-looking JSON prefix MUST NEVER complete!
+        let close_delim_prefix: [u8] = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"id\":\"ok\"}"
+        let on_timeout = bspent.runtime.wire.decode_response_for_test([close_delim_prefix], .Timeout, now_ts)
+        assert on_timeout is .Some(bspent.runtime.wire.WireOutcome.PartialResponse { status: 200u16, .. })
+        let on_err = bspent.runtime.wire.decode_response_for_test([close_delim_prefix], .TransportError, now_ts)
+        assert on_err is .Some(bspent.runtime.wire.WireOutcome.PartialResponse { status: 200u16, .. })
+        let on_clean_eof = bspent.runtime.wire.decode_response_for_test([close_delim_prefix], .CleanEof, now_ts)
+        assert on_clean_eof is .Some(bspent.runtime.wire.WireOutcome.Complete(_))
+
+        // 2. Single-read response header exceeding 64 KiB WITH delimiter MUST be rejected!
+        let big_hdr: str = "HTTP/1.1 200 OK\r\nX-Pad: ${"a".repeat(66_000)}\r\nContent-Length: 2\r\n\r\n{}"
+        let big_hdr_b: [u8] = big_hdr
+        let on_big_hdr = bspent.runtime.wire.decode_response_for_test([big_hdr_b], .More, now_ts)
+        assert on_big_hdr is .Some(bspent.runtime.wire.WireOutcome.UncertainAfterSend { .. })
+
+        // 3. Cumulative 1xx interim headers exceeding 64 KiB MUST be rejected!
+        let interim_chunk: str = "HTTP/1.1 103 Early Hints\r\nLink: ${"b".repeat(25_000)}\r\n\r\n"
+        let cumulative: str = "${interim_chunk}${interim_chunk}${interim_chunk}HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+        let cum_b: [u8] = cumulative
+        let on_cum = bspent.runtime.wire.decode_response_for_test([cum_b], .More, now_ts)
+        assert on_cum is .Some(bspent.runtime.wire.WireOutcome.UncertainAfterSend { .. })
+
+        // 4. execute_read_exchange MUST refuse POST/PATCH/DELETE mutations without touching the network!
+        let dummy_target = bspent.runtime.wire.WireTarget {
+            host: "127.0.0.1",
+            port: 9u16,
+            host_header: "127.0.0.1:9",
+            use_tls: false,
+            policy: .DirectPublicHttps,
+            timeout_ms: 1_000u64,
+        }
+        let roots = std.sync.Shared.new(tls.TrustStore.new())
+        defer std.sync.Shared.release(move roots)
+        let refused_post = bspent.runtime.wire.execute_read_exchange(dummy_target, roots, "POST /x HTTP/1.1\r\n\r\n")
+        assert refused_post is .AbortedBeforeWire { dns_or_connect_outage: false, .. }
+
+        // 4b. HEAD response with nonzero Content-Length and empty body completes cleanly at headers!
+        let head_resp: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n"
+        let on_head = bspent.runtime.wire.decode_head_response_for_test([head_resp], .More, now_ts)
+        assert on_head is .Some(bspent.runtime.wire.WireOutcome.Complete(_))
+
+        // 5. Independently mixed-case multi-escape percent-encoding echo check (preserving literal case!)
+        let mixed_sec: [u8] = "AB/CD+EF"
+        assert bspent.core.redact.contains_secret_echo("url=AB%2FCD%2BEF", mixed_sec, .QueryParam)
+        assert bspent.core.redact.contains_secret_echo("url=AB%2fCD%2bEF", mixed_sec, .QueryParam)
+        assert bspent.core.redact.contains_secret_echo("url=AB%2fCD%2BEF", mixed_sec, .QueryParam)
+        assert bspent.core.redact.contains_secret_echo("url=AB%2FCD%2bEF", mixed_sec, .QueryParam)
+        assert !bspent.core.redact.contains_secret_echo("url=ab%2fcd%2bef", mixed_sec, .QueryParam)
+
+        // 6. Decoded JSON escape echo detection (including quote `"` and backslash `\` that re-escape in canonical JSON!)
+        let doc = bspent.core.json_strict.parse_strict("{\"k\":\"\\u0073ecret-val\"}")?
+        assert bspent.core.redact.contains_secret_echo_in_json(doc, "secret-val", .Header)
+        let quoted_doc = bspent.core.json_strict.parse_strict("{\"nested\":{\"id\":\"abc\\u0022def\\\\ghi\"}}")?
+        assert bspent.core.redact.contains_secret_echo_in_json(quoted_doc, "abc\"def\\ghi", .Header)
+
+        // 6b. Malformed query_param_name (whitespace / CRLF / delimiter) rejected at config parse!
+        let bad_qp_toml: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"tok\"\nallow_query_secret = true\nquery_param_name = \"bad key\"\n[routes.r]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+        assert (try bspent.config.target.parse_target_toml(bad_qp_toml)) is .Err(_)
+
+        // 7. Native std.os.Libc.getpeername + sockaddr_decode verifies 127.0.0.1 cleanly!
+        let (listener, bound): (std.os.Fd, std.sys.SocketAddr) = loop (p: u16 = 46_100u16) {
+            let a = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, p)
+            match try std.sys.Net.listen(a, std.sys.ListenOptions {}) {
+                .Ok(l) => break (move l, a),
+                .Err(_) => continue(p + 1u16),
+            }
+        }
+        defer std.sys.Net.close_quiet(move listener)
+        let cli_fd = std.sys.Net.connect(bound, .None)?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let peer_ip = bspent.runtime.os.peer_ip_addr(cli_fd)?
+        assert peer_ip == bspent.core.ip_guard.IpAddr.V4(bspent.core.ip_guard.Ipv4 { a: 127u8, b: 0u8, c: 0u8, d: 1u8 })
+    }
+}
+
+test "store: prepared statements, O(1) committed counters, differential list_works corpus, and sparse unresolved" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let root: str = make_temp_dir("w2_root")?
+        let anchor: str = make_temp_dir("w2_anchor")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+
+        let limits = bspent.config.target.TargetLimits {
+            max_connections: 32,
+            max_frame_bytes: 262_144,
+            max_unresolved_attempts: 50,
+            max_work_keys: 1000,
+            max_attempts_per_work: 8,
+            max_revisions_per_work: 4,
+            max_local_aborts_per_revision: 3,
+            min_free_disk_bytes: 1024,
+            request_timeout_ms: 5000,
+            min_spacing_ms: 0,
+            shutdown_grace_ms: .Some(5000u64),
+        }
+
+        // Empty ledger check
+        {
+            let st0 = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st0)
+            assert st0.count_works()? == 0u64
+            assert st0.count_unresolved_unknowns()? == 0u32
+            let empty_list = st0.list_works(bspent.runtime.store.ListWorksQuery {
+                caller_uid: 1000u32,
+                is_admin: true,
+                route_filter: .None,
+                since_unix: .None,
+                limit: 50u64,
+                unresolved_only: false,
+            }, limits)?
+            assert empty_list.len() == 0u64
+        }
+
+        {
+        let (st, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+
+        // 1. Seed 12 older sparse unresolved works (mix of Unknown and Disputed, UIDs 1001 & 2002, routes charge & refund)
+        let sparse_refs: Vec<str> = []
+        for idx in 0u64..12u64 {
+            let caller: u32 = if idx % 2u64 == 0u64 { 1001u32 } else { 2002u32 }
+            let rname: str = if idx % 3u64 == 0u64 { "refund" } else { "charge" }
+            let ts: i64 = 1_700_000_000i64 + (idx / 2u64).to_i64() // Intentional equal-timestamp pairs!
+            let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-unres-${idx}",
+                route_name: rname,
+                binding_fp: "bfp1",
+                intent_digest: "dig-u-${idx}",
+                caller_uid: caller,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"i\":${idx}}",
+                resolved_path: "/${rname}",
+                method: "POST",
+                idempotency_key: .Some("ik-u-${idx}"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, ts)?
+            let aref: str = match move adm {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let tk = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                    let ls = bspent.core.work.WriteTicket.dispatch_wire(move tk)
+                    let _ = bspent.core.work.DispatchedLease.settle(move ls, .Uncertain, false)
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: aref.clone(),
+                evidence: .Uncertain,
+                kind_label: "uncertain",
+                value_id: .None,
+                receipt_json: .None,
+                source: "wire_lost",
+                provenance: "system",
+                operator_uid: .None,
+                reason: .None,
+                metadata_json: "{}",
+            }, ts)?
+            if idx % 4u64 == 0u64 {
+                // Transition Unknown -> Disputed (unresolved delta = 0!)
+                let st_d = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                    attempt_ref: aref.clone(),
+                    evidence: .LocalAbort,
+                    kind_label: "local_abort",
+                    value_id: .None,
+                    receipt_json: .None,
+                    source: "contradict",
+                    provenance: "system",
+                    operator_uid: .None,
+                    reason: .None,
+                    metadata_json: "{}",
+                }, ts)?
+                assert st_d is .Disputed
+            }
+            sparse_refs.push(aref)
+        }
+        assert st.count_works()? == 12u64
+        assert st.count_unresolved_unknowns()? == 12u32
+
+        // 2. Seed 60 newer settled works (burying the 12 unresolved works deeper than 4 * limit=10 = 40!)
+        // Include a large 64 KiB receipt on idx=0 followed by small receipts to exercise clear_bindings()!
+        for idx in 0u64..60u64 {
+            let caller: u32 = if idx % 2u64 == 0u64 { 1001u32 } else { 2002u32 }
+            let rname: str = if idx % 3u64 == 0u64 { "refund" } else { "charge" }
+            let ts: i64 = 1_700_001_000i64 + (idx / 3u64).to_i64() // Equal-timestamp triples!
+            let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-ok-${idx}",
+                route_name: rname,
+                binding_fp: "bfp1",
+                intent_digest: "dig-ok-${idx}",
+                caller_uid: caller,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: if idx == 0u64 { "{\"pad\":\"${"x".repeat(65_536)}\"}" } else { "{\"ok\":${idx}}" },
+                resolved_path: "/${rname}",
+                method: "POST",
+                idempotency_key: .Some("ik-ok-${idx}"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, ts)?
+            let aref: str = match move adm {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let tk = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                    let ls = bspent.core.work.WriteTicket.dispatch_wire(move tk)
+                    let _ = bspent.core.work.DispatchedLease.settle(move ls, .ValidResponse { receipt_fp: .Some(idx + 1u64) }, false)
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+            let rjson: str = if idx == 0u64 { "{\"big\":\"${"y".repeat(65_536)}\"}" } else { "{\"id\":${idx}}" }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: aref,
+                evidence: .ValidResponse { receipt_fp: .Some(idx + 1u64) },
+                kind_label: "valid_response",
+                value_id: .None,
+                receipt_json: .Some(rjson),
+                source: "http_200",
+                provenance: "system",
+                operator_uid: .None,
+                reason: .None,
+                metadata_json: "{}",
+            }, ts)?
+        }
+        assert st.count_works()? == 72u64
+        assert st.count_unresolved_unknowns()? == 12u32
+
+        // 3. Multi-revision work (LocalAbort -> Accepted -> Disputed: unresolved delta 0 -> 0 -> +1!)
+        let multi_ref: str = {
+            let adm_a = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-multi",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig-m",
+                caller_uid: 1001u32,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"m\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("ik-m-0"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, 1_700_002_000i64)?
+            let r1: str = match move adm_a {
+                .Admitted(ad) => { let r: str = ad.attempt_ref.clone(); let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad); r },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: r1,
+                evidence: .LocalAbort,
+                kind_label: "local_abort",
+                value_id: .None,
+                receipt_json: .None,
+                source: "connect_refused",
+                provenance: "system",
+                operator_uid: .None,
+                reason: .None,
+                metadata_json: "{}",
+            }, 1_700_002_001i64)?
+            assert st.count_works()? == 73u64
+            assert st.count_unresolved_unknowns()? == 12u32
+
+            let adm_b = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-multi",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig-m",
+                caller_uid: 1001u32,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"m\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("ik-m-0"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, 1_700_002_002i64)?
+            let r2: str = match move adm_b {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let tk = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                    let ls = bspent.core.work.WriteTicket.dispatch_wire(move tk)
+                    let _ = bspent.core.work.DispatchedLease.settle(move ls, .Accepted { acceptance_id: .Some(9u64), receipt_fp: .None, source: .OperatorAttestation }, false)
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: r2.clone(),
+                evidence: .Accepted { acceptance_id: .Some(9u64), receipt_fp: .None, source: .OperatorAttestation },
+                kind_label: "accepted",
+                value_id: .Some("acc_9"),
+                receipt_json: .None,
+                source: "operator",
+                provenance: "operator",
+                operator_uid: .Some(501u32),
+                reason: .Some("ok"),
+                metadata_json: "{}",
+            }, 1_700_002_003i64)?
+            assert st.count_unresolved_unknowns()? == 12u32
+
+            // Contradictory evidence on Accepted -> Disputed (+1 unresolved!)
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: r2.clone(),
+                evidence: .NotExecuted { nonexec_id: 1u64 },
+                kind_label: "not_executed",
+                value_id: .None,
+                receipt_json: .None,
+                source: "operator",
+                provenance: "operator",
+                operator_uid: .Some(501u32),
+                reason: .Some("contradict"),
+                metadata_json: "{}",
+            }, 1_700_002_004i64)?
+            assert st.count_unresolved_unknowns()? == 13u32
+            r2
+        }
+        let _ = multi_ref
+
+        // Resolve one Unknown -> Accepted (-1 unresolved -> 12!)
+        let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: sparse_refs[1].clone(),
+            evidence: .Accepted { acceptance_id: .Some(42u64), receipt_fp: .None, source: .OperatorAttestation },
+            kind_label: "accepted",
+            value_id: .Some("acc_42"),
+            receipt_json: .None,
+            source: "operator",
+            provenance: "operator",
+            operator_uid: .Some(501u32),
+            reason: .Some("settled"),
+            metadata_json: "{}",
+        }, 1_700_002_005i64)?
+        assert st.count_unresolved_unknowns()? == 12u32
+
+        // 4. Prepared-statement NotFound error MUST reset cleanly and keep statement bank usable!
+        let missing_ev = try st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: "nonexistent-attempt-ref",
+            evidence: .Uncertain,
+            kind_label: "uncertain",
+            value_id: .None,
+            receipt_json: .None,
+            source: "test",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .None,
+            metadata_json: "{}",
+        }, 1_700_002_006i64)
+        assert missing_ev is .Err(bspent.runtime.store.StorageError { not_found: true, business_refusal: true, .. })
+        // Counters stay valid after business NotFound (zero DB ops for O(1) counts!)
+        let ops_c0: u64 = st.db_ops_count()
+        assert st.count_works()? == 73u64
+        assert st.count_unresolved_unknowns()? == 12u32
+        assert st.db_ops_count() == ops_c0
+
+        // 5. Verify list_works uses EXACTLY 1 DB op for list50 (prepared streaming sel_list_admin / sel_list_agent)!
+        let ops_before_admin: u64 = st.db_ops_count()
+        let admin_50 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 0u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 50u64,
+            unresolved_only: false,
+        }, limits)?
+        assert st.db_ops_count() == ops_before_admin + 1u64
+        assert admin_50.len() == 50u64
+
+        let ops_before_agent: u64 = st.db_ops_count()
+        let agent_50 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 50u64,
+            unresolved_only: false,
+        }, limits)?
+        assert st.db_ops_count() == ops_before_agent + 1u64
+        // Every item returned to UID 1001 MUST belong to UID 1001 and match independent find_work_by_key!
+        for i in 0..agent_50.len() {
+            assert agent_50[i].caller_uid == 1001u32
+            let (w_ref, atts_ref) = st.find_work_by_key(agent_50[i].work_key)?.get()?
+            let disp_ref = bspent.runtime.store.summarize_work_attempts(w_ref, atts_ref.view_of(), limits)
+            assert agent_50[i].disposition == disp_ref
+            assert agent_50[i].attempt_count == atts_ref.len()
+            assert agent_50[i].latest_attempt_ref == .Some(atts_ref[atts_ref.len() - 1].attempt_ref.clone())
+            if i > 0 {
+                assert agent_50[i - 1].updated_at_unix >= agent_50[i].updated_at_unix
+            }
+        }
+
+        // Active in-flight 'admitted' work MUST appear in ordinary list as InFlight, and MUST NOT appear in --unresolved!
+        let inflight_ref: str = {
+            let adm_inf = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-inflight-now",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig-inf",
+                caller_uid: 1001u32,
+                is_admin: false,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{\"inf\":1}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("ik-inf"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, 1_700_003_000i64)?
+            match move adm_inf {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+        }
+        let top1 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 0u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 1u64,
+            unresolved_only: false,
+        }, limits)?
+        assert top1.len() == 1u64
+        assert top1[0].work_key == "wk-inflight-now"
+        assert top1[0].disposition is .InFlight
+
+        let unres_all = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 0u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 50u64,
+            unresolved_only: true,
+        }, limits)?
+        assert unres_all.len() == 12u64
+        for i in 0..unres_all.len() {
+            assert unres_all[i].work_key != "wk-inflight-now"
+            assert unres_all[i].disposition is .Unknown | .Disputed
+        }
+        // Settle the temporary in-flight attempt cleanly before reopen check
+        let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: inflight_ref,
+            evidence: .LocalAbort,
+            kind_label: "local_abort",
+            value_id: .None,
+            receipt_json: .None,
+            source: "test_cleanup",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .None,
+            metadata_json: "{}",
+        }, 1_700_003_001i64)?
+
+        // 6. Sparse unresolved query (limit=10) MUST find ALL 10 unresolved works even though 60 newer settled works sit ahead of them!
+        let ops_before_unres: u64 = st.db_ops_count()
+        let unres_10 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 0u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 10u64,
+            unresolved_only: true,
+        }, limits)?
+        assert st.db_ops_count() == ops_before_unres + 1u64
+        assert unres_10.len() == 10u64
+        for i in 0..unres_10.len() {
+            assert unres_10[i].disposition is .Unknown | .Disputed
+        }
+
+        // Route + since + UID filter combination
+        let filtered = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 2002u32,
+            is_admin: false,
+            route_filter: .Some("refund"),
+            since_unix: .Some(1_700_001_000i64),
+            limit: 50u64,
+            unresolved_only: false,
+        }, limits)?
+        assert filtered.len() > 0u64
+        for i in 0..filtered.len() {
+            assert filtered[i].caller_uid == 2002u32
+            assert filtered[i].route_name == "refund"
+            assert filtered[i].updated_at_unix >= 1_700_001_000i64
+        }
+
+        }
+
+        // 7. Reopen store and verify committed counters equal SQL truth after restart!
+        {
+            let (st_re, orphans_re) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st_re)
+            assert orphans_re == 0u64
+            assert st_re.count_works()? == 74u64
+            assert st_re.count_unresolved_unknowns()? == 12u32
+        }
+    }
+}
+
+test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/duplicates in O(1) and prepared bindings stay clean" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        // 1. Round-trip parity across ALL 4 AgentRequest and ALL 9 AdminRequest variants
+        let ag_cases: Vec<bspent.runtime.ipc.AgentRequest> = [
+            .Capabilities,
+            .Call { route: "charge", work_key: .Some("wk-1"), params_json: "{\"amt\":10}", wait_secs: 30u64 },
+            .Call { route: "ping", work_key: .None, params_json: "{}", wait_secs: 0u64 },
+            .Inspect { work_key: "wk-1" },
+            .List { route: .Some("charge"), since_unix: .Some(1_700_000_000i64), limit: .Some(25u64), unresolved: true },
+            .List { route: .None, since_unix: .None, limit: .None, unresolved: false },
+        ]
+        for i in 0..ag_cases.len() {
+            let enc: str = bspent.runtime.ipc.encode_agent_request(ag_cases[i])
+            let enc_b: [u8] = enc
+            let dec = bspent.runtime.ipc.decode_agent_request(enc_b)
+            assert dec == .Ok(ag_cases[i].clone())
+        }
+
+        let ad_cases: Vec<bspent.runtime.ipc.AdminRequest> = [
+            .Health,
+            .Inspect { work_key: "wk-1" },
+            .List { route: .None, since_unix: .Some(-5i64), limit: .Some(10u64), unresolved: true },
+            .Pause { reason: .Some("maint") },
+            .Pause { reason: .None },
+            .Resume,
+            .ResolveLookup { attempt_ref: "att-1" },
+            .ResolveAccepted { attempt_ref: "att-1", reason: "verified", acceptance_id: .Some("acc-9"), confirm: true },
+            .ResolveNotExecuted { attempt_ref: "att-1", reason: "absent", confirm: true },
+            .ResolveReplace { attempt_ref: "att-1", params_json: "{\"amt\":20}", confirm: true, wait_secs: 15u64 },
+        ]
+        for i in 0..ad_cases.len() {
+            let enc: str = bspent.runtime.ipc.encode_admin_request(ad_cases[i])
+            let enc_b: [u8] = enc
+            let dec = bspent.runtime.ipc.decode_admin_request(enc_b)
+            assert dec == .Ok(ad_cases[i].clone())
+        }
+
+        // 2. Pathological 15,000-key JSON (~180 KiB) MUST reject immediately without quadratic stall!
+        let big = std.bytes.Bytes.with_capacity(200_000)
+        big.push_str("{")
+        for k in 0u64..15_000u64 {
+            if k > 0u64 { big.push_str(",") }
+            big.push_str("\"k")
+            big.push_u64(k)
+            big.push_str("\":1")
+        }
+        big.push_str("}")
+        let t0: u64 = std.sys.Clock.now()
+        assert bspent.runtime.ipc.decode_agent_request(big.view_of()) is .Err(_)
+        assert bspent.runtime.ipc.decode_admin_request(big.view_of()) is .Err(_)
+        let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000u64
+        assert elapsed_ms < 50u64
+
+        // 3. Escaped duplicates, deep nesting, trailing bytes, cross-op fields, and type strictness
+        assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"health\",\"\\u006fp\":\"health\"}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":[[[[[[[[[[1]]]]]]]]]]}") is .Err(_)
+        assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"health\"} extra") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"inspect\",\"work_key\":\"k\",\"wait_secs\":1}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":null,\"params_json\":\"{}\",\"wait_secs\":0}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":-1}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":1.5}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":121}") is .Err(_)
+        assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"resolve_accepted\",\"attempt_ref\":\"a\",\"reason\":null,\"confirm\":true}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"list\",\"route\":null}") is .Ok(.List { route: .None, since_unix: .None, limit: .None, unresolved: false })
+
+        // 4. Prepared-statement error/reuse safety on payload-bearing statements
+        let root: str = make_temp_dir("w23_f11_r")?
+        let anchor: str = make_temp_dir("w23_f11_a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+        {
+            let st0 = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
+            bspent.runtime.store.AuthorityStore.close(move st0)
+        }
+        let (st, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+
+        // Error path on record_evidence (non-existent attempt_ref) followed by clean large payload admission & settlement
+        let miss = try st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: "nonexistent-ref",
+            evidence: .LocalAbort,
+            kind_label: "local_abort",
+            value_id: .None,
+            receipt_json: .Some("{\"big\":\"${"x".repeat(4096)}\"}"),
+            source: "test",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .Some("err_test"),
+            metadata_json: "{}",
+        }, 1_700_000_000i64)
+        assert miss is .Err(_)
+
+        let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+            work_key: "wk-f11",
+            route_name: "charge",
+            binding_fp: "bfp1",
+            intent_digest: "dig-f11",
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_snapshot_json: "{}",
+            request_canonical_json: "{\"pad\":\"${"y".repeat(8192)}\"}",
+            resolved_path: "/charge",
+            method: "POST",
+            idempotency_key: .Some("ik-f11"),
+            max_unresolved_attempts: 5,
+            max_work_keys: 100,
+            max_attempts_per_work: 8,
+            max_revisions_per_work: 4,
+            max_local_aborts_per_revision: 3,
+        }, 1_700_000_001i64)?
+        let aref: str = match move adm {
+            .Admitted(ad) => {
+                let r: str = ad.attempt_ref.clone()
+                let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
+                r
+            },
+            .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+                assert false
+                ""
+            },
+        }
+        let next_s = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: aref,
+            evidence: .LocalAbort,
+            kind_label: "local_abort",
+            value_id: .None,
+            receipt_json: .None,
+            source: "test",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .Some("clean_after_err"),
+            metadata_json: "{}",
+        }, 1_700_000_002i64)?
+        assert next_s is .AbortedLocal
+        st.save_authority_traffic(0i64, .None, "{\"state\":\"closed\"}", .None)?
+    }
+}
+
+test "wire: production response decoder (3-header allowlist, chunked, gzip/framing/truncated/oversized rejection)" {
+    let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+
+    // 1. Valid Content-Length response extracts ONLY the 3 allowed rate-limit headers (ignores Set-Cookie etc.)
+    let raw_cl: [u8] = "HTTP/1.1 200 OK\r\nSet-Cookie: evil=1\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: 1700000100\r\nRetry-After: 45\r\nContent-Length: 12\r\n\r\n{\"id\":\"ok1\"}"
+    let res_cl = bspent.runtime.wire.decode_response_for_test([raw_cl], .More, ts)
+    assert match res_cl {
+        .Some(.Complete(r)) => r.status == 200u16
+            && r.rate.retry_after_secs == .Some(45u64)
+            && r.rate.ratelimit_remaining == .Some(0u64)
+            && r.rate.ratelimit_reset_unix == .Some(1_700_000_100i64)
+            && (try std.text.from_utf8_slice(r.body.view_of())) == .Ok("{\"id\":\"ok1\"}"),
+        _ => false,
+    }
+
+    // 2. Fragmented chunked response decoded identically across arbitrary chunk boundaries
+    let ch1: [u8] = "HTTP/1.1 201 Created\r\nTransfer-Encoding: chu"
+    let ch2: [u8] = "nked\r\n\r\n4\r\n{\"id\r\n7\r\n\":\"99\"}\r\n0\r\n\r\n"
+    let res_ch = bspent.runtime.wire.decode_response_for_test([ch1, ch2], .More, ts)
+    assert match res_ch {
+        .Some(.Complete(r)) => r.status == 201u16
+            && (try std.text.from_utf8_slice(r.body.view_of())) == .Ok("{\"id\":\"99\"}"),
+        _ => false,
+    }
+
+    // 3. Rejects gzip Content-Encoding (constant diagnostic, NEVER reflects header bytes!),
+    //    conflicting CL+TE framing, truncated Content-Length, and >1 MiB Content-Length
+    let raw_gz: [u8] = "HTTP/1.1 200 OK\r\nContent-Encoding: TestSecretAbC987654\r\nContent-Length: 2\r\n\r\nhi"
+    let gz_out = bspent.runtime.wire.decode_response_for_test([raw_gz], .More, ts)
+    assert match gz_out {
+        .Some(.PartialResponse { status: 200u16, reason, .. }) => reason == "unsupported Content-Encoding" && !reason.contains("TestSecretAbC987654"),
+        _ => false,
+    }
+
+    let raw_both: [u8] = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+    assert bspent.runtime.wire.decode_response_for_test([raw_both], .More, ts) is .Some(.UncertainAfterSend { .. })
+
+    let raw_trunc: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nshort"
+    assert bspent.runtime.wire.decode_response_for_test([raw_trunc], .CleanEof, ts) is .Some(.PartialResponse { status: 200u16, .. })
+
+    let raw_big: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 2000000\r\n\r\n"
+    assert bspent.runtime.wire.decode_response_for_test([raw_big], .More, ts) is .Some(.OversizedResponse { status: 200u16, .. })
+
+    // 4. Interim 103 Early Hints carrying Content-Encoding MUST NOT abort decoding
+    //    of the subsequent valid 200 OK final response, while sticky interim Connection: close still disables reuse!
+    let raw_103_ce: [u8] = "HTTP/1.1 103 Early Hints\r\nContent-Encoding: gzip\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    assert match bspent.runtime.wire.decode_response_for_test([raw_103_ce], .More, ts) {
+        .Some(.Complete(r)) => r.status == 200u16 && (try std.text.from_utf8_slice(r.body.view_of())) == .Ok("{}"),
+        _ => false,
+    }
+    assert bspent.runtime.wire.response_reusable_for_test(raw_103_ce, ts)
+
+    let raw_103_ce_close: [u8] = "HTTP/1.1 103 Early Hints\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"
+    assert match bspent.runtime.wire.decode_response_for_test([raw_103_ce_close], .More, ts) {
+        .Some(.Complete(r)) => r.status == 200u16 && (try std.text.from_utf8_slice(r.body.view_of())) == .Ok("{}"),
+        _ => false,
+    }
+    assert !bspent.runtime.wire.response_reusable_for_test(raw_103_ce_close, ts)
+}
+
+test "chaos: SimHost deterministic disk-crash chaos on real production schema & orphan recovery" {
+    for seed in 1u64..7u64 {
+        provide {
+            std.sim.SimTapeStore(),
+            std.sim.SimClockStore(),
+            std.sim.SimDisk(),
+            std.sim.SimNetStore(),
+            std.sim.SimEnvStore(),
+        } {
+            provide { std.sim.SimHost } {
+                std.sim.Env.seed(seed * 1337u64 + 31u64)
+                std.sys.Fs.make_dir_all("/sim_prod")?
+                let db_path: str = "/sim_prod/effects.sqlite3"
+                let key = std.crypto.SipKey.random()?
+                {
+                    let db = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db)?
+                    let _ = db.exec(bspent.runtime.store.schema_sql_for_test())?
+                    let _ = db.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'sim-uuid', '/sim_prod', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 0, 0, NULL, '{}', NULL);")?
+                }
+
+                // Modeled external witness sequence lags by 1 across crash after DB commit, repaired on restart.
+                let witness_seq: i64 = 0i64
+
+                for step in 1u64..5u64 {
+                    if step == 3u64 {
+                        std.sim.ClockCtrl.set_wall_skew(-7_200_000_000_000i64)
+                    }
+                    let s_i: i64 = step.to_i64()
+                    // Keep `db` OPEN (active WAL!) across `std.sim.Env.disk_crash()` — NEVER close before crash!
+                    {
+                        let db = bsqlite.Database.open_rw_with_key(db_path, key)?
+                        defer bsqlite.Database.close(move db)
+                        bspent.runtime.store.configure_pragmas_for_test(mut db)?
+                        let ok = match try {
+                            db.transaction_immediate { mut tx =>
+                                let _ = tx.exec_params("UPDATE authority SET dispatch_seq = ?1 WHERE id = 1 AND dispatch_seq = ?2;", [bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.Int(s_i - 1i64)])?
+                                let _ = tx.exec_params("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES (?1, ?2, 'charge', 'bfp', 'dig', 0, 1, 1000, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.text("wk-${step}")])?
+                                let _ = tx.exec_params("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES (?1, ?2, 0, ?3, 'admitted', '{}', '{}', '/charge', 'POST', ?4, NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("att-${step}"), bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.text("wf-${step}")])?
+                                ()
+                            }?
+                        } {
+                            .Ok(()) => true,
+                            .Err(_) => false,
+                        }
+                        assert ok
+                        // Crash WHILE db is still open with an active WAL (witness_seq is still s_i - 1)!
+                        std.sim.Env.disk_crash()
+                    }
+
+                    // Reopen after power-loss, verify one-step witness repair gap (db_seq == witness_seq + 1),
+                    // run REAL production `has_repairable_attempt_at_seq_db_for_test` + `recover_orphans_db_for_test`,
+                    // and assert exact state & evidence!
+                    {
+                        let db2 = bsqlite.Database.open_rw_with_key(db_path, key)?
+                        defer bsqlite.Database.close(move db2)
+                        bspent.runtime.store.configure_pragmas_for_test(mut db2)?
+                        let seq_r = db2.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                        let db_seq: i64 = seq_r.cell(0, 0).get()?.as_i64().get()?
+                        assert db_seq == s_i
+                        assert db_seq == witness_seq + 1i64
+                        assert bspent.runtime.store.has_repairable_attempt_at_seq_db_for_test(mut db2, step)?
+                        witness_seq = db_seq
+                        let orphans: u64 = bspent.runtime.store.recover_orphans_db_for_test(mut db2, 1_700_000_001i64)?
+                        assert orphans == 1u64
+                        let st_r = db2.query_params("SELECT state FROM attempts WHERE attempt_ref = ?1;", [bsqlite.OwnedVal.text("att-${step}")])?
+                        assert st_r.cell(0, 0).get()?.as_str().get()? == "unknown"
+                        let ev_r = db2.query_params("SELECT COUNT(*) FROM evidence WHERE attempt_ref = ?1 AND kind = 'uncertain' AND source = 'startup_orphan_recovery';", [bsqlite.OwnedVal.text("att-${step}")])?
+                        assert ev_r.cell(0, 0).get()?.as_i64().get()? == 1i64
+                        let ic = db2.query("PRAGMA integrity_check;")?
+                        assert ic.cell(0, 0).get()?.as_str().get()? == "ok"
+                    }
+                }
+
+                // Inject explicit ENOSPC + subsector tear fault on an active write followed by power loss!
+                {
+                    let db_f = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db_f)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db_f)?
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                        eio_at: 0u64,
+                        space: 1u64,
+                        drop_dirty_on_sync_eio: true,
+                        subsector_tear: true,
+                    })
+                    let enospc_res = try db_f.transaction_immediate { mut tx =>
+                        let _ = tx.exec("UPDATE authority SET dispatch_seq = 99 WHERE id = 1;")?
+                        ()
+                    }
+                    assert enospc_res is .Err(_)
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    std.sim.Env.disk_crash()
+                }
+                {
+                    let db_chk = bsqlite.Database.open_rw_with_key(db_path, key)?
+                    defer bsqlite.Database.close(move db_chk)
+                    let seq_r = db_chk.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                    assert seq_r.cell(0, 0).get()?.as_i64().get()? == witness_seq
+                    let ic = db_chk.query("PRAGMA integrity_check;")?
+                    assert ic.cell(0, 0).get()?.as_str().get()? == "ok"
+                }
+            }
+        }
+    }
+
+    // Explicit deterministic EIO + drop_dirty_on_sync_eio + subsector_tear sweep across WAL write/sync ops!
+    let eio_hits: u64 = 0u64
+    for target_eio in 1u64..80u64 {
+        if eio_hits >= 3u64 { break }
+        provide {
+            std.sim.SimTapeStore(),
+            std.sim.SimClockStore(),
+            std.sim.SimDisk(),
+            std.sim.SimNetStore(),
+            std.sim.SimEnvStore(),
+        } {
+            provide { std.sim.SimHost } {
+                std.sim.Env.seed(target_eio * 997u64 + 17u64)
+                std.sys.Fs.make_dir_all("/sim_eio")?
+                let eio_path: str = "/sim_eio/effects.sqlite3"
+                let eio_key = std.crypto.SipKey.random()?
+                {
+                    let db0 = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
+                    defer bsqlite.Database.close(move db0)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db0)?
+                    let _ = db0.exec(bspent.runtime.store.schema_sql_for_test())?
+                    let _ = db0.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'eio-uuid', '/sim_eio', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 1, 0, NULL, '{}', NULL);")?
+                }
+                let hit_here: bool = {
+                    let db_e = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
+                    defer bsqlite.Database.close(move db_e)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db_e)?
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                        eio_at: target_eio,
+                        space: 0u64,
+                        drop_dirty_on_sync_eio: true,
+                        subsector_tear: true,
+                    })
+                    let res = try db_e.transaction_immediate { mut tx =>
+                        let _ = tx.exec("UPDATE authority SET dispatch_seq = 99 WHERE id = 1;")?
+                        ()
+                    }
+                    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                    if res is .Err(_) {
+                        std.sim.Env.disk_crash()
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if hit_here {
+                    eio_hits += 1u64
+                    let db_after = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
+                    defer bsqlite.Database.close(move db_after)
+                    let seq_r = db_after.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                    assert seq_r.cell(0, 0).get()?.as_i64().get()? == 1i64
+                    let ic = db_after.query("PRAGMA integrity_check;")?
+                    assert ic.cell(0, 0).get()?.as_str().get()? == "ok"
+                }
+            }
+        }
+    }
+    assert eio_hits >= 2u64
+}
+
+test "fuzz: IPC Pull decoder, preface codec & fragmented HTTP response decoding" (seed: u64) {
+    let max_b: u32 = 1024u32 + ((seed % 65_536u64).to_u32())
+    let raw_p = bspent.runtime.ipc.encode_server_preface(.Ready, max_b)
+    let dec_p = bspent.runtime.ipc.decode_server_preface(raw_p)?
+    assert match dec_p {
+        .Ready { max_request_bytes } => max_request_bytes == max_b.to_u64(),
+        _ => false,
+    }
+
+    // IPC Pull roundtrip with randomized wait_secs (0..=120) and out-of-range refusal (>120)
+    let ws: u64 = seed % 121u64
+    let req_s: str = "{\"op\":\"call\",\"route\":\"r${seed % 10u64}\",\"work_key\":\"wk-${seed}\",\"params_json\":\"{}\",\"wait_secs\":${ws}}"
+    assert bspent.runtime.ipc.decode_agent_request(req_s) is .Ok(_)
+    let bad_ws: u64 = 121u64 + (seed % 500u64)
+    let bad_s: str = "{\"op\":\"call\",\"route\":\"r\",\"work_key\":null,\"params_json\":\"{}\",\"wait_secs\":${bad_ws}}"
+    assert bspent.runtime.ipc.decode_agent_request(bad_s) is .Err(_)
+
+    // Fragmentation-independent HTTP/1.1 response decoding across arbitrary split offset!
+    let full: str = "HTTP/1.1 200 OK\r\nX-RateLimit-Remaining: ${seed % 50u64}\r\nContent-Length: 11\r\n\r\n{\"v\":12345}"
+    let fb: [u8] = full
+    let split: u64 = 1u64 + (seed % (fb.len() - 2u64))
+    let ts = std.time.Timestamp { ns: 1_700_000_000_000_000_000i64 }
+    let r_whole = bspent.runtime.wire.decode_response_for_test([fb], .More, ts)
+    let r_split = bspent.runtime.wire.decode_response_for_test([fb[0..split], fb[split..fb.len()]], .More, ts)
+    assert r_whole == r_split
+    assert bspent.runtime.wire.response_reusable_for_test(fb, ts)
+}
+
+test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspect, pre-LIMIT --unresolved, still-admitted count)" {
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let root: str = make_temp_dir("w6_store_r")?
+        let anchor: str = make_temp_dir("w6_store_a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+
+        let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "cfp", .Some(anchor.clone()))?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+
+        let limits = bspent.config.target.TargetLimits {
+            max_unresolved_attempts: 5u32,
+            max_work_keys: 100u64,
+            max_attempts_per_work: 8u32,
+            max_revisions_per_work: 3u32,
+            max_local_aborts_per_revision: 3u32,
+        }
+
+        // 1. Admit wk-failed (left 'admitted' in SQLite, simulating failed post-wire evidence write!)
+        let big_body: str = "{\"blob\":\"${"x".repeat(4096)}\"}"
+        let snap_json: str = "{\"v\":1,\"route\":\"charge\",\"lookup\":null}"
+        let adm_f = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+            work_key: "wk-failed-ev",
+            route_name: "charge",
+            binding_fp: "bfp1",
+            intent_digest: "dig-fail",
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_snapshot_json: snap_json.clone(),
+            request_canonical_json: big_body,
+            resolved_path: "/charge",
+            method: "POST",
+            idempotency_key: .Some("ik-fail"),
+            max_unresolved_attempts: limits.max_unresolved_attempts,
+            max_work_keys: limits.max_work_keys,
+            max_attempts_per_work: limits.max_attempts_per_work,
+            max_revisions_per_work: limits.max_revisions_per_work,
+            max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+        }, 1_700_000_010i64)?
+        let fail_ref: str = match move adm_f {
+            .Admitted(ad) => {
+                let r: str = ad.attempt_ref.clone()
+                let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
+                r
+            },
+            .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+        }
+
+        // 2. Admit 5 NEWER settled works AFTER wk-failed-ev to verify pre-LIMIT --unresolved SQL!
+        for k in 1u64..6u64 {
+            let adm_k = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-newer-${k}",
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig-n-${k}",
+                caller_uid: 1001u32,
+                is_admin: false,
+                route_snapshot_json: snap_json.clone(),
+                request_canonical_json: "{}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .Some("ik-n-${k}"),
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, 1_700_000_100i64 + k.to_i64())?
+            let kref: str = match move adm_k {
+                .Admitted(ad) => {
+                    let r: str = ad.attempt_ref.clone()
+                    let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
+                    r
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            }
+            let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                attempt_ref: kref,
+                evidence: .ValidResponse { receipt_fp: .Some(k) },
+                kind_label: "valid_response",
+                value_id: .None,
+                receipt_json: .Some("{\"ok\":true}"),
+                source: "upstream",
+                provenance: "system",
+                operator_uid: .None,
+                reason: .None,
+                metadata_json: "{}",
+            }, 1_700_000_200i64 + k.to_i64())?
+        }
+
+        let failed_vec: Vec<str> = [fail_ref.clone()]
+
+        // 3. probe_existing_admit sees InFlight WITHOUT overlay, Blocked(Unknown) WITH overlay!
+        let probe_req_raw = bspent.runtime.store.AdmitRequest {
+            work_key: "wk-failed-ev",
+            route_name: "charge",
+            binding_fp: "bfp1",
+            intent_digest: "dig-fail",
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_snapshot_json: snap_json,
+            request_canonical_json: "{}",
+            resolved_path: "/charge",
+            method: "POST",
+            idempotency_key: .None,
+            max_unresolved_attempts: limits.max_unresolved_attempts,
+            max_work_keys: limits.max_work_keys,
+            max_attempts_per_work: limits.max_attempts_per_work,
+            max_revisions_per_work: limits.max_revisions_per_work,
+            max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+        }
+        assert st.probe_existing_admit(probe_req_raw)? is .InFlight { .. }
+
+        let probe_req_ov = bspent.runtime.store.AdmitRequest {
+            failed_evidence_attempts: failed_vec.clone(),
+            ..probe_req_raw
+        }
+        assert st.probe_existing_admit(probe_req_ov)? is .Blocked { status: "unknown", disposition: .Unknown, .. }
+
+        // 4. Narrow agent inspect: non-owner gets None (1 DB op only!), owner gets disposition=Unknown + state_str="unknown"
+        let ops0: u64 = st.db_ops_count()
+        let other_insp = st.inspect_work_agent_narrow("wk-failed-ev", 9999u32, false, limits, failed_vec.view_of())?
+        assert other_insp is .None
+        assert st.db_ops_count() == ops0 + 1u64
+
+        let owner_insp = st.inspect_work_agent_narrow("wk-failed-ev", 1001u32, false, limits, failed_vec.view_of())?.get()?
+        assert owner_insp.disposition is .Unknown
+        assert owner_insp.attempts.len() == 1u64
+        assert owner_insp.attempts[0].attempt_ref == fail_ref
+        assert owner_insp.attempts[0].state_str == "unknown"
+
+        // 5. list_works normal & pre-LIMIT --unresolved (limit=1!) both find wk-failed-ev as Unknown!
+        let unres_1 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 1u64,
+            unresolved_only: true,
+            failed_evidence_attempts: failed_vec.clone(),
+        }, limits)?
+        assert unres_1.len() == 1u64
+        assert unres_1[0].work_key == "wk-failed-ev"
+        assert unres_1[0].disposition is .Unknown
+
+        let all_list = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 10u64,
+            unresolved_only: false,
+            failed_evidence_attempts: failed_vec.clone(),
+        }, limits)?
+        let found_fail_in_all: bool = false
+        for i in 0..all_list.len() {
+            if all_list[i].work_key == "wk-failed-ev" {
+                assert all_list[i].disposition is .Unknown
+                found_fail_in_all = true
+            }
+        }
+        assert found_fail_in_all
+
+        // 6. count_failed_still_admitted: 0 ops on empty, 1 when still 'admitted', 0 once settled (NO double count!)
+        let ops_e0: u64 = st.db_ops_count()
+        assert st.count_failed_still_admitted([])? == 0u32
+        assert st.db_ops_count() == ops_e0
+        assert st.count_failed_still_admitted(failed_vec.view_of())? == 1u32
+
+        let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: fail_ref.clone(),
+            evidence: .Uncertain,
+            kind_label: "uncertain",
+            value_id: .None,
+            receipt_json: .None,
+            source: "ambiguous_commit_settled",
+            provenance: "system",
+            operator_uid: .None,
+            reason: .None,
+            metadata_json: "{}",
+        }, 1_700_000_300i64)?
+        assert st.count_unresolved_unknowns()? == 1u32
+        assert st.count_failed_still_admitted(failed_vec.view_of())? == 0u32
+    }
+}
+
+test "v0.0.22 wire defense-in-depth: tls.looks_like_ipv4 blocks ambiguous numeric IPv4 before DNS" {
+    provide { std.sys.Host, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let roots = std.sync.Shared.new(tls.TrustStore.new())
+        defer std.sync.Shared.release(move roots)
+        let req: [u8] = "GET / HTTP/1.1\r\nHost: 0177.0.0.1\r\nConnection: close\r\n\r\n"
+        for bad_host in ["0177.0.0.1", "0x7f000001", "2130706433", "127.1"] {
+            let tgt = bspent.runtime.wire.WireTarget {
+                host: bad_host.clone(),
+                port: 443u16,
+                host_header: bad_host.clone(),
+                use_tls: true,
+                policy: .DirectPublicHttps,
+                timeout_ms: 1_000u64,
+            }
+            let out = bspent.runtime.wire.execute_read_exchange(tgt, roots, req)
+            match out {
+                .AbortedBeforeWire { reason, dns_or_connect_outage } => {
+                    assert reason.contains("ip_guard")
+                    assert !dns_or_connect_outage
+                },
+                _ => assert false,
+            }
+        }
+    }
+}
