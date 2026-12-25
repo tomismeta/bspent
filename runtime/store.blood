@@ -1866,6 +1866,14 @@ pub fn AuthorityStore.admit_for_wire_verified(
     })
 }
 
+/// Typed application-level business refusal raised inside `transaction_immediate` callbacks so
+/// `bsqlite.Error` variants (such as engine `ResourceLimit`, `Usage`, or `NotFound`) can never
+/// collide with quota/state refusals or bypass the daemon storage-fault latch.
+priv struct StoreRefusal {
+    msg: str,
+    not_found: bool = false,
+}
+
 /// Applies typed evidence to an attempt inside `BEGIN IMMEDIATE` through `bspent.core.work.apply_evidence`
 /// using the narrow 6-column prepared settlement query and pre-compiled UPDATE/INSERT statements,
 /// maintaining committed unresolved counts accurately on commit.
@@ -1875,13 +1883,15 @@ pub fn AuthorityStore.record_evidence(
     now_unix: i64,
 ) -> bspent.core.work.AttemptState needs { std.sys.Fs } fails { StorageError } {
     s.db_ops_count += 1
-    let tx_res = try {
+    let (old_state, next_state): (bspent.core.work.AttemptState, bspent.core.work.AttemptState) = try {
         s.db.transaction_immediate<(bspent.core.work.AttemptState, bspent.core.work.AttemptState)> { mut tx =>
             let (wid, st_s, cur_rfp, cur_rjson, cur_acc, cur_ne): (str, str, Option<u64>, Option<str>, Option<str>, Option<str>) = {
                 defer { let _ = try s.stmts.sel_attempt_settle.reset(mut tx) }
                 s.stmts.sel_attempt_settle.bind(1u32, bsqlite.OwnedVal.text(input.attempt_ref.clone()))?
                 let sr = s.stmts.sel_attempt_settle.step(mut tx)?
-                if !(sr is .Row) { fail bsqlite.Error.NotFound }
+                if !(sr is .Row) {
+                    fail StoreRefusal { msg: "unknown attempt_ref '${input.attempt_ref}'", not_found: true }
+                }
                 let wid_v = s.stmts.sel_attempt_settle.column(0u32)?
                 let st_v = s.stmts.sel_attempt_settle.column(1u32)?
                 let rfp_v = s.stmts.sel_attempt_settle.column(2u32)?
@@ -1973,52 +1983,52 @@ pub fn AuthorityStore.record_evidence(
             exec_prepared_tx(mut s.stmts.upd_work_ts, mut tx, false)?
             (cur_state, next_state)
         }?
-    }
-    match tx_res {
-        .Ok((old_state, next_state)) => {
-            if s.counters_valid {
-                let was_u: bool = state_is_unresolved(old_state)
-                let now_u: bool = state_is_unresolved(next_state)
-                if !was_u && now_u {
-                    s.committed_unresolved += 1
-                } else if was_u && !now_u && s.committed_unresolved > 0 {
-                    s.committed_unresolved -= 1
-                }
-            }
-            next_state
-        },
-        .Err(bsqlite.Error.NotFound) => fail StorageError { msg: "unknown attempt_ref '${input.attempt_ref}'", not_found: true, business_refusal: true },
-        .Err(e) => {
+    } catch {
+        StoreRefusal { msg, not_found } => fail StorageError { msg, not_found, business_refusal: true },
+        e => {
             s.counters_valid = false
             fail bsql_commit_err("record_evidence", e)
         },
     }
+    if s.counters_valid {
+        let was_u: bool = state_is_unresolved(old_state)
+        let now_u: bool = state_is_unresolved(next_state)
+        if !was_u && now_u {
+            s.committed_unresolved += 1
+        } else if was_u && !now_u && s.committed_unresolved > 0 {
+            s.committed_unresolved -= 1
+        }
+    }
+    next_state
 }
 
-/// Atomically consumes one lookup budget slot before sending a positive lookup HTTP request.
-pub fn AuthorityStore.reserve_lookup_budget(
-    mut s: AuthorityStore,
+/// Shared transactional implementation for lookup budget reservation so `AuthorityStore` and
+/// `SimHost` storage-fault tests execute the exact same `BEGIN IMMEDIATE` + `StoreRefusal` path.
+pub fn reserve_lookup_budget_db_for_test(
+    mut db: bsqlite.Database,
     attempt_ref: str,
     max_lookups: u32,
     now_unix: i64,
 ) -> u32 needs { std.sys.Fs } fails { StorageError } {
     try {
-        s.db.transaction_immediate<u32> { mut tx =>
+        db.transaction_immediate<u32> { mut tx =>
             let rs = tx.query_params(
                 "SELECT lookup_count, state FROM attempts WHERE attempt_ref = ?1",
                 [bsqlite.OwnedVal.text(attempt_ref.clone())],
             )?
-            if rs.len() == 0 { fail bsqlite.Error.NotFound }
+            if rs.len() == 0 {
+                fail StoreRefusal { msg: "unknown attempt_ref '${attempt_ref}'", not_found: true }
+            }
             let .Some(cv) = rs.cell(0, 0) else { fail bsqlite.Error.Corrupt }
             let .Some(sv) = rs.cell(0, 1) else { fail bsqlite.Error.Corrupt }
             let .Some(cnt_i) = cv.as_i64() else { fail bsqlite.Error.Corrupt }
             let .Some(st_s) = sv.as_str() else { fail bsqlite.Error.Corrupt }
             if st_s != "unknown" {
-                fail bsqlite.Error.Usage
+                fail StoreRefusal { msg: "attempt is not in unknown state" }
             }
             let cnt: u32 = cnt_i.to_u32()
             if cnt >= max_lookups {
-                fail bsqlite.Error.ResourceLimit
+                fail StoreRefusal { msg: "lookup_limit_reached" }
             }
             let next_cnt: u32 = cnt + 1
             let _ = tx.exec_params(
@@ -2032,19 +2042,25 @@ pub fn AuthorityStore.reserve_lookup_budget(
             next_cnt
         }?
     } catch {
-        bsqlite.Error.NotFound => fail StorageError { msg: "unknown attempt_ref '${attempt_ref}'", not_found: true, business_refusal: true },
-        bsqlite.Error.ResourceLimit => fail StorageError { msg: "lookup_limit_reached", business_refusal: true },
-        bsqlite.Error.Usage => fail StorageError { msg: "attempt is not in unknown state", business_refusal: true },
+        StoreRefusal { msg, not_found } => fail StorageError { msg, not_found, business_refusal: true },
         e => fail bsql_commit_err("reserve_lookup_budget", e),
     }
 }
 
-/// Authorizes a replacement revision after confirmed non-execution (`resolve --replace`),
-/// enforcing transactionally that the referenced `attempt_ref` belongs to `current_revision` and
-/// is in `not_executed` state before incrementing `current_revision`/`revisions_used` and writing
-/// a durable operator audit evidence record linking the prior attempt to the replacement revision.
-pub fn AuthorityStore.authorize_replacement_audited(
+/// Atomically consumes one lookup budget slot before sending a positive lookup HTTP request.
+pub fn AuthorityStore.reserve_lookup_budget(
     mut s: AuthorityStore,
+    attempt_ref: str,
+    max_lookups: u32,
+    now_unix: i64,
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    reserve_lookup_budget_db_for_test(mut s.db, attempt_ref, max_lookups, now_unix)?
+}
+
+/// Shared transactional implementation for audited replacement authorization so `AuthorityStore`
+/// and `SimHost` storage-fault tests execute the exact same `BEGIN IMMEDIATE` + `StoreRefusal` path.
+pub fn authorize_replacement_audited_db_for_test(
+    mut db: bsqlite.Database,
     work_id: str,
     expected_attempt_ref: str,
     expected_revision: u32,
@@ -2054,12 +2070,14 @@ pub fn AuthorityStore.authorize_replacement_audited(
     now_unix: i64,
 ) -> u32 needs { std.sys.Fs } fails { StorageError } {
     try {
-        s.db.transaction_immediate<u32> { mut tx =>
+        db.transaction_immediate<u32> { mut tx =>
             let rs = tx.query_params(
                 "SELECT current_revision, revisions_used FROM works WHERE work_id = ?1",
                 [bsqlite.OwnedVal.text(work_id.clone())],
             )?
-            if rs.len() == 0 { fail bsqlite.Error.NotFound }
+            if rs.len() == 0 {
+                fail StoreRefusal { msg: "unknown work_id '${work_id}'", not_found: true }
+            }
             let .Some(cv) = rs.cell(0, 0) else { fail bsqlite.Error.Corrupt }
             let .Some(rv) = rs.cell(0, 1) else { fail bsqlite.Error.Corrupt }
             let .Some(cur_i) = cv.as_i64() else { fail bsqlite.Error.Corrupt }
@@ -2067,22 +2085,24 @@ pub fn AuthorityStore.authorize_replacement_audited(
             let cur_rev: u32 = cur_i.to_u32()
             let used: u32 = used_i.to_u32()
             if cur_rev != expected_revision {
-                fail bsqlite.Error.Usage
+                fail StoreRefusal { msg: "referenced attempt is not a confirmed not_executed attempt on current_revision" }
             }
             let ars = tx.query_params(
                 "SELECT intent_revision, state FROM attempts WHERE attempt_ref = ?1 AND work_id = ?2",
                 [bsqlite.OwnedVal.text(expected_attempt_ref.clone()), bsqlite.OwnedVal.text(work_id.clone())],
             )?
-            if ars.len() != 1 { fail bsqlite.Error.Usage }
+            if ars.len() != 1 {
+                fail StoreRefusal { msg: "referenced attempt is not a confirmed not_executed attempt on current_revision" }
+            }
             let .Some(arev_v) = ars.cell(0, 0) else { fail bsqlite.Error.Corrupt }
             let .Some(ast_v) = ars.cell(0, 1) else { fail bsqlite.Error.Corrupt }
             let .Some(arev_i) = arev_v.as_i64() else { fail bsqlite.Error.Corrupt }
             let .Some(ast_s) = ast_v.as_str() else { fail bsqlite.Error.Corrupt }
             if arev_i.to_u32() != cur_rev || ast_s != "not_executed" {
-                fail bsqlite.Error.Usage
+                fail StoreRefusal { msg: "referenced attempt is not a confirmed not_executed attempt on current_revision" }
             }
             if used >= max_revisions {
-                fail bsqlite.Error.ResourceLimit
+                fail StoreRefusal { msg: "max_revisions_per_work reached" }
             }
             let next_rev: u32 = cur_rev + 1
             let next_used: u32 = used + 1
@@ -2110,11 +2130,35 @@ pub fn AuthorityStore.authorize_replacement_audited(
             next_rev
         }?
     } catch {
-        bsqlite.Error.NotFound => fail StorageError { msg: "unknown work_id '${work_id}'", not_found: true, business_refusal: true },
-        bsqlite.Error.ResourceLimit => fail StorageError { msg: "max_revisions_per_work reached", business_refusal: true },
-        bsqlite.Error.Usage => fail StorageError { msg: "referenced attempt is not a confirmed not_executed attempt on current_revision", business_refusal: true },
+        StoreRefusal { msg, not_found } => fail StorageError { msg, not_found, business_refusal: true },
         e => fail bsql_commit_err("authorize_replacement", e),
     }
+}
+
+/// Authorizes a replacement revision after confirmed non-execution (`resolve --replace`),
+/// enforcing transactionally that the referenced `attempt_ref` belongs to `current_revision` and
+/// is in `not_executed` state before incrementing `current_revision`/`revisions_used` and writing
+/// a durable operator audit evidence record linking the prior attempt to the replacement revision.
+pub fn AuthorityStore.authorize_replacement_audited(
+    mut s: AuthorityStore,
+    work_id: str,
+    expected_attempt_ref: str,
+    expected_revision: u32,
+    new_intent_digest: str,
+    max_revisions: u32,
+    operator_uid: Option<u32>,
+    now_unix: i64,
+) -> u32 needs { std.sys.Fs } fails { StorageError } {
+    authorize_replacement_audited_db_for_test(
+        mut s.db,
+        work_id,
+        expected_attempt_ref,
+        expected_revision,
+        new_intent_digest,
+        max_revisions,
+        operator_uid,
+        now_unix,
+    )?
 }
 
 pub fn AuthorityStore.authorize_replacement(

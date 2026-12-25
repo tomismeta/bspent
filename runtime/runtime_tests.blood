@@ -1482,8 +1482,9 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
 
     // Explicit deterministic EIO + drop_dirty_on_sync_eio + subsector_tear sweep across WAL write/sync ops!
     let eio_hits: u64 = 0u64
+    let pre_commit_hits: u64 = 0u64
     for target_eio in 1u64..80u64 {
-        if eio_hits >= 3u64 { break }
+        if eio_hits >= 12u64 { break }
         provide {
             std.sim.SimTapeStore(),
             std.sim.SimClockStore(),
@@ -1530,14 +1531,24 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                     let db_after = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
                     defer bsqlite.Database.close(move db_after)
                     let seq_r = db_after.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
-                    assert seq_r.cell(0, 0).get()?.as_i64().get()? == 1i64
+                    let seq_val: i64 = seq_r.cell(0, 0).get()?.as_i64().get()?
+                    // Preserve strict pre-commit proof on the first 3 WAL write/sync fault points,
+                    // while allowing post-commit checkpoint EIO (`seq == 99`) on later extended points.
+                    if eio_hits <= 3u64 {
+                        assert seq_val == 1i64
+                        pre_commit_hits += 1u64
+                    } else {
+                        assert seq_val == 1i64 || seq_val == 99i64
+                        if seq_val == 1i64 { pre_commit_hits += 1u64 }
+                    }
                     let ic = db_after.query("PRAGMA integrity_check;")?
                     assert ic.cell(0, 0).get()?.as_str().get()? == "ok"
                 }
             }
         }
     }
-    assert eio_hits >= 2u64
+    assert eio_hits >= 4u64
+    assert pre_commit_hits >= 2u64
 }
 
 test "fuzz: IPC Pull decoder, preface codec & fragmented HTTP response decoding" (seed: u64) {
@@ -1754,7 +1765,7 @@ test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspe
     }
 }
 
-test "v0.0.22 wire defense-in-depth: tls.looks_like_ipv4 blocks ambiguous numeric IPv4 before DNS" {
+test "wire defense-in-depth: tls.looks_like_ipv4 blocks ambiguous numeric IPv4 before DNS" {
     provide { std.sys.Host, bspent.runtime.os.PosixSys, std.os.Libc } {
         let roots = std.sync.Shared.new(tls.TrustStore.new())
         defer std.sync.Shared.release(move roots)
@@ -1777,5 +1788,611 @@ test "v0.0.22 wire defense-in-depth: tls.looks_like_ipv4 blocks ambiguous numeri
                 _ => assert false,
             }
         }
+    }
+}
+
+priv const TLS_TEST_LEAF: str = "308201443081f7a00302010202146445f627b57a94948f3c64131e6e214494fef625300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a30173115301306035504030c0c6578616d706c652e74657374302a300506032b65700321009da9a7e9e477a5c0f9dda42ba089c15e3c37b6d9fda81bf09f1aa0c904a2c073a34e304c30170603551d110410300e820c6578616d706c652e74657374300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301300506032b6570034100d0ca78eaf02afe051646863b2688b30a07a7f6f2eca414957ada67647d2260bea69e1ebbe157661ca9ee736e763d033e3cb9b9db3e589c14c8e47c54714b530a"
+priv const TLS_TEST_ROOT: str = "3082013f3081f2a003020102021462cd07d49c852b7668efda18059855616aa4603d300506032b6570301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74301e170d3236313231303034353330325a170d3336313230373034353330325a301e311c301a06035504030c13426c6f6f6420544c53205465737420526f6f74302a300506032b657003210058c62fda4dfd055e3c2e597f4d5c9c6358c2eb6662cd0d73780363301e285f9aa3423040301d0603551d0e04160414076157fd2fba4741d3bb0cc313d07d5c6c430b4b300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106300506032b65700341009bdf2f5288f5744bd3286f127905bed991649367463a4c28f7fb678aedd9bcfc786a69fbcffe4c786514a66b0145b191b19e6642e3830e57f5be43ab44421a0c"
+priv const TLS_TEST_KEY: str = "fe342124635834258ddf04d2975d9b352672b8546cfa440f384eedfa1ea9c19a"
+
+priv fn tls_test_drive_handshake(move hs: tls.io.Handshake, deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { bspent.runtime.os.OsError } {
+    loop (cur: tls.io.Handshake = move hs) {
+        if bspent.runtime.os.now_mono_ms() >= deadline_ms {
+            tls.io.Handshake.close(move cur)
+            fail bspent.runtime.os.OsError { msg: "tls test handshake timed out" }
+        }
+        match try cur.advance() {
+            .Ok(.Open { stream }) => break move stream,
+            .Ok(.Waiting { hs: next }) => {
+                let ev: i16 = if next.wants_write() { std.os.POLLIN | std.os.POLLOUT } else { std.os.POLLIN }
+                let _ = bspent.runtime.os.wait_fd_poll_events(next.borrow_fd(), ev, deadline_ms)
+                continue(move next)
+            },
+            .Err(_) => fail bspent.runtime.os.OsError { msg: "tls test handshake failed" },
+        }
+    }
+}
+
+priv fn tls_test_accept_stream(listener: std.os.Fd, deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { bspent.runtime.os.OsError } {
+    if !bspent.runtime.os.wait_fd_poll_events(listener.borrow(), std.os.POLLIN, deadline_ms) {
+        fail bspent.runtime.os.OsError { msg: "tls test listener accept timed out" }
+    }
+    let server_fd = match try std.sys.Net.accept_nonblocking(listener) {
+        .Ok(f) => move f,
+        .Err(_) => fail bspent.runtime.os.OsError { msg: "tls test accept_nonblocking failed" },
+    }
+    if (try std.sys.Net.set_nonblocking(server_fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move server_fd)
+        fail bspent.runtime.os.OsError { msg: "tls test set_nonblocking failed" }
+    }
+    let raw_key: Vec<u8> = std.text.from_hex(TLS_TEST_KEY) ?? []
+    let key = tls.ServerKey.ed25519(tls.array32(raw_key.view_of()))
+    std.crypto.Wipe.wipe_in_place(mut raw_key)
+    let leaf: Vec<u8> = std.text.from_hex(TLS_TEST_LEAF) ?? []
+    let srv_cfg = match try tls.TlsServer.from_config(tls.ServerConfig {
+        identities: [tls.ServerIdentity { chain: [leaf], key, names: ["example.test"] }],
+        fallback: .Some(0),
+        alpn: ["http/1.1"],
+    }) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move server_fd)
+            fail bspent.runtime.os.OsError { msg: "tls test server config failed" }
+        },
+    }
+    let hs = tls.io.Handshake.server_manual(srv_cfg, move server_fd, [9u8; 32])
+    tls.TlsServer.close(move srv_cfg)
+    tls_test_drive_handshake(move hs, deadline_ms)?
+}
+
+priv fn tls_test_connect_stream(port: u16, deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { bspent.runtime.os.OsError } {
+    let client_fd = match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) {
+        .Ok(f) => move f,
+        .Err(_) => fail bspent.runtime.os.OsError { msg: "tls test connect failed" },
+    }
+    if (try std.sys.Net.set_nonblocking(client_fd, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move client_fd)
+        fail bspent.runtime.os.OsError { msg: "tls test client set_nonblocking failed" }
+    }
+    let roots = tls.TrustStore.new()
+    let root_der: Vec<u8> = std.text.from_hex(TLS_TEST_ROOT) ?? []
+    if (try roots.insert_der(root_der.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move client_fd)
+        fail bspent.runtime.os.OsError { msg: "tls test root insert_der failed" }
+    }
+    let cli_cfg = tls.ClientConfig {
+        server_name: tls.ServerName.Dns { name: "example.test" },
+        roots,
+        alpn: ["http/1.1"],
+    }
+    let now = std.time.Timestamp { ns: 1_800_000_000i64 * 1_000_000_000i64 }
+    let hs = tls.io.Handshake.client_manual(move cli_cfg, move client_fd, [7u8; 32], now)
+    tls_test_drive_handshake(move hs, deadline_ms)?
+}
+
+priv fn tls_test_listen_and_accept(port_ch: std.sync.Channel<u16>, deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { bspent.runtime.os.OsError } {
+    let sent_port: bool = false
+    defer {
+        if !sent_port {
+            let _ = port_ch.send(0u16)
+        }
+    }
+    let ln = match try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 }) {
+        .Ok(f) => move f,
+        .Err(_) => fail bspent.runtime.os.OsError { msg: "tls test listen failed" },
+    }
+    if (try std.sys.Net.set_nonblocking(ln, true)) is .Err(_) {
+        std.sys.Net.close_quiet(move ln)
+        fail bspent.runtime.os.OsError { msg: "tls test listener set_nonblocking failed" }
+    }
+    let p: u16 = match try std.sys.Net.local_port(ln) {
+        .Ok(port) => port,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move ln)
+            fail bspent.runtime.os.OsError { msg: "tls test local_port failed" }
+        },
+    }
+    let _ = port_ch.send(p)
+    sent_port = true
+    let accepted = try tls_test_accept_stream(ln, deadline_ms)
+    std.sys.Net.close_quiet(move ln)
+    match move accepted {
+        .Ok(s) => move s,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn tls_test_drain_request(move s: tls.io.Stream, deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let req = std.bytes.Bytes.new()
+    loop (cur: tls.io.Stream = move s) {
+        if req.view_of().len() >= 4u64 {
+            let bs = req.view_of()
+            let done: bool = for i in 0..(bs.len() - 3u64) {
+                if bs[i] == '\r' && bs[i + 1u64] == '\n' && bs[i + 2u64] == '\r' && bs[i + 3u64] == '\n' { break true }
+            } else { false }
+            if done { break move cur }
+        }
+        assert bspent.runtime.os.now_mono_ms() < deadline_ms
+        let (next, flow) = cur.read(mut req)
+        match flow {
+            .Moved { .. } => continue(move next),
+            .Blocked => {
+                let _ = bspent.runtime.os.wait_fd_poll_events(next.borrow_fd(), std.os.POLLIN, deadline_ms)
+                continue(move next)
+            },
+            .Ended | .Failed { .. } => break move next,
+        }
+    }
+}
+
+priv fn tls_test_write_all(move s: tls.io.Stream, payload: [u8], deadline_ms: u64) -> tls.io.Stream needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let (s1, flow) = s.write(payload)
+    assert flow is .Moved { .. }
+    loop (cur: tls.io.Stream = move s1) {
+        if !cur.wants_write() { break move cur }
+        assert bspent.runtime.os.now_mono_ms() < deadline_ms
+        match cur.flush() {
+            .Done => break move cur,
+            .Pending => {
+                let _ = bspent.runtime.os.wait_fd_poll_events(cur.borrow_fd(), std.os.POLLOUT, deadline_ms)
+                continue(move cur)
+            },
+            .Failed { .. } => break move cur,
+        }
+    }
+}
+
+test "tls boundary: real TLS 1.3 close_notify vs raw TCP EOF truncation, idle peer_closed pool, POLLIN|POLLOUT & Retry-After ceiling" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let req: [u8] = "POST /v1/charge HTTP/1.1\r\nHost: example.test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let close_reply: [u8] = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"id\":\"ok-tls\"}"
+
+        // 1. Complete close-delimited body followed by TLS close_notify -> Complete!
+        {
+            let dl: u64 = bspent.runtime.os.now_mono_ms() + 4_000u64
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move port_ch) { move _ => () }
+            let res: (bspent.runtime.wire.WireOutcome, Option<tls.io.Stream>) = scope {
+                let srv = fork {
+                    let ss = tls_test_listen_and_accept(port_ch, dl)?
+                    let s2 = tls_test_drain_request(move ss, dl)
+                    let s3 = tls_test_write_all(move s2, close_reply, dl)
+                    let shut = tls.io.Stream.shutdown_write(move s3)
+                    let _ = tls.io.Shutdown.close(move shut)
+                }
+                defer { let _ = srv.join() }
+                let port: u16 = port_ch.recv()?
+                let client_s = tls_test_connect_stream(port, dl)?
+                bspent.runtime.wire.exchange_tls_stream_for_test(move client_s, req, b"", dl, false)
+            }
+            let (out, kept) = move res
+            match move kept {
+                .None => (),
+                .Some(ks) => {
+                    tls.io.Stream.close(move ks)
+                    assert false
+                },
+            }
+            match out {
+                .Complete(r) => {
+                    assert r.status == 200u16
+                    assert std.text.from_utf8_slice(r.body.view_of())? == "{\"id\":\"ok-tls\"}"
+                },
+                _ => assert false,
+            }
+        }
+
+        // 2. Identical close-delimited body followed by raw TCP EOF WITHOUT close_notify -> PartialResponse (settles as Unknown, never Complete)!
+        {
+            let dl: u64 = bspent.runtime.os.now_mono_ms() + 4_000u64
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move port_ch) { move _ => () }
+            let res: (bspent.runtime.wire.WireOutcome, Option<tls.io.Stream>) = scope {
+                let srv = fork {
+                    let ss = tls_test_listen_and_accept(port_ch, dl)?
+                    let s2 = tls_test_drain_request(move ss, dl)
+                    let s3 = tls_test_write_all(move s2, close_reply, dl)
+                    // Raw TCP FIN without TLS close_notify!
+                    let raw_fd = tls.io.Stream.into_fd(move s3)
+                    std.sys.Net.close_quiet(move raw_fd)
+                }
+                defer { let _ = srv.join() }
+                let port: u16 = port_ch.recv()?
+                assert port != 0u16
+                let client_s = tls_test_connect_stream(port, dl)?
+                bspent.runtime.wire.exchange_tls_stream_for_test(move client_s, req, b"", dl, false)
+            }
+            let (out, kept) = move res
+            match move kept {
+                .None => (),
+                .Some(ks) => {
+                    tls.io.Stream.close(move ks)
+                    assert false
+                },
+            }
+            // Raw TCP EOF without close_notify after HTTP headers MUST classify as PartialResponse
+            // (which settles as Unknown while preserving rate-limit headers), NEVER Complete!
+            assert out is .PartialResponse { status: 200u16, .. }
+        }
+
+        // 3. Partial TLS ciphertext record header followed by TCP EOF -> UncertainAfterSend!
+        {
+            let dl: u64 = bspent.runtime.os.now_mono_ms() + 4_000u64
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move port_ch) { move _ => () }
+            let res: (bspent.runtime.wire.WireOutcome, Option<tls.io.Stream>) = scope {
+                let srv = fork {
+                    let ss = tls_test_listen_and_accept(port_ch, dl)?
+                    let s2 = tls_test_drain_request(move ss, dl)
+                    let raw_fd = tls.io.Stream.into_fd(move s2)
+                    // Truncated TLS application-data record header promising 64 bytes with 0 payload bytes
+                    let _ = try std.sys.Net.send(raw_fd, [0x17u8, 0x03u8, 0x03u8, 0x00u8, 0x40u8])
+                    std.sys.Net.close_quiet(move raw_fd)
+                }
+                defer { let _ = srv.join() }
+                let port: u16 = port_ch.recv()?
+                assert port != 0u16
+                let client_s = tls_test_connect_stream(port, dl)?
+                bspent.runtime.wire.exchange_tls_stream_for_test(move client_s, req, b"", dl, false)
+            }
+            let (out, kept) = move res
+            match move kept {
+                .None => (),
+                .Some(ks) => {
+                    tls.io.Stream.close(move ks)
+                    assert false
+                },
+            }
+            assert out is .UncertainAfterSend { .. }
+        }
+
+        // 4. Real SafeReadPool checkin/checkout + eviction after peer close_notify (both pending-read
+        //    checkout eviction AND direct `tls.Session.peer_closed()` checkin rejection)!
+        {
+            let dl: u64 = bspent.runtime.os.now_mono_ms() + 4_000u64
+            let ka_req: [u8] = "GET /v1/ping HTTP/1.1\r\nHost: example.test\r\nConnection: keep-alive\r\n\r\n"
+            let ka_reply: [u8] = "HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+            let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            let close_sig: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            let closed_ack: std.sync.Channel<bool> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move port_ch) { move _ => () }
+            defer std.sync.Channel.close_drain(move close_sig) { move _ => () }
+            defer std.sync.Channel.close_drain(move closed_ack) { move _ => () }
+            scope {
+                let srv = fork {
+                    let ss = tls_test_listen_and_accept(port_ch, dl)?
+                    let s2 = tls_test_drain_request(move ss, dl)
+                    let s3 = tls_test_write_all(move s2, ka_reply, dl)
+                    let _ = close_sig.recv() ?? false
+                    let shut = tls.io.Stream.shutdown_write(move s3)
+                    let _ = tls.io.Shutdown.close(move shut)
+                    let _ = closed_ack.send(true)
+                }
+                defer {
+                    let _ = close_sig.send(true)
+                    let _ = srv.join()
+                }
+                let port: u16 = port_ch.recv()?
+                assert port != 0u16
+                let client_s = tls_test_connect_stream(port, dl)?
+                let (out, kept_opt) = bspent.runtime.wire.exchange_tls_stream_for_test(move client_s, ka_req, b"", dl, true)
+                assert out is .Complete(_)
+                let pool = bspent.runtime.wire.SafeReadPool.new()
+                defer bspent.runtime.wire.SafeReadPool.close(move pool)
+                let now_ms: u64 = bspent.runtime.os.now_mono_ms()
+                match move kept_opt {
+                    .Some(kept) => {
+                        // Healthy stream checks into and out of real SafeReadPool!
+                        pool.checkin_tls_for_test(move kept, now_ms)
+                        assert pool.len() == 1u64
+                        let co1 = pool.checkout_tls_for_test(now_ms)
+                        match move co1 {
+                            .Some(kept2) => {
+                                // Check back in, then peer sends close_notify while stream sits idle in pool!
+                                pool.checkin_tls_for_test(move kept2, now_ms)
+                                assert pool.len() == 1u64
+                                let _ = close_sig.send(true)
+                                let _ = closed_ack.recv() ?? false
+                                // Block in poll(POLLIN) on the pooled FD until peer close_notify lands (zero sleep!)
+                                assert pool.wait_entry_readable_for_test(dl)
+                                let co2 = pool.checkout_tls_for_test(now_ms)
+                                match move co2 {
+                                    .None => assert pool.len() == 0u64,
+                                    .Some(bad) => {
+                                        tls.io.Stream.close(move bad)
+                                        assert false
+                                    },
+                                }
+                            },
+                            .None => assert false,
+                        }
+                    },
+                    .None => assert false,
+                }
+            }
+
+            // 4b. Directly ingest close_notify via `tls.io.Stream.read` so `s.peer_closed()` is true,
+            //     and verify `SafeReadPool.checkin` + `pooled_tls_is_idle_healthy` reject it!
+            let port_ch2: std.sync.Channel<u16> = std.sync.Channel.new(1)
+            defer std.sync.Channel.close_drain(move port_ch2) { move _ => () }
+            scope {
+                let srv2 = fork {
+                    let ss = tls_test_listen_and_accept(port_ch2, dl)?
+                    let shut = tls.io.Stream.shutdown_write(move ss)
+                    let _ = tls.io.Shutdown.close(move shut)
+                }
+                defer { let _ = srv2.join() }
+                let port2: u16 = port_ch2.recv()?
+                assert port2 != 0u16
+                let c2 = tls_test_connect_stream(port2, dl)?
+                let sink = std.bytes.Bytes.new()
+                let c2_closed: tls.io.Stream = loop (cur: tls.io.Stream = move c2) {
+                    assert bspent.runtime.os.now_mono_ms() < dl
+                    let (next, flow) = cur.read(mut sink)
+                    match flow {
+                        .Ended => break move next,
+                        .Blocked => {
+                            let _ = bspent.runtime.os.wait_fd_poll_events(next.borrow_fd(), std.os.POLLIN, dl)
+                            continue(move next)
+                        },
+                        .Moved { .. } => continue(move next),
+                        .Failed { .. } => {
+                            tls.io.Stream.close(move next)
+                            assert false
+                            fail bspent.runtime.os.OsError { msg: "unexpected TLS failure reading close_notify" }
+                        },
+                    }
+                }
+                assert c2_closed.peer_closed()
+                assert !bspent.runtime.wire.tls_stream_idle_healthy_for_test(c2_closed)
+                let pool2 = bspent.runtime.wire.SafeReadPool.new()
+                defer bspent.runtime.wire.SafeReadPool.close(move pool2)
+                pool2.checkin_tls_for_test(move c2_closed, bspent.runtime.os.now_mono_ms())
+                assert pool2.len() == 0u64
+            }
+        }
+
+        // 5. Differential regression gate for `POLLIN | POLLOUT` under send-buffer backpressure:
+        //    Use a Unix domain SOCK_STREAM pair (fixed kernel buffer, zero TCP auto-tuning/window
+        //    updates), fill cfd's send buffer until POLLOUT is false, have sfd send readable bytes
+        //    in the reverse direction, then prove old `wait_fd_poll(fd, true)` (POLLOUT-only) stalls
+        //    while new `wait_fd_poll_events(fd, POLLIN | POLLOUT)` wakes immediately!
+        {
+            let sock_dir: str = make_temp_dir("bspent-poll-bp")?
+            defer cleanup_dir(sock_dir)
+            let sock_path: str = "${sock_dir}/bp.sock"
+            let ln = std.sys.Unix.listen_with_mode(sock_path, 1i32, 0o600u32)?
+            defer std.sys.Net.close_quiet(move ln)
+            let cfd = std.sys.Unix.connect(sock_path)?
+            defer std.sys.Net.close_quiet(move cfd)
+            let sfd = std.sys.Unix.accept(ln)?
+            defer std.sys.Net.close_quiet(move sfd)
+            std.sys.Net.set_nonblocking(cfd, true)?
+            std.sys.Net.set_nonblocking(sfd, true)?
+
+            // Fill cfd's fixed Unix socket send buffer until EAGAIN (below SO_SNDLOWAT -> POLLOUT=false)
+            let chunk_med = Vec.with_capacity<u8>(1024)
+            for _ in 0..1024 { chunk_med.push(0x41u8) }
+            let hit_eagain: bool = false
+            for _ in 0..4096 {
+                if (try std.sys.Net.send(cfd, chunk_med.view_of())) is .Err(_) {
+                    hit_eagain = true
+                    break
+                }
+            }
+            assert hit_eagain
+            for _ in 0..4096 {
+                if (try std.sys.Net.send(cfd, b"x")) is .Err(_) { break }
+            }
+            // Confirm POLLOUT is deterministically NOT ready before peer sends readable bytes
+            let now_pre: u64 = bspent.runtime.os.now_mono_ms()
+            assert !bspent.runtime.os.wait_fd_poll(cfd.borrow(), true, now_pre + 15u64)
+
+            // Peer sends readable response bytes in the reverse direction while cfd remains send-full!
+            std.sys.Net.send(sfd, b"ready")?
+            let now0: u64 = bspent.runtime.os.now_mono_ms()
+            // Old POLLOUT-only wait MUST stall until deadline (returns false)
+            assert !bspent.runtime.os.wait_fd_poll(cfd.borrow(), true, now0 + 40u64)
+            // New POLLIN | POLLOUT wait MUST wake immediately on readable peer data (returns true)
+            let now1: u64 = bspent.runtime.os.now_mono_ms()
+            assert bspent.runtime.os.wait_fd_poll_events(cfd.borrow(), std.os.POLLIN | std.os.POLLOUT, now1 + 500u64)
+        }
+
+        // 6. Retry-After HTTP-date rounds positive fractional seconds conservatively UP (never floor!)
+        {
+            // Target date: Thu, 01 Jan 1970 00:00:10 GMT -> 10_000_000_000 ns
+            let hdr: [u8] = "Retry-After: Thu, 01 Jan 1970 00:00:10 GMT\r\n"
+            let r_half = bspent.runtime.wire.extract_headers_for_test(hdr, std.time.Timestamp { ns: 9_500_000_000i64 })
+            assert match r_half { .Ok((rate, _)) => rate.retry_after_secs == .Some(1u64), _ => false }
+            let r_frac = bspent.runtime.wire.extract_headers_for_test(hdr, std.time.Timestamp { ns: 8_500_000_000i64 })
+            assert match r_frac { .Ok((rate, _)) => rate.retry_after_secs == .Some(2u64), _ => false }
+            let r_exact = bspent.runtime.wire.extract_headers_for_test(hdr, std.time.Timestamp { ns: 8_000_000_000i64 })
+            assert match r_exact { .Ok((rate, _)) => rate.retry_after_secs == .Some(2u64), _ => false }
+            let r_past = bspent.runtime.wire.extract_headers_for_test(hdr, std.time.Timestamp { ns: 10_500_000_000i64 })
+            assert match r_past { .Ok((rate, _)) => rate.retry_after_secs == .Some(0u64), _ => false }
+        }
+    }
+}
+
+test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage faults + idx_works_updated tied ordering" {
+    // Part A: Under SimHost, real ENOSPC storage errors during reserve_lookup_budget & authorize_replacement
+    // MUST return business_refusal=false (latching daemon fault), while true quota/state refusals return
+    // business_refusal=true! Each fault case uses an isolated DB and proves clean post-fault recovery!
+    provide {
+        std.sim.SimTapeStore(),
+        std.sim.SimClockStore(),
+        std.sim.SimDisk(),
+        std.sim.SimNetStore(),
+        std.sim.SimEnvStore(),
+    } {
+        provide { std.sim.SimHost } {
+            std.sim.Env.seed(42_023u64)
+            std.sys.Fs.make_dir_all("/sim_refusal_a")?
+            let key = std.crypto.SipKey.random()?
+            {
+                let db = bsqlite.Database.open_rw_with_key("/sim_refusal_a/effects.sqlite3", key)?
+                defer bsqlite.Database.close(move db)
+                bspent.runtime.store.configure_pragmas_for_test(mut db)?
+                let _ = db.exec(bspent.runtime.store.schema_sql_for_test())?
+                let _ = db.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'ref-uuid', '/sim_refusal_a', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 0, NULL, '{}', NULL);")?
+                let _ = db.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w1', 'wk1', 'charge', 'bfp', 'd1', 0, 1, 1000, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-unk', 'w1', 0, 1, 'unknown', '{}', '{}', '/charge', 'POST', 'wf-1', NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', 'd2', 0, 1, 1000, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
+
+                // 1. Business quota & state refusals -> business_refusal=true!
+                let lk_ref = try bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db, "att-unk", 0u32, 1_700_000_010i64)
+                assert match lk_ref { .Err(e) => e.business_refusal && e.msg == "lookup_limit_reached", _ => false }
+                let rep_ref = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db, "w2", "att-ne", 0u32, "d2b", 1u32, .Some(1000u32), 1_700_000_010i64)
+                assert match rep_ref { .Err(e) => e.business_refusal && e.msg == "max_revisions_per_work reached", _ => false }
+                let miss_ref = try bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db, "att-missing", 3u32, 1_700_000_010i64)
+                assert match miss_ref { .Err(e) => e.business_refusal && e.not_found, _ => false }
+
+                // 2. Real ENOSPC storage fault during reserve_lookup_budget -> business_refusal=false + clean rollback!
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64, drop_dirty_on_sync_eio: true, subsector_tear: false })
+                let lk_fault = try bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db, "att-unk", 5u32, 1_700_000_020i64)
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                assert match lk_fault { .Err(e) => !e.business_refusal, _ => false }
+            }
+            // Reopen after clearing ENOSPC (matching daemon restart after storage_fault) and verify
+            // failed tx rolled back (`lookup_count == 0`, next reservation returns `1`)!
+            {
+                let db_rec = bsqlite.Database.open_rw_with_key("/sim_refusal_a/effects.sqlite3", key)?
+                defer bsqlite.Database.close(move db_rec)
+                bspent.runtime.store.configure_pragmas_for_test(mut db_rec)?
+                assert bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db_rec, "att-unk", 5u32, 1_700_000_025i64)? == 1u32
+            }
+
+            // 3. Separate fresh DB for authorize_replacement_audited ENOSPC fault + clean post-fault recovery!
+            std.sys.Fs.make_dir_all("/sim_refusal_b")?
+            {
+                let db_b = bsqlite.Database.open_rw_with_key("/sim_refusal_b/effects.sqlite3", key)?
+                defer bsqlite.Database.close(move db_b)
+                bspent.runtime.store.configure_pragmas_for_test(mut db_b)?
+                let _ = db_b.exec(bspent.runtime.store.schema_sql_for_test())?
+                let _ = db_b.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'ref-uuid-b', '/sim_refusal_b', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 0, NULL, '{}', NULL);")?
+                let _ = db_b.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', 'd2', 0, 1, 1000, 1700000000, 1700000000);")?
+                let _ = db_b.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
+
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64, drop_dirty_on_sync_eio: true, subsector_tear: false })
+                let rep_fault = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b, "w2", "att-ne", 0u32, "d2c", 5u32, .Some(1000u32), 1_700_000_020i64)
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+                assert match rep_fault { .Err(e) => !e.business_refusal, _ => false }
+            }
+            // Reopen after clearing ENOSPC and verify failed tx rolled back cleanly (`current_revision == 0` -> `1`)!
+            {
+                let db_b_rec = bsqlite.Database.open_rw_with_key("/sim_refusal_b/effects.sqlite3", key)?
+                defer bsqlite.Database.close(move db_b_rec)
+                bspent.runtime.store.configure_pragmas_for_test(mut db_b_rec)?
+                assert bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b_rec, "w2", "att-ne", 0u32, "d2c", 5u32, .Some(1000u32), 1_700_000_025i64)? == 1u32
+            }
+        }
+    }
+
+    // Part B: Real AuthorityStore admin list_works under tied updated_at_unix timestamps verifies
+    // deterministic (updated_at_unix DESC, work_id ASC) ordering with LIMIT via idx_works_updated.
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let root: str = make_temp_dir("bspent-list-r")?
+        let anchor: str = make_temp_dir("bspent-list-a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+        let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "cfp", .Some(anchor.clone()))?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+        let limits = bspent.config.target.TargetLimits {
+            max_unresolved_attempts: 64u32,
+            max_work_keys: 64u64,
+            max_attempts_per_work: 8u32,
+            max_revisions_per_work: 4u32,
+            max_local_aborts_per_revision: 3u32,
+        }
+        // Admit 6 works where 4 share the exact same updated_at_unix = 1_700_000_500!
+        let keys: [str; 6] = ["wk-tie-d", "wk-tie-a", "wk-older", "wk-tie-c", "wk-newest", "wk-tie-b"]
+        let ts_vals: [i64; 6] = [1_700_000_500i64, 1_700_000_500i64, 1_700_000_100i64, 1_700_000_500i64, 1_700_000_900i64, 1_700_000_500i64]
+        let work_ids: Vec<(str, str)> = []
+        for i in 0..6 {
+            let ad = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: keys[i].clone(),
+                route_name: "charge",
+                binding_fp: "bfp1",
+                intent_digest: "dig-${i}",
+                caller_uid: 1000u32,
+                is_admin: true,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .None,
+                max_unresolved_attempts: limits.max_unresolved_attempts,
+                max_work_keys: limits.max_work_keys,
+                max_attempts_per_work: limits.max_attempts_per_work,
+                max_revisions_per_work: limits.max_revisions_per_work,
+                max_local_aborts_per_revision: limits.max_local_aborts_per_revision,
+            }, ts_vals[i])?
+            match move ad {
+                .Admitted(ad_tok) => {
+                    let aref: str = ad_tok.attempt_ref.clone()
+                    let wid: str = ad_tok.work_id.clone()
+                    work_ids.push((keys[i].clone(), wid))
+                    // Consume linear in-memory token without writing SQLite (row remains 'admitted' until record_evidence).
+                    let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_tok)
+                    let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+                        attempt_ref: aref,
+                        evidence: .ValidResponse { receipt_fp: .Some(1u64) },
+                        kind_label: "valid_response",
+                        value_id: .None,
+                        receipt_json: .Some("{\"ok\":true}"),
+                        source: "upstream",
+                        provenance: "system",
+                        operator_uid: .None,
+                        reason: .None,
+                        metadata_json: "{}",
+                    }, ts_vals[i])?
+                },
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => assert false,
+            }
+        }
+
+        // Unfiltered admin LIMIT 4 MUST return newest first, then tied rows strictly ordered by `work_id ASC`!
+        let all6 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 1000u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 10u64,
+            unresolved_only: false,
+            failed_evidence_attempts: [],
+        }, limits)?
+        assert all6.len() == 6u64
+        assert all6[0].work_key == "wk-newest"
+        assert all6[5].work_key == "wk-older"
+
+        let top4 = st.list_works(bspent.runtime.store.ListWorksQuery {
+            caller_uid: 1000u32,
+            is_admin: true,
+            route_filter: .None,
+            since_unix: .None,
+            limit: 4u64,
+            unresolved_only: false,
+            failed_evidence_attempts: [],
+        }, limits)?
+        assert top4.len() == 4u64
+        for idx in 0..4 {
+            assert top4[idx].work_key == all6[idx].work_key
+            assert top4[idx].updated_at_unix == all6[idx].updated_at_unix
+        }
+        // Directly assert strict ascending `work_id` tie-break order across all 4 tied rows!
+        let tied_wids: Vec<str> = []
+        for idx in 1..5 {
+            assert all6[idx].updated_at_unix == 1_700_000_500i64
+            let found_wid: str = for pair in work_ids.view_of() {
+                if pair.0 == all6[idx].work_key { break pair.1.clone() }
+            } else { "" }
+            assert found_wid != ""
+            tied_wids.push(found_wid)
+        }
+        assert tied_wids.len() == 4u64
+        assert tied_wids[0] < tied_wids[1]
+        assert tied_wids[1] < tied_wids[2]
+        assert tied_wids[2] < tied_wids[3]
     }
 }

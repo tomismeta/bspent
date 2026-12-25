@@ -13,13 +13,13 @@ Four limits bound that guarantee:
 
 Out-of-scope actors: host `root` / `CAP_DAC_OVERRIDE` / kernel compromise, compromised TLS trust roots or malicious upstream servers, simultaneous storage corruption violating `fsync`/`F_FULLFSYNC` across both target root and witness, and wall-clock timestamps near `i64.MAX`.
 
-## Honest dependency scope (pre-alpha Blood `0.0.22`)
+## Honest dependency scope (pre-alpha Blood `0.0.23`)
 
-`bspent` is implemented in pure native Blood (`0.0.22`) using first-party pure-Blood packages (`toml`, `bsqlite`, `tls`, `tls.io`, `http`, `schedule`, `verify`) and `std` (`std.crypto.Secret`, `std.enc`, `std.json`, `std.sys.*`) with zero custom C code, zero `std.Unsafe`, `caps: []` on `bspent.core` and `bspent.config`, and an explicit 9-symbol POSIX syscall allowlist in `bspent.runtime`.
+`bspent` is implemented in pure native Blood (`0.0.23`) using first-party pure-Blood packages (`toml`, `bsqlite`, `tls`, `tls.io`, `http`, `schedule`, `html` transitive via `http` with `caps: []`, `verify`) and `std` (`std.crypto.Secret`, `std.enc`, `std.json`, `std.sys.*`) with zero custom C code, zero `std.Unsafe`, `caps: []` on `bspent.core` and `bspent.config`, and an explicit 9-symbol POSIX syscall allowlist in `bspent.runtime`.
 
 Operators evaluating `bspent` must account for the following facts:
 
-- **Pre-alpha and unaudited Blood stack:** Blood `0.0.22`'s `pkg/tls`, `pkg/tls/io`, `std.crypto`, and `pkg/bsqlite` are pre-alpha components and have not undergone an independent third-party security audit.
+- **Pre-alpha and unaudited Blood stack:** Blood `0.0.23`'s `pkg/tls`, `pkg/tls/io`, `std.crypto`, and `pkg/bsqlite` are pre-alpha components and have not undergone an independent third-party security audit.
 - **Classical TLS 1.3 only:** `pkg/tls` implements classical TLS 1.3 (`X25519` / `P-256`) verified against host system trust roots (`tls.TrustStore.system()`). It does not yet implement hybrid post-quantum key exchange.
 - **Local survivability assumption:** The at-most-once write fence holds within a surviving local authority (`effects.sqlite3` plus its external monotonic witness file). Destroying both local state and the external witness removes local duplicate protection.
 
@@ -36,7 +36,7 @@ Access and filesystem rules:
 - When `operator_uid` differs from `controller_uid`, `admin/` is `0710` and `admin.sock` is `0660` (group-owned by the controller's primary group); delegated operators must also have filesystem traversal to the socket, and separation holds only if agents run under a different UID.
 - Changing authority (credentials, `target.toml`, `effects.sqlite3`, witness, `operator_uid`) relies on OS authentication. No RPC reads, exports, or deletes credentials. Exclusivity cannot be enforced if agents also hold direct provider credentials.
 - Run `bspent check` as the controller before `bspent init`. World-accessible roots such as `0755` exit `1` (and report `needs_operator` in `health`). Passing `check` does not verify remote identity or prove two-UID isolation.
-- Target roots are canonicalized with a 100-byte socket path bound, hardened internal opens (`effects.sqlite3`, `credential_file`, `agent/`, `admin/`, and the external witness) reject symlinks (`O_NOFOLLOW`/`O_CLOEXEC`), Blood `0.0.22`'s `pkg/bsqlite` rejects hard-linked mutable sidecars (`-shm`, `-wal`, `-journal`), the external witness lives in the `getpwuid_r`-resolved controller home (`~/.bspent-targets/`, `0700`), and root identity, SQLite file identity, and witness continuity are verified before every admission, replacement, and on `bspent health`.
+- Target roots are canonicalized with a 100-byte socket path bound, hardened internal opens (`effects.sqlite3`, `credential_file`, `agent/`, `admin/`, and the external witness) reject symlinks (`O_NOFOLLOW`/`O_CLOEXEC`), Blood `0.0.23`'s `pkg/bsqlite` rejects hard-linked mutable sidecars (`-shm`, `-wal`, `-journal`), the external witness lives in the `getpwuid_r`-resolved controller home (`~/.bspent-targets/`, `0700`), and root identity, SQLite file identity, and witness continuity are verified before every admission, replacement, and on `bspent health`.
 - Before reading config or credentials, `bspent` sets `umask(0077)`, disables core dumps (`RLIMIT_CORE = 0`), ignores `SIGPIPE`, and sets `PR_SET_DUMPABLE = 0` on Linux. On macOS, attach restrictions rely on SIP and separate user accounts.
 
 ## Credentials and sensitive data
@@ -50,7 +50,7 @@ Access and filesystem rules:
 
 ## Network and dispatch controls
 
-- Outbound TLS uses Blood `0.0.22`'s pure-Blood `pkg/tls` and `pkg/tls/io` (classical TLS 1.3 `X25519` / `P-256`, `tls.TrustStore.system()`). `target.origin` must be canonical `https://host[:port]` with no userinfo, path, query, or fragment; ambiguous numeric IPv4 spellings (hex, octal, shortened quads, all-digit trailing labels) are rejected offline in `target.toml` validation, before DNS resolution (`tls.looks_like_ipv4`), and inside `tls.ServerName.parse`.
+- Outbound TLS uses Blood `0.0.23`'s pure-Blood `pkg/tls` and `pkg/tls/io` (classical TLS 1.3 `X25519` / `P-256`, `tls.TrustStore.system()`). `target.origin` must be canonical `https://host[:port]` with no userinfo, path, query, or fragment; ambiguous numeric IPv4 spellings (hex, octal, shortened quads, all-digit trailing labels) are rejected offline in `target.toml` validation, before DNS resolution (`tls.looks_like_ipv4`), and inside `tls.ServerName.parse`.
 - Loopback, RFC 1918 private, link-local, CGNAT, multicast, unspecified, and IPv6 ULA/mapped ranges are blocked pre-connect and re-verified on the connected peer address via kernel `getpeername` before TLS or HTTP bytes leave the host (unless explicit `loopback_relay` is configured).
 - Transport enforces HTTP/1.1 only, zero redirects, zero automatic retries, no gzip decompression, a 64 KiB response head cap, and a 1 MiB response body cap. All mutations, non-`safe_read` reads, identity probes, and positive lookups run strictly single-shot (`Connection: close`). Explicitly declared `safe_read = true` routes may reuse a bounded (`<= 2`, 15 s idle TTL) `linear struct SafeReadPool` keyed by full destination + authority `binding_epoch`, requiring unambiguous HTTP/1.1 framing with zero surplus bytes, zero automatic retries on broken sockets, and immediate invalidation on pause, resume/rotation, credential drift, or shutdown. Truncated or oversized mutation responses settle as `unknown` while preserving rate-limit headers; read size rejections do not trip the circuit breaker.
 - Compile-time linear capability enforcement requires consuming `AuthorizedDispatch -> WriteTicket -> DispatchedLease` on every mutation dispatch path; durable SQLite `IMMEDIATE` admission and atomic external witness persistence strictly precede HTTP dispatch. Origin mismatch blocks all credential-bearing outbound requests. Per-work reconciliation locking prevents overlapping `resolve` operations on the same work, and `--replace` verifies continuity, `storage_fault`, full preflight, and durable `replacement_authorized` audit evidence before admitting a replacement revision.
@@ -83,12 +83,13 @@ Access and filesystem rules:
 
 ## Verification
 
-- **Formal proofs (`core/write_fence_spec_tests.blood`):** Exhaustive `pkg/verify` BFS safety, two-artifact persistence-phase BFS proof, Tarjan LTL liveness, output-aware `refine_out` conformance, symmetry-folded multi-work proof, Wing–Gong linearizability, 5 bounded DPOR concurrency models, exhaustive policy proofs, and 14 fail-first mutation gates.
+- **Formal proofs (`core/write_fence_spec_tests.blood`):** Exhaustive `pkg/verify` BFS safety, two-artifact persistence-phase BFS proof, Tarjan LTL liveness, output-aware `refine_out` conformance, symmetry-folded multi-work proof, Wing–Gong linearizability, 6 exhaustive `verify.Model` concurrency proofs, exhaustive policy proofs, and 26 exact-identity fail-first mutation gates (8 core/breaker + 1 linearizability + 8 persistence-phase + 9 concurrency).
+- **Real TLS 1.3 & SQLite boundary tests (`runtime/runtime_tests.blood`):** Offline real TLS 1.3 `close_notify` vs raw TCP EOF truncation, partial ciphertext EOF, real `SafeReadPool` eviction & `peer_closed()` rejection, differential send-backpressured `POLLIN | POLLOUT` readiness, `Retry-After` HTTP-date ceiling rounding, isolated `StoreRefusal` vs `ENOSPC` storage-fault recovery, and strict `idx_works_updated` tied-timestamp ordering.
 - **Deterministic disk-crash chaos (`runtime/runtime_tests.blood`):** Real `pkg/bsqlite` WAL ledger under `std.sim.SimHost` simulated power-loss crashes, `EIO`, `ENOSPC`, subsector tears, witness repair, orphan recovery, and backward wall-clock jumps.
 - **Stateful fault simulator (`runtime/stateful_sim_tests.blood`):** Seeded randomized sequences over SQLite, external witness, restarts, concurrent lookup races, `429 Retry-After` persistence, historical lookup contracts, and shutdown draining against a wire-only mock upstream.
 - **Property fuzzing, allocation budgets & sanitizers:** `@budget(max_heap_allocs: 0)` on 10 core hot-path ops, seeded property fuzzing (`--seeds 0:250`), `--guard=underflow`, and multi-threaded `--tsan`.
 
-Source-checkout verification commands (Blood `0.0.22`):
+Source-checkout verification commands (Blood `0.0.23`):
 
 ```sh
 blood check --all-errors

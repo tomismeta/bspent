@@ -71,7 +71,7 @@ test "cli parser: help, version, flag validation, duplicate flags, --root positi
         // --version
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--version"]) == 0u8
-        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "bspent 0.0.1"
+        assert std.sys.Stdio.Capture.stdout_text()?.trim() == "bspent ${bspent.runtime.version.VERSION}"
 
         // --help and subcommand help
         std.sys.Stdio.Capture.clear_stdout()

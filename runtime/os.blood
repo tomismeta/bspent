@@ -503,14 +503,13 @@ pub fn now_mono_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1_000_000u64
 }
 
-/// Polls a single file descriptor for readability or writability until `deadline_ms` using a
-/// single zero-FD `poll(2)` syscall (avoiding per-wait `kqueue`/`epoll` create+register+close churn).
-pub fn wait_fd_poll(
+/// Polls a single file descriptor for the requested `poll(2)` event bitmask (e.g. `POLLIN`,
+/// `POLLOUT`, or `POLLIN | POLLOUT`) until `deadline_ms` using a single zero-FD `poll(2)` syscall.
+pub fn wait_fd_poll_events(
     fd: std.os.BorrowedFd,
-    want_write: bool,
+    events: i16,
     deadline_ms: u64,
 ) -> bool needs { std.os.Libc, std.sys.Clock } {
-    let ev: i16 = if want_write { std.os.POLLOUT } else { std.os.POLLIN }
     let raw: i32 = fd.raw_fd()
     let z = std.os.PollFd { fd: -1i32, events: 0i16, revents: 0i16 }
     loop {
@@ -520,7 +519,7 @@ pub fn wait_fd_poll(
         let timeout_i32: i32 = if rem_u64 > 2_000_000_000u64 { 2_000_000_000i32 } else { rem_u64.to_i32() }
         let batch = std.os.PollBatch {
             items: [
-                std.os.PollFd { fd: raw, events: ev, revents: 0i16 },
+                std.os.PollFd { fd: raw, events, revents: 0i16 },
                 z, z, z, z, z, z, z, z, z, z, z, z, z, z, z,
             ],
         }
@@ -532,6 +531,17 @@ pub fn wait_fd_poll(
             },
         }
     }
+}
+
+/// Polls a single file descriptor for readability or writability until `deadline_ms` using a
+/// single zero-FD `poll(2)` syscall (avoiding per-wait `kqueue`/`epoll` create+register+close churn).
+pub fn wait_fd_poll(
+    fd: std.os.BorrowedFd,
+    want_write: bool,
+    deadline_ms: u64,
+) -> bool needs { std.os.Libc, std.sys.Clock } {
+    let ev: i16 = if want_write { std.os.POLLOUT } else { std.os.POLLIN }
+    wait_fd_poll_events(fd, ev, deadline_ms)
 }
 
 /// Non-blocking <=512B diagnostic event writer to stderr (never stalls daemon on full stderr pipe).

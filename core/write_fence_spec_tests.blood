@@ -1222,139 +1222,170 @@ test "symmetry-folded proof (Spec.fold): cross-work isolation & unresolved cap" 
 }
 
 // =========================================================================
-// Stateless DPOR concurrency proof (`verify.explore_dpor`)
+// Exhaustive finite-state concurrency proof (`verify.Model` BFS + real AuthorityKernel)
 // =========================================================================
 
-priv fn run_dpor_race(choices: Vec<u16>, enforce_fence: bool) -> verify.ConcRunResult {
-    // 3 actors racing on one work_key:
-    //   actor 0: Agent A submits intent=1 (step 0: check/admit, step 1: wire send, step 2: persist)
-    //   actor 1: Agent B submits intent=1 (step 0: check/admit, step 1: wire send, step 2: persist)
-    //   actor 2: Agent C submits conflicting intent=2 (step 0: check/admit -> must refuse!)
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let admitted: [bool; 3] = [false, false, false]
-    let kernel = bspent.core.kernel.AuthorityKernel.fresh(2u32, 2u32, 1u32, true).bind_and_resume().next_state
-    let physical_writes: u32 = 0u32
-    let conflict_admitted: bool = false
+@derive(Eq, Hash, Show, Copy)
+priv enum RaceFault {
+    Sound,
+    DisableAdmissionFence,
+    AllowConflictIntent,
+}
 
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
+@derive(Eq, Hash, Show, Copy)
+priv enum ThreeActorAct {
+    Actor0,
+    Actor1,
+    Actor2,
+}
 
-    loop {
-        let enabled: Vec<u16> = []
-        for a in 0..3 {
-            if pc[a] < 3u8 { enabled.push(a.to_u16()) }
-        }
-        if enabled.len() == 0 {
-            return verify.ConcRunResult {
-                events,
-                choices: taken,
-                enabled_at,
-                end: verify.ConcRunEnd.Ok,
-            }
-        }
-        let chosen: u16 = if step_idx < choices.len() {
-            let want: u16 = choices[step_idx]
-            let valid: bool = for e in enabled { if e == want { break true } } else { false }
-            if valid { want } else { enabled[0] }
-        } else {
-            enabled[0]
-        }
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
+@derive(Eq, Hash, Show)
+priv struct RaceState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    adm0: bool,
+    adm1: bool,
+    adm2: bool,
+    kernel: bspent.core.kernel.AuthorityKernel,
+    physical_writes: u32,
+    conflict_admitted: bool,
+}
 
-        let idx: u64 = chosen.to_u64()
-        let intent: u8 = if idx == 2u64 { 2u8 } else { 1u8 }
-        if pc[idx] == 0u8 {
-            // Check & atomic SQLite admission (Rmw on obj=1 ledger)
-            events.push(verify.ConcEvent {
-                actor: chosen,
-                obj: 1u64,
-                access: verify.ConcAccess.Rmw,
-                site: 10u32,
-                value: intent.to_u64(),
-                progress: step_idx,
-            })
-            if enforce_fence {
-                let res = kernel.submit_call(intent)
-                kernel = res.next_state
-                if res.reply.status is bspent.core.kernel.KernelStatus.Admitted {
-                    admitted[idx] = true
-                    if idx == 2u64 && kernel.bound_intent == 1u8 { conflict_admitted = true }
-                    pc[idx] = 1u8
-                } else {
-                    pc[idx] = 3u8
-                }
-            } else {
-                // Broken mutation: ignores in-flight/settled fence -> allows double admit!
-                admitted[idx] = true
-                pc[idx] = 1u8
-            }
-        } else if pc[idx] == 1u8 {
-            // Physical HTTP wire send (Write on obj=2 upstream wire)
-            events.push(verify.ConcEvent {
-                actor: chosen,
-                obj: 2u64,
-                access: verify.ConcAccess.Write,
-                site: 20u32,
-                value: intent.to_u64(),
-                progress: step_idx,
-            })
-            if admitted[idx] {
-                physical_writes += 1u32
-            }
-            if physical_writes > 1u32 {
-                return verify.ConcRunResult {
-                    events,
-                    choices: taken,
-                    enabled_at,
-                    end: verify.ConcRunEnd.Failed {
-                        tag: "double_wire_send",
-                        message: "two concurrent callers transmitted physical writes for the same (work_key, revision)",
-                    },
-                }
-            }
-            if conflict_admitted {
-                return verify.ConcRunResult {
-                    events,
-                    choices: taken,
-                    enabled_at,
-                    end: verify.ConcRunEnd.Failed {
-                        tag: "conflict_admitted",
-                        message: "conflicting intent was admitted under existing work_key",
-                    },
-                }
-            }
-            pc[idx] = 2u8
-        } else {
-            // Persist wire outcome to ledger (Rmw on obj=1 ledger)
-            events.push(verify.ConcEvent {
-                actor: chosen,
-                obj: 1u64,
-                access: verify.ConcAccess.Rmw,
-                site: 30u32,
-                value: intent.to_u64(),
-                progress: step_idx,
-            })
-            if enforce_fence && admitted[idx] && (kernel.attempt_state is bspent.core.work.AttemptState.Admitted) {
-                let res = kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
-                kernel = res.next_state
-            }
-            pc[idx] = 3u8
+@derive(Copy)
+priv struct RaceSpec {
+    fault: RaceFault,
+}
+
+impl verify.Named<ThreeActorAct> for RaceSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "agent_a",
+            .Actor1 => "agent_b",
+            .Actor2 => "agent_c_conflict",
         }
     }
 }
 
-test "DPOR concurrency proof (verify.explore_dpor): concurrent callers never double-write + fail-first gate" {
-    let cfg = verify.ConcConfig { max_actors: 3u16, max_preemptions: 4u32, max_schedules: 2_000u64, max_steps: 64u64 }
-    let proved = verify.explore_dpor(cfg) { choices => run_dpor_race(choices, true) }
-    assert proved is verify.ConcVerdict.Proved { .. }
+impl verify.Model<RaceState, ThreeActorAct> for RaceSpec {
+    fn init(_m: Self, mut out: Vec<RaceState>) {
+        out.push(RaceState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            adm0: false,
+            adm1: false,
+            adm2: false,
+            kernel: bspent.core.kernel.AuthorityKernel.fresh(2u32, 2u32, 1u32, true).bind_and_resume().next_state,
+            physical_writes: 0u32,
+            conflict_admitted: false,
+        })
+    }
 
-    // Fail-first mutation gate: disabling the admission fence MUST be caught by DPOR!
-    let caught = verify.explore_dpor(cfg) { choices => run_dpor_race(choices, false) }
-    assert caught is verify.ConcVerdict.Failed { .. }
+    fn actions(_m: Self, s: RaceState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 3u8 { out.push(.Actor0) }
+        if s.pc1 < 3u8 { out.push(.Actor1) }
+        if s.pc2 < 3u8 { out.push(.Actor2) }
+    }
+
+    fn step(m: Self, s: RaceState, a: ThreeActorAct) -> Option<RaceState> {
+        let n = s.clone()
+        let (pc, adm, intent, is_conflict): (u8, bool, u8, bool) = match a {
+            .Actor0 => (n.pc0, n.adm0, 1u8, false),
+            .Actor1 => (n.pc1, n.adm1, 1u8, false),
+            .Actor2 => (n.pc2, n.adm2, 2u8, true),
+        }
+        if pc >= 3u8 { return .None }
+        let next_pc: u8 = pc
+        let next_adm: bool = adm
+        if pc == 0u8 {
+            // Check & atomic SQLite admission via real `AuthorityKernel`
+            match m.fault {
+                .Sound => {
+                    let res = n.kernel.submit_call(intent)
+                    n.kernel = res.next_state
+                    if res.reply.status is bspent.core.kernel.KernelStatus.Admitted {
+                        next_adm = true
+                        if is_conflict && n.kernel.bound_intent == 1u8 { n.conflict_admitted = true }
+                        next_pc = 1u8
+                    } else {
+                        next_pc = 3u8
+                    }
+                },
+                .DisableAdmissionFence => {
+                    // Broken mutation: ignores in-flight/settled fence -> allows double admit!
+                    next_adm = true
+                    next_pc = 1u8
+                },
+                .AllowConflictIntent => {
+                    if is_conflict && n.kernel.work_exists && n.kernel.bound_intent == 1u8 {
+                        // Broken mutation: admits conflicting intent under existing work_key!
+                        next_adm = true
+                        n.conflict_admitted = true
+                        next_pc = 1u8
+                    } else {
+                        let res = n.kernel.submit_call(intent)
+                        n.kernel = res.next_state
+                        if res.reply.status is bspent.core.kernel.KernelStatus.Admitted {
+                            next_adm = true
+                            next_pc = 1u8
+                        } else {
+                            next_pc = 3u8
+                        }
+                    }
+                },
+            }
+        } else if pc == 1u8 {
+            if next_adm {
+                n.physical_writes += 1u32
+            }
+            next_pc = 2u8
+        } else {
+            if (m.fault is .Sound || m.fault is .AllowConflictIntent)
+                && next_adm
+                && (n.kernel.attempt_state is bspent.core.work.AttemptState.Admitted)
+            {
+                let res = n.kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
+                n.kernel = res.next_state
+            }
+            next_pc = 3u8
+        }
+        match a {
+            .Actor0 => { n.pc0 = next_pc; n.adm0 = next_adm },
+            .Actor1 => { n.pc1 = next_pc; n.adm1 = next_adm },
+            .Actor2 => { n.pc2 = next_pc; n.adm2 = next_adm },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: RaceState, mut broken: Vec<verify.FailureId>) {
+        if s.physical_writes > 1u32 {
+            broken.push(verify.FailureId.invariant("conc_race", verify.FailureKind.Custom("double_wire_send")))
+        }
+        if s.conflict_admitted {
+            broken.push(verify.FailureId.invariant("conc_race", verify.FailureKind.Custom("conflict_admitted")))
+        }
+    }
+}
+
+test "exhaustive concurrency proof (verify.Model BFS): concurrent callers never double-write + exact fail-first gates" {
+    let sound = verify.spec<RaceSpec, RaceState, ThreeActorAct>(RaceSpec { fault: .Sound })
+        .try_explore(.{ name: "conc_race" })
+    assert match sound.verdict {
+        verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 10u64,
+        _ => false,
+    }
+
+    // Exact fail-first mutation gates: both disabled fence and conflicting intent admission MUST fail with exact IDs!
+    let m_fence = verify.spec<RaceSpec, RaceState, ThreeActorAct>(RaceSpec { fault: .DisableAdmissionFence })
+        .try_explore(.{ name: "conc_race_m_fence" })
+    let m_conflict = verify.spec<RaceSpec, RaceState, ThreeActorAct>(RaceSpec { fault: .AllowConflictIntent })
+        .try_explore(.{ name: "conc_race_m_conflict" })
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("conc_m1_disable_admission_fence", m_fence.verdict, op: .Some("conc_race"), kind: .Some(verify.FailureKind.Custom("double_wire_send"))),
+        verify.breaks("conc_m1b_allow_conflict_intent", m_conflict.verdict, op: .Some("conc_race"), kind: .Some(verify.FailureKind.Custom("conflict_admitted"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(2u64)
 }
 
 // =========================================================================
@@ -1842,255 +1873,355 @@ test "formal: two-artifact persistence-phase BFS proof + 8 genuine semantic fail
 }
 
 // =========================================================================
-// 5 Bounded Reactor/Store/Pool DPOR Models
-// (Schedule generation & invariant assertions are strictly independent of
-//  the mutant flag: invariants assert unconditionally on observed state!)
+// =========================================================================
+// 5 Exhaustive Reactor/Store/Pool Concurrency Proofs (`verify.Model` BFS)
+// (All state interleavings explored exhaustively; unconditional invariants
+//  checked on every reachable state; every mutant asserts its exact FailureId!)
 // =========================================================================
 
-priv fn pick_dpor_actor(choices: [u16], step_idx: u64, enabled: [u16]) -> u16 {
-    if step_idx < choices.len() {
-        let want: u16 = choices[step_idx]
-        let ok: bool = for e in enabled { if e == want { break true } } else { false }
-        if ok { want } else { enabled[0] }
-    } else {
-        enabled[0]
+/// Concurrency Model 2: Admission vs Positive Lookup vs Operator Replacement.
+@derive(Eq, Hash, Show, Copy)
+priv struct LookupReplaceState {
+    pc0: u8,
+    pc1: u8,
+    state: u8, // 3=Unknown, 5=Accepted, 6=NotExecuted
+    reconciling: bool,
+    rev: u8,
+}
+
+@derive(Copy)
+priv struct LookupReplaceSpec {
+    guard_reconciling: bool,
+}
+
+impl verify.Named<ThreeActorAct> for LookupReplaceSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "positive_lookup",
+            .Actor1 => "operator_replace",
+            .Actor2 => "observer",
+        }
     }
 }
 
-/// DPOR 2: Admission vs Positive Lookup vs Operator Replacement.
-priv fn run_dpor_admit_lookup_replace(choices: Vec<u16>, guard_reconciling: bool) -> verify.ConcRunResult {
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let state: u8 = 3u8 // 3=Unknown, 5=Accepted, 6=NotExecuted
-    let reconciling: bool = false
-    let rev: u8 = 0u8
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
-    loop {
-        let enabled: Vec<u16> = []
-        for a in 0..3 { if pc[a] < 2u8 { enabled.push(a.to_u16()) } }
-        if enabled.len() == 0 {
-            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
-        }
-        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
-        let idx: u64 = chosen.to_u64()
-        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (100u64 + idx * 10u64 + pc[idx].to_u64()).to_u32(), value: state.to_u64(), progress: step_idx })
-        if idx == 0u64 {
-            if pc[0] == 0u8 {
-                if state == 3u8 && !reconciling {
-                    reconciling = true
-                    pc[0] = 1u8
+impl verify.Model<LookupReplaceState, ThreeActorAct> for LookupReplaceSpec {
+    fn init(_m: Self, mut out: Vec<LookupReplaceState>) {
+        out.push(LookupReplaceState { pc0: 0u8, pc1: 0u8, state: 3u8, reconciling: false, rev: 0u8 })
+    }
+
+    fn actions(_m: Self, s: LookupReplaceState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 2u8 { out.push(.Actor0) }
+        if s.pc1 < 2u8 { out.push(.Actor1) }
+    }
+
+    fn step(m: Self, s: LookupReplaceState, a: ThreeActorAct) -> Option<LookupReplaceState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 == 0u8 {
+                    if n.state == 3u8 && !n.reconciling {
+                        n.reconciling = true
+                        n.pc0 = 1u8
+                    } else {
+                        n.pc0 = 2u8
+                    }
+                } else if n.pc0 == 1u8 {
+                    n.state = 5u8
+                    n.reconciling = false
+                    n.pc0 = 2u8
                 } else {
-                    pc[0] = 2u8
+                    return .None
                 }
-            } else {
-                state = 5u8
-                reconciling = false
-                pc[0] = 2u8
-            }
-        } else if idx == 1u64 {
-            if pc[1] == 0u8 {
-                if state == 3u8 && (!guard_reconciling || !reconciling) {
-                    state = 6u8
-                    pc[1] = 1u8
+            },
+            .Actor1 => {
+                if n.pc1 == 0u8 {
+                    if n.state == 3u8 && (!m.guard_reconciling || !n.reconciling) {
+                        n.state = 6u8
+                        n.pc1 = 1u8
+                    } else {
+                        n.pc1 = 2u8
+                    }
+                } else if n.pc1 == 1u8 {
+                    if n.state == 6u8 && (!m.guard_reconciling || !n.reconciling) {
+                        n.rev = 1u8
+                    }
+                    n.pc1 = 2u8
                 } else {
-                    pc[1] = 2u8
+                    return .None
                 }
-            } else {
-                if state == 6u8 && (!guard_reconciling || !reconciling) {
-                    rev = 1u8
-                }
-                pc[1] = 2u8
-            }
-        } else {
-            if state == 5u8 && rev == 1u8 {
-                return verify.ConcRunResult {
-                    events, choices: taken, enabled_at,
-                    end: .Failed { tag: "lookup_replace_race", message: "replacement authorized concurrently with positive lookup acceptance" },
-                }
-            }
-            pc[2] += 1u8
+            },
+            .Actor2 => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: LookupReplaceState, mut broken: Vec<verify.FailureId>) {
+        if s.state == 5u8 && s.rev == 1u8 {
+            broken.push(verify.FailureId.invariant("conc_lookup_replace", verify.FailureKind.Custom("lookup_replace_race")))
         }
     }
 }
 
-/// DPOR 3: Waiter Registration vs Pending Cancellation Delivery vs Settlement.
-/// Models cancel enqueue (`cancel_queued`) separately from owner drain (`process_cancels`);
-/// unconditional invariant checks whether settlement ever sends a reply to a disconnected waiter!
-priv fn run_dpor_waiter_lifecycle(choices: Vec<u16>, drain_cancels_before_settle: bool) -> verify.ConcRunResult {
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let registered: bool = false
-    let client_disconnected: bool = false
-    let cancel_queued: bool = false
-    let settled: bool = false
-    let replied_to_slot: bool = false
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
-    loop {
-        // Unconditional invariant check (independent of mutant flag!)
-        if replied_to_slot && client_disconnected {
-            return verify.ConcRunResult {
-                events, choices: taken, enabled_at,
-                end: .Failed { tag: "stale_waiter_reply", message: "settlement woke and replied to a waiter after client disconnect" },
-            }
-        }
-        let enabled: Vec<u16> = []
-        if pc[0] < 1u8 { enabled.push(0u16) } // Actor 0: Register waiter if not yet settled
-        if pc[1] < 1u8 && registered { enabled.push(1u16) } // Actor 1: Client disconnects & queues CancelEvent
-        if pc[2] < 1u8 { enabled.push(2u16) } // Actor 2: Authority Owner tick (drain cancels? + settle completion)
-        if enabled.len() == 0 {
-            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
-        }
-        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
-        let idx: u64 = chosen.to_u64()
-        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (200u64 + idx).to_u32(), value: 1u64, progress: step_idx })
-        if idx == 0u64 {
-            if !settled { registered = true }
-            pc[0] = 1u8
-        } else if idx == 1u64 {
-            // Reactor closes socket and enqueues CancelEvent to auth_inbox; waiter entry stays in map until owner drains cancels!
-            client_disconnected = true
-            cancel_queued = true
-            pc[1] = 1u8
-        } else {
-            if drain_cancels_before_settle && cancel_queued {
-                registered = false
-                cancel_queued = false
-            }
-            settled = true
-            if registered {
-                replied_to_slot = true
-                registered = false
-            }
-            if !drain_cancels_before_settle && cancel_queued {
-                cancel_queued = false
-            }
-            pc[2] = 1u8
+/// Concurrency Model 3: Waiter Registration vs Pending Cancellation Delivery vs Settlement.
+@derive(Eq, Hash, Show, Copy)
+priv struct WaiterState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    registered: bool,
+    client_disconnected: bool,
+    cancel_queued: bool,
+    settled: bool,
+    replied_to_slot: bool,
+}
+
+@derive(Copy)
+priv struct WaiterSpec {
+    drain_cancels_before_settle: bool,
+}
+
+impl verify.Named<ThreeActorAct> for WaiterSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "register_waiter",
+            .Actor1 => "disconnect_enqueue_cancel",
+            .Actor2 => "owner_settle_tick",
         }
     }
 }
 
-/// DPOR 4: Slot Reuse vs Delayed Completion (generation tagging guarantees zero cross-client reply leak!).
-priv fn run_dpor_slot_reuse(choices: Vec<u16>, check_gen: bool) -> verify.ConcRunResult {
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let slot_gen: u32 = 1u32
-    let slot_owner: u8 = 1u8 // 1=Client A, 0=Free, 2=Client B
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
-    loop {
-        let enabled: Vec<u16> = []
-        if pc[0] < 1u8 { enabled.push(0u16) } // Client A closes slot
-        if pc[1] < 1u8 && slot_owner == 0u8 { enabled.push(1u16) } // Client B allocates same slot
-        if pc[2] < 1u8 { enabled.push(2u16) } // Delayed reply for (slot, gen=1) arrives
-        if enabled.len() == 0 {
-            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
+impl verify.Model<WaiterState, ThreeActorAct> for WaiterSpec {
+    fn init(_m: Self, mut out: Vec<WaiterState>) {
+        out.push(WaiterState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            registered: false,
+            client_disconnected: false,
+            cancel_queued: false,
+            settled: false,
+            replied_to_slot: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WaiterState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 1u8 { out.push(.Actor0) }
+        if s.pc1 < 1u8 && s.registered { out.push(.Actor1) }
+        if s.pc2 < 1u8 { out.push(.Actor2) }
+    }
+
+    fn step(m: Self, s: WaiterState, a: ThreeActorAct) -> Option<WaiterState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 >= 1u8 { return .None }
+                if !n.settled { n.registered = true }
+                n.pc0 = 1u8
+            },
+            .Actor1 => {
+                if n.pc1 >= 1u8 || !n.registered { return .None }
+                n.client_disconnected = true
+                n.cancel_queued = true
+                n.pc1 = 1u8
+            },
+            .Actor2 => {
+                if n.pc2 >= 1u8 { return .None }
+                if m.drain_cancels_before_settle && n.cancel_queued {
+                    n.registered = false
+                    n.cancel_queued = false
+                }
+                n.settled = true
+                if n.registered {
+                    n.replied_to_slot = true
+                    n.registered = false
+                }
+                if !m.drain_cancels_before_settle && n.cancel_queued {
+                    n.cancel_queued = false
+                }
+                n.pc2 = 1u8
+            },
         }
-        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
-        let idx: u64 = chosen.to_u64()
-        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (300u64 + idx).to_u32(), value: slot_gen.to_u64(), progress: step_idx })
-        if idx == 0u64 {
-            slot_owner = 0u8
-            slot_gen += 1u32
-            pc[0] = 1u8
-        } else if idx == 1u64 {
-            slot_owner = 2u8
-            pc[1] = 1u8
-        } else {
-            let reply_gen: u32 = 1u32
-            if slot_owner != 0u8 && (!check_gen || slot_gen == reply_gen) {
-                if slot_owner == 2u8 {
-                    return verify.ConcRunResult {
-                        events, choices: taken, enabled_at,
-                        end: .Failed { tag: "cross_client_reply_leak", message: "delayed reply from gen=1 delivered to Client B on gen=2" },
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: WaiterState, mut broken: Vec<verify.FailureId>) {
+        if s.replied_to_slot && s.client_disconnected {
+            broken.push(verify.FailureId.invariant("conc_waiter", verify.FailureKind.Custom("stale_waiter_reply")))
+        }
+    }
+}
+
+/// Concurrency Model 4: Slot Reuse vs Delayed Completion (generation tagging guarantees zero cross-client reply leak).
+@derive(Eq, Hash, Show, Copy)
+priv struct SlotReuseState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    slot_gen: u32,
+    slot_owner: u8, // 1=Client A, 0=Free, 2=Client B
+    cross_client_leak: bool,
+}
+
+@derive(Copy)
+priv struct SlotReuseSpec {
+    check_gen: bool,
+}
+
+impl verify.Named<ThreeActorAct> for SlotReuseSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "client_a_close",
+            .Actor1 => "client_b_alloc",
+            .Actor2 => "delayed_reply_gen1",
+        }
+    }
+}
+
+impl verify.Model<SlotReuseState, ThreeActorAct> for SlotReuseSpec {
+    fn init(_m: Self, mut out: Vec<SlotReuseState>) {
+        out.push(SlotReuseState { pc0: 0u8, pc1: 0u8, pc2: 0u8, slot_gen: 1u32, slot_owner: 1u8, cross_client_leak: false })
+    }
+
+    fn actions(_m: Self, s: SlotReuseState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 1u8 { out.push(.Actor0) }
+        if s.pc1 < 1u8 && s.slot_owner == 0u8 { out.push(.Actor1) }
+        if s.pc2 < 1u8 { out.push(.Actor2) }
+    }
+
+    fn step(m: Self, s: SlotReuseState, a: ThreeActorAct) -> Option<SlotReuseState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 >= 1u8 { return .None }
+                n.slot_owner = 0u8
+                n.slot_gen += 1u32
+                n.pc0 = 1u8
+            },
+            .Actor1 => {
+                if n.pc1 >= 1u8 || n.slot_owner != 0u8 { return .None }
+                n.slot_owner = 2u8
+                n.pc1 = 1u8
+            },
+            .Actor2 => {
+                if n.pc2 >= 1u8 { return .None }
+                let reply_gen: u32 = 1u32
+                if n.slot_owner != 0u8 && (!m.check_gen || n.slot_gen == reply_gen) {
+                    if n.slot_owner == 2u8 {
+                        n.cross_client_leak = true
                     }
                 }
-            }
-            pc[2] = 1u8
+                n.pc2 = 1u8
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: SlotReuseState, mut broken: Vec<verify.FailureId>) {
+        if s.cross_client_leak {
+            broken.push(verify.FailureId.invariant("conc_slot_reuse", verify.FailureKind.Custom("cross_client_reply_leak")))
         }
     }
 }
 
-/// DPOR 5: Pooled-Stream Checkin/Checkout vs Pause/Rotation Epoch Invalidation.
-/// Unconditional invariant checks BOTH stale idle retention past `pool_min_epoch` AND stale checkout!
-priv fn run_dpor_pool_epoch(choices: Vec<u16>, enforce_epoch_guards: bool) -> verify.ConcRunResult {
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let cur_epoch: u64 = 1u64
-    let pool_min_epoch: u64 = 1u64
-    let pooled_epoch: u64 = 0u64 // 0 = empty
-    let checked_out_epoch: u64 = 0u64
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
-    loop {
-        // Unconditional invariant checks (NEVER conditioned on mutant flag!)
-        if pooled_epoch != 0u64 && pooled_epoch < pool_min_epoch {
-            return verify.ConcRunResult {
-                events, choices: taken, enabled_at,
-                end: .Failed { tag: "stale_epoch_retained_in_pool", message: "epoch-1 socket entered pool after min_epoch advanced to 2" },
-            }
+/// Concurrency Model 5: Pooled-Stream Checkin/Checkout vs Pause/Rotation Epoch Invalidation.
+@derive(Copy, std.Eq)
+priv enum PoolEpochMutant {
+    Sound,
+    SkipCheckinGuard,
+    SkipInvalidateAndCheckoutGuard,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct PoolEpochState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    cur_epoch: u64,
+    pool_min_epoch: u64,
+    pooled_epoch: u64,
+    checked_out_epoch: u64,
+}
+
+@derive(Copy)
+priv struct PoolEpochSpec {
+    mutant: PoolEpochMutant,
+}
+
+impl verify.Named<ThreeActorAct> for PoolEpochSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "epoch1_checkin",
+            .Actor1 => "epoch_advance_invalidate",
+            .Actor2 => "epoch2_checkout",
         }
-        if checked_out_epoch != 0u64 && checked_out_epoch != cur_epoch {
-            return verify.ConcRunResult {
-                events, choices: taken, enabled_at,
-                end: .Failed { tag: "stale_epoch_pool_reuse", message: "epoch-1 socket checked out under epoch-2" },
-            }
-        }
-        let enabled: Vec<u16> = []
-        if pc[0] < 1u8 { enabled.push(0u16) } // In-flight epoch-1 safe_read finishes & attempts checkin
-        if pc[1] < 1u8 { enabled.push(1u16) } // Operator pause/resume/fault -> epoch=2 + invalidate_for_epoch(2)
-        if pc[2] < 1u8 && cur_epoch == 2u64 { enabled.push(2u16) } // Post-resume epoch-2 safe_read checks out
-        if enabled.len() == 0 {
-            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
-        }
-        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
-        let idx: u64 = chosen.to_u64()
-        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (400u64 + idx).to_u32(), value: cur_epoch, progress: step_idx })
-        if idx == 0u64 {
-            if !enforce_epoch_guards || 1u64 >= pool_min_epoch {
-                pooled_epoch = 1u64
-            }
-            pc[0] = 1u8
-        } else if idx == 1u64 {
-            cur_epoch = 2u64
-            pool_min_epoch = 2u64
-            pooled_epoch = 0u64
-            pc[1] = 1u8
-        } else {
-            if pooled_epoch != 0u64 {
-                if !enforce_epoch_guards || pooled_epoch == cur_epoch {
-                    checked_out_epoch = pooled_epoch
-                    pooled_epoch = 0u64
-                } else {
-                    pooled_epoch = 0u64
+    }
+}
+
+impl verify.Model<PoolEpochState, ThreeActorAct> for PoolEpochSpec {
+    fn init(_m: Self, mut out: Vec<PoolEpochState>) {
+        out.push(PoolEpochState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            cur_epoch: 1u64,
+            pool_min_epoch: 1u64,
+            pooled_epoch: 0u64,
+            checked_out_epoch: 0u64,
+        })
+    }
+
+    fn actions(_m: Self, s: PoolEpochState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 1u8 { out.push(.Actor0) }
+        if s.pc1 < 1u8 { out.push(.Actor1) }
+        if s.pc2 < 1u8 && s.cur_epoch == 2u64 { out.push(.Actor2) }
+    }
+
+    fn step(m: Self, s: PoolEpochState, a: ThreeActorAct) -> Option<PoolEpochState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 >= 1u8 { return .None }
+                if (m.mutant is .SkipCheckinGuard) || 1u64 >= n.pool_min_epoch {
+                    n.pooled_epoch = 1u64
                 }
-            }
-            pc[2] = 1u8
+                n.pc0 = 1u8
+            },
+            .Actor1 => {
+                if n.pc1 >= 1u8 { return .None }
+                n.cur_epoch = 2u64
+                if !(m.mutant is .SkipInvalidateAndCheckoutGuard) {
+                    n.pool_min_epoch = 2u64
+                    n.pooled_epoch = 0u64
+                }
+                n.pc1 = 1u8
+            },
+            .Actor2 => {
+                if n.pc2 >= 1u8 || n.cur_epoch != 2u64 { return .None }
+                if n.pooled_epoch != 0u64 {
+                    if (m.mutant is .SkipInvalidateAndCheckoutGuard) || n.pooled_epoch == n.cur_epoch {
+                        n.checked_out_epoch = n.pooled_epoch
+                        n.pooled_epoch = 0u64
+                    } else {
+                        n.pooled_epoch = 0u64
+                    }
+                }
+                n.pc2 = 1u8
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: PoolEpochState, mut broken: Vec<verify.FailureId>) {
+        if s.pooled_epoch != 0u64 && s.pooled_epoch < s.pool_min_epoch {
+            broken.push(verify.FailureId.invariant("conc_pool_epoch", verify.FailureKind.Custom("stale_epoch_retained_in_pool")))
+        }
+        if s.checked_out_epoch != 0u64 && s.checked_out_epoch != s.cur_epoch {
+            broken.push(verify.FailureId.invariant("conc_pool_epoch", verify.FailureKind.Custom("stale_epoch_pool_reuse")))
         }
     }
 }
 
-/// DPOR 6: Shutdown vs Pre-Wire Drain vs Storage Teardown Ordering.
-/// Actor 2 (teardown) is enabled as soon as `draining` is set; sound run parks on join until
-/// `outbound_active == 0` before closing storage, mutant 1 skips pre-wire drain check, mutant 2
-/// skips the join barrier, and UNCONDITIONAL invariants assert BOTH properties independently!
+/// Concurrency Model 6: Shutdown vs Pre-Wire Drain vs Storage Teardown Ordering.
 @derive(Copy, std.Eq)
 priv enum ShutdownMutant {
     Sound,
@@ -2098,94 +2229,153 @@ priv enum ShutdownMutant {
     SkipJoinBarrier,
 }
 
-priv fn run_dpor_shutdown_pacing(choices: Vec<u16>, mutant: ShutdownMutant) -> verify.ConcRunResult {
-    let pc: [u8; 3] = [0u8, 0u8, 0u8]
-    let draining: bool = false
-    let outbound_active: u64 = 1u64
-    let wire_sent_after_drain: bool = false
-    let storage_closed: bool = false
-    let teardown_waiting: bool = false
-    let events: Vec<verify.ConcEvent> = []
-    let taken: Vec<u16> = []
-    let enabled_at: Vec<Vec<u16>> = []
-    let step_idx: u64 = 0u64
-    loop {
-        // Unconditional invariant checks (independent of mutant selector!)
-        if wire_sent_after_drain {
-            return verify.ConcRunResult {
-                events, choices: taken, enabled_at,
-                end: .Failed { tag: "wire_send_after_drain", message: "dispatched wire bytes after shutdown drain began" },
-            }
-        }
-        if storage_closed && outbound_active > 0u64 {
-            return verify.ConcRunResult {
-                events, choices: taken, enabled_at,
-                end: .Failed { tag: "teardown_before_settle", message: "storage closed while outbound write still active" },
-            }
-        }
-        let enabled: Vec<u16> = []
-        if pc[0] < 2u8 { enabled.push(0u16) } // Outbound mutation: pre-wire check -> wire/settle
-        if pc[1] < 1u8 { enabled.push(1u16) } // SIGTERM sets atomic draining
-        if pc[2] == 0u8 && draining { enabled.push(2u16) } // Teardown request enabled whenever draining!
-        if pc[2] == 1u8 && teardown_waiting && outbound_active == 0u64 { enabled.push(2u16) } // Join unblocks once settled!
-        if enabled.len() == 0 {
-            return verify.ConcRunResult { events, choices: taken, enabled_at, end: .Ok }
-        }
-        let chosen: u16 = pick_dpor_actor(choices.view_of(), step_idx, enabled.view_of())
-        enabled_at.push(enabled)
-        taken.push(chosen)
-        step_idx += 1
-        let idx: u64 = chosen.to_u64()
-        events.push(verify.ConcEvent { actor: chosen, obj: 1u64, access: .Rmw, site: (500u64 + idx).to_u32(), value: outbound_active, progress: step_idx })
-        if idx == 0u64 {
-            if pc[0] == 0u8 {
-                if draining && mutant != .SkipPreWireDrain {
-                    outbound_active = 0u64
-                    pc[0] = 2u8
-                } else {
-                    if draining { wire_sent_after_drain = true }
-                    pc[0] = 1u8
-                }
-            } else {
-                outbound_active = 0u64
-                pc[0] = 2u8
-            }
-        } else if idx == 1u64 {
-            draining = true
-            pc[1] = 1u8
-        } else {
-            if pc[2] == 0u8 {
-                if mutant == .SkipJoinBarrier || outbound_active == 0u64 {
-                    storage_closed = true
-                    pc[2] = 2u8
-                } else {
-                    teardown_waiting = true
-                    pc[2] = 1u8
-                }
-            } else {
-                storage_closed = true
-                pc[2] = 2u8
-            }
+@derive(Eq, Hash, Show, Copy)
+priv struct ShutdownState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    draining: bool,
+    outbound_active: u64,
+    wire_sent_after_drain: bool,
+    storage_closed: bool,
+    teardown_waiting: bool,
+}
+
+@derive(Copy)
+priv struct ShutdownSpec {
+    mutant: ShutdownMutant,
+}
+
+impl verify.Named<ThreeActorAct> for ShutdownSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "outbound_mutation",
+            .Actor1 => "sigterm_drain",
+            .Actor2 => "storage_teardown",
         }
     }
 }
 
-test "formal: 5 bounded DPOR concurrency proofs with independent unconditional invariants + mutants" {
-    let cfg = verify.ConcConfig { max_actors: 3u16, max_preemptions: 4u32, max_schedules: 2_000u64, max_steps: 48u64 }
+impl verify.Model<ShutdownState, ThreeActorAct> for ShutdownSpec {
+    fn init(_m: Self, mut out: Vec<ShutdownState>) {
+        out.push(ShutdownState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            draining: false,
+            outbound_active: 1u64,
+            wire_sent_after_drain: false,
+            storage_closed: false,
+            teardown_waiting: false,
+        })
+    }
 
-    assert verify.explore_dpor(cfg) { c => run_dpor_admit_lookup_replace(c, true) } is verify.ConcVerdict.Proved { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_admit_lookup_replace(c, false) } is verify.ConcVerdict.Failed { .. }
+    fn actions(_m: Self, s: ShutdownState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 2u8 { out.push(.Actor0) }
+        if s.pc1 < 1u8 { out.push(.Actor1) }
+        if (s.pc2 == 0u8 && s.draining) || (s.pc2 == 1u8 && s.teardown_waiting && s.outbound_active == 0u64) {
+            out.push(.Actor2)
+        }
+    }
 
-    assert verify.explore_dpor(cfg) { c => run_dpor_waiter_lifecycle(c, true) } is verify.ConcVerdict.Proved { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_waiter_lifecycle(c, false) } is verify.ConcVerdict.Failed { .. }
+    fn step(m: Self, s: ShutdownState, a: ThreeActorAct) -> Option<ShutdownState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 == 0u8 {
+                    if n.draining && m.mutant != .SkipPreWireDrain {
+                        n.outbound_active = 0u64
+                        n.pc0 = 2u8
+                    } else {
+                        if n.draining { n.wire_sent_after_drain = true }
+                        n.pc0 = 1u8
+                    }
+                } else if n.pc0 == 1u8 {
+                    n.outbound_active = 0u64
+                    n.pc0 = 2u8
+                } else {
+                    return .None
+                }
+            },
+            .Actor1 => {
+                if n.pc1 >= 1u8 { return .None }
+                n.draining = true
+                n.pc1 = 1u8
+            },
+            .Actor2 => {
+                if n.pc2 == 0u8 && n.draining {
+                    if m.mutant == .SkipJoinBarrier || n.outbound_active == 0u64 {
+                        n.storage_closed = true
+                        n.pc2 = 2u8
+                    } else {
+                        n.teardown_waiting = true
+                        n.pc2 = 1u8
+                    }
+                } else if n.pc2 == 1u8 && n.teardown_waiting && n.outbound_active == 0u64 {
+                    n.storage_closed = true
+                    n.pc2 = 2u8
+                } else {
+                    return .None
+                }
+            },
+        }
+        .Some(n)
+    }
 
-    assert verify.explore_dpor(cfg) { c => run_dpor_slot_reuse(c, true) } is verify.ConcVerdict.Proved { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_slot_reuse(c, false) } is verify.ConcVerdict.Failed { .. }
+    fn check(_m: Self, s: ShutdownState, mut broken: Vec<verify.FailureId>) {
+        if s.wire_sent_after_drain {
+            broken.push(verify.FailureId.invariant("conc_shutdown", verify.FailureKind.Custom("wire_send_after_drain")))
+        }
+        if s.storage_closed && s.outbound_active > 0u64 {
+            broken.push(verify.FailureId.invariant("conc_shutdown", verify.FailureKind.Custom("teardown_before_settle")))
+        }
+    }
+}
 
-    assert verify.explore_dpor(cfg) { c => run_dpor_pool_epoch(c, true) } is verify.ConcVerdict.Proved { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_pool_epoch(c, false) } is verify.ConcVerdict.Failed { .. }
+test "formal: 5 exhaustive verify.Model concurrency proofs with independent invariants + exact mutants" {
+    let p_lr = verify.spec<LookupReplaceSpec, LookupReplaceState, ThreeActorAct>(LookupReplaceSpec { guard_reconciling: true })
+        .try_explore(.{ name: "conc_lookup_replace" })
+    assert match p_lr.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
 
-    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .Sound) } is verify.ConcVerdict.Proved { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .SkipPreWireDrain) } is verify.ConcVerdict.Failed { .. }
-    assert verify.explore_dpor(cfg) { c => run_dpor_shutdown_pacing(c, .SkipJoinBarrier) } is verify.ConcVerdict.Failed { .. }
+    let p_wait = verify.spec<WaiterSpec, WaiterState, ThreeActorAct>(WaiterSpec { drain_cancels_before_settle: true })
+        .try_explore(.{ name: "conc_waiter" })
+    assert match p_wait.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
+
+    let p_slot = verify.spec<SlotReuseSpec, SlotReuseState, ThreeActorAct>(SlotReuseSpec { check_gen: true })
+        .try_explore(.{ name: "conc_slot_reuse" })
+    assert match p_slot.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
+
+    let p_pool = verify.spec<PoolEpochSpec, PoolEpochState, ThreeActorAct>(PoolEpochSpec { mutant: .Sound })
+        .try_explore(.{ name: "conc_pool_epoch" })
+    assert match p_pool.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
+
+    let p_shut = verify.spec<ShutdownSpec, ShutdownState, ThreeActorAct>(ShutdownSpec { mutant: .Sound })
+        .try_explore(.{ name: "conc_shutdown" })
+    assert match p_shut.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
+
+    let m_lr = verify.spec<LookupReplaceSpec, LookupReplaceState, ThreeActorAct>(LookupReplaceSpec { guard_reconciling: false })
+        .try_explore(.{ name: "conc_lookup_replace_m" })
+    let m_wait = verify.spec<WaiterSpec, WaiterState, ThreeActorAct>(WaiterSpec { drain_cancels_before_settle: false })
+        .try_explore(.{ name: "conc_waiter_m" })
+    let m_slot = verify.spec<SlotReuseSpec, SlotReuseState, ThreeActorAct>(SlotReuseSpec { check_gen: false })
+        .try_explore(.{ name: "conc_slot_reuse_m" })
+    let m_pool_in = verify.spec<PoolEpochSpec, PoolEpochState, ThreeActorAct>(PoolEpochSpec { mutant: .SkipCheckinGuard })
+        .try_explore(.{ name: "conc_pool_epoch_m_in" })
+    let m_pool_out = verify.spec<PoolEpochSpec, PoolEpochState, ThreeActorAct>(PoolEpochSpec { mutant: .SkipInvalidateAndCheckoutGuard })
+        .try_explore(.{ name: "conc_pool_epoch_m_out" })
+    let m_shut_pre = verify.spec<ShutdownSpec, ShutdownState, ThreeActorAct>(ShutdownSpec { mutant: .SkipPreWireDrain })
+        .try_explore(.{ name: "conc_shutdown_m_pre" })
+    let m_shut_join = verify.spec<ShutdownSpec, ShutdownState, ThreeActorAct>(ShutdownSpec { mutant: .SkipJoinBarrier })
+        .try_explore(.{ name: "conc_shutdown_m_join" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("conc_m2_lookup_replace", m_lr.verdict, op: .Some("conc_lookup_replace"), kind: .Some(verify.FailureKind.Custom("lookup_replace_race"))),
+        verify.breaks("conc_m3_waiter_lifecycle", m_wait.verdict, op: .Some("conc_waiter"), kind: .Some(verify.FailureKind.Custom("stale_waiter_reply"))),
+        verify.breaks("conc_m4_slot_reuse", m_slot.verdict, op: .Some("conc_slot_reuse"), kind: .Some(verify.FailureKind.Custom("cross_client_reply_leak"))),
+        verify.breaks("conc_m5a_pool_checkin", m_pool_in.verdict, op: .Some("conc_pool_epoch"), kind: .Some(verify.FailureKind.Custom("stale_epoch_retained_in_pool"))),
+        verify.breaks("conc_m5b_pool_checkout", m_pool_out.verdict, op: .Some("conc_pool_epoch"), kind: .Some(verify.FailureKind.Custom("stale_epoch_pool_reuse"))),
+        verify.breaks("conc_m6_shutdown_prewire", m_shut_pre.verdict, op: .Some("conc_shutdown"), kind: .Some(verify.FailureKind.Custom("wire_send_after_drain"))),
+        verify.breaks("conc_m7_shutdown_join", m_shut_join.verdict, op: .Some("conc_shutdown"), kind: .Some(verify.FailureKind.Custom("teardown_before_settle"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(7u64)
 }

@@ -2,12 +2,12 @@
 
 [![Release](https://img.shields.io/github/v/release/tomismeta/bspent?label=release&color=7f1d1d)](https://github.com/tomismeta/bspent/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/tomismeta/bspent/ci.yml?branch=main&label=CI&color=2563eb)](https://github.com/tomismeta/bspent/actions/workflows/ci.yml)
-[![Blood: 0.0.22](https://img.shields.io/badge/Blood-0.0.22-dc1f3a)](./workspace.blood)
+[![Blood: 0.0.23](https://img.shields.io/badge/Blood-0.0.23-dc1f3a)](./workspace.blood)
 [![License: MIT](https://img.shields.io/badge/license-MIT-6f42c1)](./LICENSE)
 
-> Experimental pure-[Blood](https://github.com/anomalyco/blood) (`0.0.22`) rewrite of [spent](https://github.com/tomismeta/spent) — use [spent](https://github.com/tomismeta/spent) for production workloads.
+> Experimental pure-[Blood](https://github.com/anomalyco/blood) (`0.0.23`) rewrite of [spent](https://github.com/tomismeta/spent) — use [spent](https://github.com/tomismeta/spent) for production workloads.
 
-Local **API write boundary for agents**, implemented in pure native **Blood (`0.0.22`)** with zero custom C code and zero `std.Unsafe`. Each write carries a `work_key` from your **tool harness** and goes out **at most once**, even on APIs with no native idempotency support. If the outcome is uncertain, the **attempt is spent** and blocked from retrying until resolved.
+Local **API write boundary for agents**, implemented in pure native **Blood (`0.0.23`)** with zero custom C code and zero `std.Unsafe`. Each write carries a `work_key` from your **tool harness** and goes out **at most once**, even on APIs with no native idempotency support. If the outcome is uncertain, the **attempt is spent** and blocked from retrying until resolved.
 
 - **Retry without repeating a write:** Mutations commit to `effects.sqlite3` (pure-Blood `pkg/bsqlite`, WAL, `synchronous = FULL`, `fullfsync = ON`) and an external monotonic witness (`std.os.sync` / macOS `F_FULLFSYNC`) before minting a compile-time `linear struct WriteTicket -> DispatchedLease`. Settled successes replay locally; altered intent under the same `work_key` is refused. Your tool harness owns and reuses the `work_key` (a fresh key is treated as new work).
 - **Stop on uncertainty:** Crashes, dropped connections, and invalid or truncated responses settle as `unknown` across restarts. Re-dispatch stays blocked until lookup or an operator confirms the outcome, or confirms non-execution and authorizes a replacement.
@@ -18,9 +18,9 @@ Local **API write boundary for agents**, implemented in pure native **Blood (`0.
 
 ## Honest security scope (pre-alpha Blood stack)
 
-`bspent` is built on Blood `0.0.22` and its first-party pure-Blood packages (`toml`, `bsqlite`, `tls`, `tls.io`, `http`, `schedule`, `verify`) plus `std` (`std.crypto.Secret`, `std.enc`, `std.json`, `std.sys.*`).
+`bspent` is built on Blood `0.0.23` and its first-party pure-Blood packages (`toml`, `bsqlite`, `tls`, `tls.io`, `http`, `schedule`, `html` transitive via `http` with `caps: []`, `verify`) plus `std` (`std.crypto.Secret`, `std.enc`, `std.json`, `std.sys.*`).
 
-- **Pre-alpha / unaudited libraries:** Blood `0.0.22`'s `pkg/tls`, `pkg/tls/io`, `std.crypto`, and `pkg/bsqlite` are pre-alpha components and have not undergone an independent third-party security audit.
+- **Pre-alpha / unaudited libraries:** Blood `0.0.23`'s `pkg/tls`, `pkg/tls/io`, `std.crypto`, and `pkg/bsqlite` are pre-alpha components and have not undergone an independent third-party security audit.
 - **Classical TLS 1.3 only:** `pkg/tls` implements classical TLS 1.3 (`X25519` / `P-256`) verified against the host system trust store (`tls.TrustStore.system()`). It does not yet implement hybrid post-quantum key exchange.
 - **Single-UID vs. two-UID custody:** Running `bspent` under the same UID as callers enforces the duplicate-write fence only; it does not isolate credentials or `admin.sock` from same-UID processes. Use a dedicated controller account (`User=bspent`, `Group=bspent-ops`, `SupplementaryGroups=bspent-clients`) for OS-enforced separation.
 
@@ -33,16 +33,16 @@ Download a prebuilt release archive for your platform (`aarch64-apple-darwin`, `
 ```sh
 # macOS (Apple Silicon)
 TARGET="aarch64-apple-darwin"
-curl -fsSLO "https://github.com/tomismeta/bspent/releases/download/v0.0.1/bspent-v0.0.1-${TARGET}.tar.gz"
-curl -fsSLO "https://github.com/tomismeta/bspent/releases/download/v0.0.1/bspent-v0.0.1-${TARGET}.tar.gz.sha256"
-shasum -a 256 -c "bspent-v0.0.1-${TARGET}.tar.gz.sha256"
-tar -xzf "bspent-v0.0.1-${TARGET}.tar.gz"
-cd "bspent-v0.0.1-${TARGET}"
+curl -fsSLO "https://github.com/tomismeta/bspent/releases/download/v0.0.2/bspent-v0.0.2-${TARGET}.tar.gz"
+curl -fsSLO "https://github.com/tomismeta/bspent/releases/download/v0.0.2/bspent-v0.0.2-${TARGET}.tar.gz.sha256"
+shasum -a 256 -c "bspent-v0.0.2-${TARGET}.tar.gz.sha256"
+tar -xzf "bspent-v0.0.2-${TARGET}.tar.gz"
+cd "bspent-v0.0.2-${TARGET}"
 ```
 
-On Linux (`TARGET="x86_64-unknown-linux-gnu"` or `"aarch64-unknown-linux-gnu"`), download `SHA256SUMS` instead and verify with `grep "bspent-v0.0.1-${TARGET}.tar.gz" SHA256SUMS | sha256sum -c -`.
+On Linux (`TARGET="x86_64-unknown-linux-gnu"` or `"aarch64-unknown-linux-gnu"`), download `SHA256SUMS` instead and verify with `grep "bspent-v0.0.2-${TARGET}.tar.gz" SHA256SUMS | sha256sum -c -`.
 
-Place `./bspent` on your `PATH` (each archive bundles `bspent` and `examples/`). To build from a source checkout instead with **Blood `0.0.22`** (pinned in [workspace.blood](workspace.blood) and [package.lock](package.lock)):
+Place `./bspent` on your `PATH` (each archive bundles `bspent` and `examples/`). To build from a source checkout instead with **Blood `0.0.23`** (pinned in [workspace.blood](workspace.blood) and [package.lock](package.lock)):
 
 ```sh
 blood build bspent.cli.main --opt z --lto full -o ./bspent
@@ -233,7 +233,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test
 
 Targeted suites include:
 
-- **Formal proofs (`pkg/verify`):** `BLOOD_NO_VERDICT_CACHE=1 blood test -k "write_fence_spec"` — exhaustive BFS safety, two-artifact persistence-phase BFS proof, Tarjan LTL liveness, output-aware `refine_out` conformance, symmetry-folded multi-work proof, linearizability, 5 bounded DPOR concurrency models, and 14 fail-first mutation gates.
+- **Formal proofs (`pkg/verify`):** `BLOOD_NO_VERDICT_CACHE=1 blood test -k "write_fence_spec"` — exhaustive BFS safety, two-artifact persistence-phase BFS proof, Tarjan LTL liveness, output-aware `refine_out` conformance, symmetry-folded multi-work proof, linearizability, 6 exhaustive `verify.Model` concurrency proofs, and 26 exact-identity fail-first mutation gates (8 core/breaker + 1 linearizability + 8 persistence-phase + 9 concurrency).
+- **Real TLS 1.3 & SQLite boundary tests:** `BLOOD_NO_VERDICT_CACHE=1 blood test -k "boundary:"` — offline real TLS 1.3 `close_notify` vs raw TCP EOF truncation, partial ciphertext EOF, real `SafeReadPool` eviction & `peer_closed()` rejection, differential send-backpressured `POLLIN | POLLOUT` readiness, `Retry-After` HTTP-date ceiling rounding, isolated `StoreRefusal` vs `ENOSPC` storage-fault recovery, and strict `idx_works_updated` tied-timestamp ordering.
 - **Deterministic disk-crash chaos (`std.sim.SimHost`):** `BLOOD_NO_VERDICT_CACHE=1 blood test -k "SimHost"` — real `pkg/bsqlite` WAL ledger under simulated power-loss crashes, `EIO`, `ENOSPC`, subsector tears, orphan recovery, and backward wall-clock jumps.
 - **Seeded blind wire-only fault simulation:** `BLOOD_NO_VERDICT_CACHE=1 blood test -k "stateful_sim"` — 12 seeded runs × 24 fault steps against a wire-only mock upstream covering `json`, `form_urlencoded`, and `none`/204 encodings, witness faults, mid-run restarts, concurrent lookup races, `429 Retry-After` persistence, historical lookup persistence, and shutdown draining.
 - **Zero-allocation proof, fuzzing & sanitizers:** `@budget(max_heap_allocs: 0)` on 10 core hot-path ops, `blood test -k "fuzz:" --seeds 0:250`, `blood test --guard=underflow`, and `blood test -k "transport: vectored" --tsan`.
