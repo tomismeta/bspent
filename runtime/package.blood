@@ -1,6 +1,6 @@
 Package {
     name: "bspent.runtime"
-    version: "0.0.2"
+    version: "0.0.3"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {
         symbols: [

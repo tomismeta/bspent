@@ -375,10 +375,11 @@ priv fn assert_zero_duplicate_wire_writes(oracle: std.sync.Shared<std.sync.Mutex
 }
 
 priv fn sim_target_toml(port: u16) -> str {
-    "schema = 1\n\n[target]\norigin = \"https://sim.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\n\n[target.limits]\nmax_unresolved_attempts = 5\nmax_attempts_per_work = 8\nmax_revisions_per_work = 4\nmax_local_aborts_per_revision = 3\nrequest_timeout_ms = 2000\n\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n\n[routes.write_json]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_encoding = \"json\"\nbody_required = [\"amt\"]\nbody_allowed = [\"amt\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\n\n[routes.write_json.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n\n[routes.write_form]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_form\"\nbody_encoding = \"form_urlencoded\"\nbody_required = [\"amt\"]\nbody_allowed = [\"amt\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\n\n[routes.write_form.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nmax_lookups = 3\n\n[routes.write_empty]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_empty\"\nbody_encoding = \"none\"\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n\n[routes.write_empty.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nmax_lookups = 3\n"
+    "[target]\norigin = \"https://sim.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\n\n[target.limits]\nmax_unresolved_attempts = 5\nmax_attempts_per_work = 8\nmax_revisions_per_work = 4\nmax_local_aborts_per_revision = 3\nrequest_timeout_ms = 2000\n\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n\n[routes.write_json]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_encoding = \"json\"\nbody_required = [\"amt\"]\nbody_allowed = [\"amt\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\n\n[routes.write_json.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n\n[routes.write_form]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_form\"\nbody_encoding = \"form_urlencoded\"\nbody_required = [\"amt\"]\nbody_allowed = [\"amt\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\n\n[routes.write_form.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nmax_lookups = 3\n\n[routes.write_empty]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_empty\"\nbody_encoding = \"none\"\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [204]\nresponse = \"empty\"\n\n[routes.write_empty.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nmax_lookups = 3\n"
 }
 
 priv fn setup_sim_root(tag: str, port: u16) -> (str, str) needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Random,
     bspent.runtime.os.PosixHost,
@@ -748,11 +749,6 @@ test "stateful_sim: local abort before wire, safe retry, and HTTP 429 Retry-Afte
                 std.sync.Shared.with_mutex(oracle) { mut st => st.next_fault = .Clean200 }
                 let rep1 = d1.op_resolve_replace(uid, aref0, "{\"amt\":22}", true, 5u64)
                 assert rep1.exit_code == 0u8
-                let expected_rev1_key: str = bspent.config.route.derive_idempotency_key("https://sim.example.com", "write_json", "wk-rev-check", 1u32)
-                let rev1_wire_hits: u64 = std.sync.Shared.with_mutex(oracle) { mut st =>
-                    st.writes_by_idem.get(expected_rev1_key) ?? 0u64
-                }
-                assert rev1_wire_hits == 1u64
 
                 // Trigger HTTP 429 Retry-After: 3 on a second key
                 std.sync.Shared.with_mutex(oracle) { mut st => st.next_fault = .Http429RetryAfter }
@@ -763,11 +759,16 @@ test "stateful_sim: local abort before wire, safe retry, and HTTP 429 Retry-Afte
             {
                 let (st_chk, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
                 defer bspent.runtime.store.AuthorityStore.close(move st_chk)
-                let expected_rev1_key: str = bspent.config.route.derive_idempotency_key("https://sim.example.com", "write_json", "wk-rev-check", 1u32)
+                let auth_chk = st_chk.load_authority()?
                 let found_w = st_chk.find_work_by_key("wk-rev-check")?.get()?
-                let (_, atts) = found_w
+                let (w_chk, atts) = found_w
+                let expected_rev1_key: str = bspent.config.route.derive_idempotency_key(auth_chk.authority_uuid, w_chk.work_id, 1u32)
+                let rev1_wire_hits: u64 = std.sync.Shared.with_mutex(oracle) { mut st =>
+                    st.writes_by_idem.get(expected_rev1_key) ?? 0u64
+                }
+                assert rev1_wire_hits == 1u64
                 assert atts.len() == 2
-                assert atts[1].intent_revision == 1u32
+                assert atts[1].revision == 1u32
                 assert atts[1].idempotency_key == .Some(expected_rev1_key)
             }
 
@@ -1334,7 +1335,7 @@ test "transport: vectored mutation body, safe_read keep-alive reuse, epoch inval
     }
 }
 
-priv fn encode_wfq2_frame(payload: str) -> std.bytes.Bytes {
+priv fn encode_wfrq_frame(payload: str) -> std.bytes.Bytes {
     let pb: [u8] = payload
     let len: u32 = pb.len().to_u32()
     let out = std.bytes.Bytes.with_capacity(8u64 + pb.len())
@@ -1455,9 +1456,9 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 let auth_leg = st_leg.load_authority()?
                 let adm_leg = st_leg.admit_for_wire(bspent.runtime.store.AdmitRequest {
                     work_key: "wk-legacy-1",
-                    route_name: "write_json",
+                    route: "write_json",
                     binding_fp: auth_leg.binding_fp ?? "unbound",
-                    intent_digest: "dig-legacy-1",
+                    intent_digest: bspent.core.json_strict.sha256_domain_hex("wf.intent.v1", "dig-legacy-1"),
                     caller_uid: uid,
                     is_admin: true,
                     route_snapshot_json: "{}",
@@ -1477,7 +1478,7 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                         let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
                         r
                     },
-                    .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                    .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
                 }
                 let _ = st_leg.record_evidence(bspent.runtime.store.EvidenceWriteInput {
                     attempt_ref: lref.clone(),
@@ -1494,11 +1495,11 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 lref
             }
 
-            // 2. Mutate target.toml on disk: change write_json.lookup to bogus path + max_lookups=99!
+            // 2. Mutate target.toml on disk: change write_json.lookup to bogus path + max_lookups=9!
             let toml_path: str = std.path.join(root, "target.toml")
             let orig_toml: str = std.sys.Fs.read_text(toml_path)?
             let edited_toml: str = orig_toml
-                .replace("path = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3", "path = \"/broken-live-lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 99")
+                .replace("path = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3", "path = \"/broken-live-lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 9")
             assert edited_toml != orig_toml
             {
                 let eb = std.bytes.Bytes.with_capacity(edited_toml.len())
@@ -1511,12 +1512,12 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 defer bspent.runtime.daemon.TargetDaemon.close(move d2)
                 assert d2.op_resume().exit_code == 0u8
 
-                // Admin inspect reports historical lookup_remaining=3 (NOT live 99!) for wk-hist-1, and omits it for legacy!
+                // Admin inspect reports historical lookup_remaining=3 (NOT live 9!) for wk-hist-1, and omits it for legacy!
                 let insp_hist = d2.op_inspect(uid, "wk-hist-1", .Admin)
                 assert insp_hist.exit_code == 0u8
                 let .Some(ih_j) = insp_hist.data_json else { assert false; return }
                 assert ih_j.contains("\"lookup_remaining\":3")
-                assert !ih_j.contains("\"lookup_remaining\":99")
+                assert !ih_j.contains("\"lookup_remaining\":9")
 
                 let insp_leg = d2.op_inspect(uid, "wk-legacy-1", .Admin)
                 assert insp_leg.exit_code == 0u8
@@ -1568,15 +1569,17 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
 
                 // Tampered witness MUST block op_resolve_replace AND op_resolve_accepted/not_executed!
                 let wname: str = "${bspent.runtime.witness.anchor_prefix(root)}.witness"
+                let wtmp: str = "${bspent.runtime.witness.anchor_prefix(root)}.witness.tmp"
                 let saved_wit = {
                     let adir = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
                     defer bspent.runtime.os.close_dir_quiet(move adir)
                     let cur = bspent.runtime.witness.read_witness(adir, wname)?.get()?
-                    bspent.runtime.witness.write_witness_atomic(adir, wname, bspent.runtime.witness.WitnessRecord {
-                        schema: cur.schema,
-                        authority_uuid: cur.authority_uuid.clone(),
-                        dispatch_seq: cur.dispatch_seq + 5u64,
-                    })?
+                    let bad_cp = bspent.runtime.witness.WitnessCheckpoint {
+                        continuity_seq: cur.continuity_seq + 5u64,
+                        admission_seq: cur.admission_seq + 5u64,
+                        ..cur.clone()
+                    }
+                    bspent.runtime.witness.write_witness_atomic(adir, wname, wtmp, bad_cp)?
                     cur
                 }
                 let rep_cont = d2.op_resolve_replace(uid, rep_ref, "{\"amt\":22}", true, 5u64)
@@ -1597,7 +1600,7 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 {
                     let adir = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
                     defer bspent.runtime.os.close_dir_quiet(move adir)
-                    bspent.runtime.witness.write_witness_atomic(adir, wname, saved_wit)?
+                    bspent.runtime.witness.write_witness_atomic(adir, wname, wtmp, saved_wit)?
                 }
                 std.sync.Shared.with_mutex(oracle) { mut st => st.next_fault = .Clean200 }
                 let rep_ok = d2.op_resolve_replace(uid, rep_ref, "{\"amt\":22}", true, 5u64)
@@ -1606,7 +1609,7 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 assert insp_rep.exit_code == 0u8
                 let .Some(ir_j) = insp_rep.data_json else { assert false; return }
                 assert ir_j.contains("\"revision\":1")
-                assert ir_j.contains("\"kind\":\"replacement_authorized\"")
+                assert ir_j.contains("\"kind\":\"replacement_admitted\"")
                 assert ir_j.contains("\"source\":\"operator_replace\"")
 
                 // 4. Clock discontinuity dirty-gated persistence + zero DB ops on clean reads (deterministic anchor)!
@@ -1628,9 +1631,11 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                 assert d2.op_call(uid, "ping", .None, "{}", 5u64).exit_code == 0u8
                 assert d2.db_ops_count_for_test() == ops_r1
 
-                // Non-positive clock returns false and persists non_positive_wall_clock!
+                // Resume clears latched discontinuity; subsequent non-positive clock returns false and persists non_positive_wall_clock!
+                assert d2.op_resume().exit_code == 0u8
+                let ops_r2: u64 = d2.db_ops_count_for_test()
                 assert !d2.observe_clock_for_test(0i64)
-                assert d2.db_ops_count_for_test() == ops_r1 + 1u64
+                assert d2.db_ops_count_for_test() == ops_r2 + 1u64
                 let h_zero = d2.op_health()
                 let .Some(hz_j) = h_zero.data_json else { assert false; return }
                 assert hz_j.contains("\"clock_discontinuity\":\"non_positive_wall_clock\"")
@@ -1664,11 +1669,12 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                     }
                     assert (try ready_ch.recv()) is .Ok(())
 
-                    let cap_frame = encode_wfq2_frame("{\"op\":\"capabilities\"}")
+                    let cap_frame = encode_wfrq_frame("{\"op\":\"capabilities\"}")
                     // a) Coalesced single-write small frame
                     let (ec_a, txt_a) = raw_unix_exchange(canon.agent_socket, [cap_frame.view_of()], 0u64)?
                     assert ec_a == 0u8
-                    assert txt_a.contains("\"protocol_schema\"")
+                    assert txt_a.contains("\"routes\"")
+                    assert !txt_a.contains("\"protocol_schema\"")
 
                     // b) Split header (3B + 5B + body)
                     let (ec_b, txt_b) = raw_unix_exchange(canon.agent_socket, [
@@ -1677,7 +1683,7 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                         cap_frame.view_of()[8..cap_frame.len()],
                     ], 10u64)?
                     assert ec_b == 0u8
-                    assert txt_b.contains("\"protocol_schema\"")
+                    assert txt_b.contains("\"routes\"")
 
                     // c) Coalesced small frame + trailing surplus bytes in one send() -> surplus ignored!
                     let with_surplus = std.bytes.Bytes.with_capacity(cap_frame.len() + 16u64)
@@ -1685,10 +1691,10 @@ test "reconcile & ipc: historical lookup persistence across config edit, legacy 
                     with_surplus.push_str("TRAILING_GARBAGE")
                     let (ec_c, txt_c) = raw_unix_exchange(canon.agent_socket, [with_surplus.view_of()], 0u64)?
                     assert ec_c == 0u8
-                    assert txt_c.contains("\"protocol_schema\"")
+                    assert txt_c.contains("\"routes\"")
 
                     // d) Oversized declared header length (> max_request_bytes) -> frame_too_large!
-                    let bad_hdr: [u8; 8] = ['W', 'F', 'Q', '2', 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+                    let bad_hdr: [u8; 8] = ['W', 'F', 'R', 'Q', 0x01u8, 0x00u8, 0x00u8, 0x00u8]
                     let (ec_d, txt_d) = raw_unix_exchange(canon.agent_socket, [bad_hdr], 0u64)?
                     assert ec_d == 3u8
                     assert txt_d.contains("frame_too_large")
@@ -1717,10 +1723,10 @@ priv fn wait_read_in_flight(oracle: std.sync.Shared<std.sync.Mutex<BlindOracleSt
     }
 }
 
-priv fn wait_db_ops_gt(d: bspent.runtime.daemon.TargetDaemon, baseline: u64, timeout_ms: u64) -> bool needs { std.sys.Clock } {
+priv fn wait_active_sender(d: bspent.runtime.daemon.TargetDaemon, timeout_ms: u64) -> bool needs { std.sys.Clock } {
     let dl: u64 = bspent.runtime.os.now_mono_ms() + timeout_ms
     loop {
-        if d.db_ops_count_for_test() > baseline { return true }
+        if d.active_senders_count_for_test() > 0u64 { return true }
         if bspent.runtime.os.now_mono_ms() >= dl { return false }
         std.sys.Clock.sleep(std.time.millis(5))
     }
@@ -1728,6 +1734,19 @@ priv fn wait_db_ops_gt(d: bspent.runtime.daemon.TargetDaemon, baseline: u64, tim
 
 priv fn wait_pacing_clear(ms: u64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn wait_approval_settled_ipc(admin_socket: str, apr_ref: str, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Unix, std.os.Libc, bspent.runtime.os.PosixHost } {
+    let dl: u64 = bspent.runtime.os.now_mono_ms() + timeout_ms
+    loop {
+        if (try bspent.runtime.ipc.send_ipc_request_raw(admin_socket, "{\"op\":\"inspect_approval\",\"approval_ref\":\"${apr_ref}\"}", 5u64, .ReadOnly)) is .Ok((0u8, body)) {
+            if body.contains("\"state\":\"consumed\"") && body.contains("\"dispatched_unverified\"") {
+                return true
+            }
+        }
+        if bspent.runtime.os.now_mono_ms() >= dl { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
 }
 
 priv fn run_sync_paced_worker(
@@ -1755,6 +1774,7 @@ priv fn run_reactor_paced_worker(
     std.sys.Net,
     std.sys.Unix,
     std.os.Libc,
+    bspent.runtime.os.PosixHost,
 } {
     let req2: str = bspent.runtime.ipc.encode_agent_request(.Call {
         route: "write_json",
@@ -1833,7 +1853,7 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
                 assert m1 == m0
                 let h = d.op_health()
                 let .Some(hj) = h.data_json else { assert false; return }
-                assert hj.contains("\"dispatch_seq\":0")
+                assert hj.contains("\"admission_seq\":0")
                 assert hj.contains("\"lifecycle\":\"paused\"")
             }
 
@@ -1958,7 +1978,6 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
                 assert d.op_call(uid, "write_json", .Some("wk-f3-sync-1"), "{\"amt\":1}", 5u64).exit_code == 0u8
                 assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == m_base + 1u64
 
-                let ops_before_sync2: u64 = d.db_ops_count_for_test()
                 let sync_out = std.sync.Shared.new_mutex((255u8, ""))
                 defer std.sync.Shared.release_mutex(move sync_out)
                 let d_ch1: std.sync.Channel<bspent.runtime.daemon.TargetDaemon> = std.sync.Channel.new(1)
@@ -1979,7 +1998,7 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
                     }
                     defer std.tasks.Task.join_ok(move t_s2)
                     // Wait until wk-f3-sync-2 has committed admission & entered 250ms pacing, then set clock to 0!
-                    assert wait_db_ops_gt(d, ops_before_sync2, 2_000u64)
+                    assert wait_active_sender(d, 2_000u64)
                     d.set_wall_clock_for_test(.Some(0u64))
                 }
                 let (s2_ec, s2_st) = std.sync.Shared.with_mutex(sync_out) { mut o => o.clone() }
@@ -1992,6 +2011,7 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
 
                 // D2. Async reactor path (agent.sock)
                 d.set_wall_clock_for_test(.None)
+                assert d.op_resume().exit_code == 0u8
                 wait_pacing_clear(270u64)
                 let res_flag = std.sync.Shared.new_atomic(0u64)
                 defer std.sync.Shared.release_atomic(move res_flag)
@@ -2032,14 +2052,13 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
                     assert ec1 == 0u8
                     assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == m_base + 2u64
 
-                    let ops_before_rx2: u64 = d.db_ops_count_for_test()
                     let sock_copy: str = canon_d.agent_socket.clone()
                     scope {
                         let t_rx2 = fork {
                             run_reactor_paced_worker(sock_copy, rx_out)
                         }
                         defer std.tasks.Task.join_ok(move t_rx2)
-                        assert wait_db_ops_gt(d, ops_before_rx2, 2_000u64)
+                        assert wait_active_sender(d, 2_000u64)
                         d.set_wall_clock_for_test(.Some(0u64))
                     }
                     let (rx2_ec, rx2_txt) = std.sync.Shared.with_mutex(rx_out) { mut o => o.clone() }
@@ -2051,6 +2070,812 @@ test "clock & rate-limit: clock persist fault blocks dispatch & replace, invalid
                     assert irx2_j.contains("\"state\":\"aborted_local\"")
                 }
             }
+        }
+    }
+}
+
+priv fn mk_e2e_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let u: str = bspent.runtime.os.random_uuid_v4()?
+    let p: str = "/tmp/bspent_v003_${tag}_${u}"
+    let _ = try std.sys.Fs.make_dir_all(p)
+    let dfd = bspent.runtime.os.open_dir_nofollow(p)?
+    defer bspent.runtime.os.close_dir_quiet(move dfd)
+    let _ = try bspent.runtime.os.fchmod_dir(dfd, 0o700u32)
+    try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => p }
+}
+
+priv fn write_e2e_file_0600(dir: str, name: str, content: str) needs { bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
+    let dfd = bspent.runtime.os.open_dir_nofollow(dir)?
+    defer bspent.runtime.os.close_dir_quiet(move dfd)
+    let _ = try bspent.runtime.os.unlink_in_dir(dfd, name)
+    let fd = bspent.runtime.os.openat_create_new(dfd, name, 0o600u32)?
+    defer bspent.runtime.os.close_fd_quiet(move fd)
+    bspent.runtime.os.write_fd_all(fd, content)?
+    bspent.runtime.os.fchmod_fd(fd, 0o600u32)?
+    bspent.runtime.os.fsync_fd(fd)?
+}
+
+priv fn find_distinct_group_for_test(dir_path: str, cur_egid: u32) -> Option<u32> needs { bspent.runtime.os.PosixHost } {
+    let candidates: [u32; 10] = [12u32, 80u32, 61u32, 4u32, 27u32, 100u32, 20u32, 30u32, 44u32, 46u32]
+    for i in 0u64..10u64 {
+        let g: u32 = candidates[i]
+        if g == cur_egid { continue }
+        if (try bspent.runtime.os.lchown_gid(dir_path, g)) is .Ok(()) {
+            return .Some(g)
+        }
+    }
+    .None
+}
+
+test "daemon & reactor v0.0.3: C1-C4 end-to-end (bounds, template, allowance, Phase A replay, two-UID approval, privacy & fail-closed)" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let op_uid: u32 = bspent.runtime.os.euid()?
+        let egid_v: u32 = bspent.runtime.os.egid()?
+        let agent_uid: u32 = op_uid + 1000u32
+
+        let (listener, port) = bind_loopback_listener(39_400u16)?
+        let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match lch.try_send(move listener) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+        let oracle = std.sync.Shared.new_mutex(new_oracle_state())
+        defer std.sync.Shared.release_mutex(move oracle)
+
+        let root: str = mk_e2e_dir("e2e_r")?
+        let anchor: str = mk_e2e_dir("e2e_a")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(anchor)
+        }
+
+        // Part A: C1-C3, Phase A replay across tightened bounds, sum_exhausted health check
+        scope {
+            let srv = fork { run_blind_mock_server(lch, oracle) }
+            defer {
+                std.sync.Shared.with_mutex(oracle) { mut st => st.stop = true }
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            let c13_toml: str = "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\n[allowance.admissions]\nlimit = 2\n[allowance.sum]\nfield = \"amt\"\nunit_field = \"ccy\"\nunit_value = \"usd\"\nlimit = 280\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\nwork_key_template = \"pay:{ord}\"\n[routes.pay.body_bounds]\namt = { min_int = 50, max_int = 200 }\nccy = { enum = [\"usd\"] }\nord = { max_bytes = 32 }\n[routes.pay.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n"
+            write_e2e_file_0600(root, "target.toml", c13_toml)?
+            let cfg_init = bspent.config.target.parse_target_toml(c13_toml)?
+            {
+                let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                    canonical_root: root.clone(),
+                    target_origin: "https://api.example.com",
+                    credential_fp: "unbound",
+                    policy_digest: cfg_init.policy_digest(),
+                    sum_domain: cfg_init.sum_domain_tuple(),
+                    anchor_override: .Some(anchor.clone()),
+                })?
+                bspent.runtime.store.AuthorityStore.close(move st0)
+            }
+            let canon = bspent.runtime.os.canonicalize_root_and_check_sockets(root)?
+            {
+                let d = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d)
+                assert d.op_resume().exit_code == 0u8
+
+                // Capabilities exposes allowance & bounds
+                let caps = d.op_capabilities()
+                assert caps.exit_code == 0u8
+                let .Some(caps_j) = caps.data_json else { assert false; return }
+                assert caps_j.contains("\"allowance\":")
+                assert caps_j.contains("\"work_key_template\":\"pay:{ord}\"")
+
+                // C1 body_bound_violation & C2 work_key_mismatch rejected with exit 1, 0 wire sends!
+                let bad_b = d.op_call(op_uid, "pay", .Some("pay:o1"), "{\"amt\":999,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64)
+                assert bad_b.exit_code == 1u8
+                assert bad_b.status == "body_bound_violation"
+
+                let bad_wk = d.op_call(op_uid, "pay", .Some("pay:wrong"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64)
+                assert bad_wk.exit_code == 1u8
+                assert bad_wk.status == "work_key_mismatch"
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == 0u64
+
+                // Valid call #1 (amt=100) + replay (0 extra wire sends, 0 extra debit)
+                let ok1 = d.op_call(op_uid, "pay", .Some("pay:o1"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64)
+                assert ok1.exit_code == 0u8
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == 1u64
+
+                let rep1 = d.op_call(op_uid, "pay", .Some("pay:o1"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64)
+                assert rep1.exit_code == 0u8
+                assert rep1.replayed == .Some(true)
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == 1u64
+
+                // Call #2 (amt=150 -> sum_used=250, remaining=30 < min_possible_sum_debit=50 AND admissions=2/2!)
+                let ok2 = d.op_call(op_uid, "pay", .Some("pay:o2"), "{\"amt\":150,\"ccy\":\"usd\",\"ord\":\"o2\"}", 5u64)
+                assert ok2.exit_code == 0u8
+                let h_exh = d.op_health()
+                assert h_exh.status == "needs_operator"
+                let .Some(he_j) = h_exh.data_json else { assert false; return }
+                assert he_j.contains("\"used\":250")
+                assert he_j.contains("\"remaining\":30")
+
+                // Call #3 refused (admission_limit_exceeded), reads & replays STILL succeed!
+                let exh3 = d.op_call(op_uid, "pay", .Some("pay:o3"), "{\"amt\":50,\"ccy\":\"usd\",\"ord\":\"o3\"}", 5u64)
+                assert exh3.exit_code == 3u8
+                assert exh3.status == "admission_limit_exceeded"
+                assert d.op_call(op_uid, "ping", .None, "{}", 5u64).exit_code == 0u8
+                assert d.op_call(op_uid, "pay", .Some("pay:o1"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64).replayed == .Some(true)
+
+                // Composite inspect returns work_key + work + approval:null
+                let insp1 = d.op_inspect(op_uid, "pay:o1", .Agent)
+                assert insp1.exit_code == 0u8
+                let .Some(i1_j) = insp1.data_json else { assert false; return }
+                assert i1_j.contains("\"work_key\":\"pay:o1\"")
+                assert i1_j.contains("\"approval\":null")
+            }
+
+            // Tighten body_bounds max_int from 200 -> 80 AND bump admissions limit to 5 (checking sum_exhausted alone!)
+            let tightened_toml: str = "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\n[allowance.admissions]\nlimit = 5\n[allowance.sum]\nfield = \"amt\"\nunit_field = \"ccy\"\nunit_value = \"usd\"\nlimit = 280\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\nwork_key_template = \"pay:{ord}\"\n[routes.pay.body_bounds]\namt = { min_int = 50, max_int = 80 }\nccy = { enum = [\"usd\"] }\nord = { max_bytes = 32 }\n[routes.pay.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n"
+            write_e2e_file_0600(root, "target.toml", tightened_toml)?
+            {
+                let d2 = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d2)
+                assert d2.op_resume().exit_code == 0u8
+
+                // Phase A replay precedence: pay:o1 had amt=100 (> new max_int 80), MUST still replay exit 0!
+                let rep_tight = d2.op_call(op_uid, "pay", .Some("pay:o1"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"o1\"}", 5u64)
+                assert rep_tight.exit_code == 0u8
+                assert rep_tight.replayed == .Some(true)
+
+                // Admissions has 3 remaining (2/5), but sum remaining=30 < min_possible_sum_debit=50 -> health needs_operator!
+                let h_r109 = d2.op_health()
+                assert h_r109.status == "needs_operator"
+                assert (h_r109.directive ?? "").contains("Sum allowance ceiling")
+            }
+
+            // Pause with custom reason fails closed when configured credential is unreadable (non-relay root)
+            {
+                let r_cred: str = mk_e2e_dir("r106_r")?
+                let a_cred: str = mk_e2e_dir("r106_a")?
+                defer {
+                    let _ = try std.sys.Fs.remove_tree(r_cred)
+                    let _ = try std.sys.Fs.remove_tree(a_cred)
+                }
+                let cred_toml: str = "[target]\norigin = \"https://api.example.com\"\n[target.auth]\ncredential_file = \"credential\"\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+                write_e2e_file_0600(r_cred, "target.toml", cred_toml)?
+                let st_c = bspent.runtime.store.AuthorityStore.init(r_cred, "https://api.example.com", "unbound", .Some(a_cred.clone()))?
+                bspent.runtime.store.AuthorityStore.close(move st_c)
+                let canon_c = bspent.runtime.os.canonicalize_root_and_check_sockets(r_cred)?
+                let d_cred = bspent.runtime.daemon.TargetDaemon.open(canon_c, .Some(a_cred.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d_cred)
+                let p_custom = d_cred.op_pause(.Some("custom reason"))
+                assert p_custom.exit_code == 3u8
+                assert p_custom.status == "credential_unreadable"
+                let p_default = d_cred.op_pause(.None)
+                assert p_default.exit_code == 0u8
+            }
+
+            // Part B: Full C4 two-UID approval lifecycle (when host user has a distinct supplementary GID)
+            let root2: str = mk_e2e_dir("c4_r")?
+            let anchor2: str = mk_e2e_dir("c4_a")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root2)
+                let _ = try std.sys.Fs.remove_tree(anchor2)
+            }
+            if find_distinct_group_for_test(root2, egid_v) is .Some(_) {
+                {
+                    let dfd = bspent.runtime.os.open_dir_nofollow(root2)?
+                    defer bspent.runtime.os.close_dir_quiet(move dfd)
+                    bspent.runtime.os.fchmod_dir(dfd, 0o710u32)?
+                }
+                let c4_toml: str = "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\noperator_uid = ${op_uid}\n[allowance.admissions]\nlimit = 5\n[allowance.sum]\nfield = \"amt\"\nunit_field = \"ccy\"\nunit_value = \"usd\"\nlimit = 1000\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\nwork_key_template = \"pay:{ord}\"\n[routes.pay.body_bounds]\namt = { min_int = 10, max_int = 800 }\nccy = { enum = [\"usd\"] }\nord = { max_bytes = 32 }\n[routes.pay.approval]\nabove = { field = \"amt\", value = 200 }\nttl_secs = 600\n[routes.pay.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n"
+                write_e2e_file_0600(root2, "target.toml", c4_toml)?
+                let cfg_c4 = bspent.config.target.parse_target_toml(c4_toml)?
+                {
+                    let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                        canonical_root: root2.clone(),
+                        target_origin: "https://api.example.com",
+                        credential_fp: "unbound",
+                        policy_digest: cfg_c4.policy_digest(),
+                        sum_domain: cfg_c4.sum_domain_tuple(),
+                        anchor_override: .Some(anchor2.clone()),
+                    })?
+                    bspent.runtime.store.AuthorityStore.close(move st0)
+                }
+                let canon2 = bspent.runtime.os.canonicalize_root_and_check_sockets(root2)?
+                let d4 = bspent.runtime.daemon.TargetDaemon.open(canon2, .Some(anchor2.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d4)
+                assert d4.op_resume().exit_code == 0u8
+
+                // Phase 0: operator/controller UID forbidden from submitting agent mutations!
+                let self_sub = d4.op_call(op_uid, "pay", .Some("pay:self"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"self\"}", 5u64)
+                assert self_sub.exit_code == 3u8
+                assert self_sub.status == "unauthorized"
+
+                // At threshold (amt == 200) -> executes directly without approval
+                let mut_before: u64 = std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations }
+                let low_ok = d4.op_call(agent_uid, "pay", .Some("pay:low"), "{\"amt\":200,\"ccy\":\"usd\",\"ord\":\"low\"}", 5u64)
+                assert low_ok.exit_code == 0u8
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == mut_before + 1u64
+
+                // Above threshold (amt == 350) -> approval_pending (exit 2, next=inspect, ZERO wire sends!)
+                let pend1 = d4.op_call(agent_uid, "pay", .Some("pay:hi1"), "{\"amt\":350,\"ccy\":\"usd\",\"ord\":\"hi1\"}", 5u64)
+                assert pend1.exit_code == 2u8
+                assert pend1.status == "approval_pending"
+                assert pend1.next == .Inspect
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == mut_before + 1u64
+                let .Some(p1_j) = pend1.data_json else { assert false; return }
+                let p1_obj = bspent.core.json_strict.parse_strict_object(p1_j)?
+                let apr_ref: str = match p1_obj.get_view("approval_ref") {
+                    .Some(v) => match v.to_owned() { std.json.Value.Str { value } => value, _ => "" },
+                    .None => "",
+                }
+                assert apr_ref.starts_with("apr-")
+
+                // Reuse returns identical approval_ref; altered params -> work_binding_conflict
+                let pend1_re = d4.op_call(agent_uid, "pay", .Some("pay:hi1"), "{\"amt\":350,\"ccy\":\"usd\",\"ord\":\"hi1\"}", 5u64)
+                assert pend1_re.exit_code == 2u8
+                assert (pend1_re.data_json ?? "").contains(apr_ref)
+                let pend1_conf = d4.op_call(agent_uid, "pay", .Some("pay:hi1"), "{\"amt\":360,\"ccy\":\"usd\",\"ord\":\"hi1\"}", 5u64)
+                assert pend1_conf.exit_code == 3u8
+                assert pend1_conf.status == "work_binding_conflict"
+
+                // Composite inspect (work: null, approval: pending, next: inspect) + admin list/inspect_approval
+                let ci_ag = d4.op_inspect(agent_uid, "pay:hi1", .Agent)
+                assert ci_ag.exit_code == 0u8
+                assert ci_ag.next == .Inspect
+                let .Some(cia_j) = ci_ag.data_json else { assert false; return }
+                assert cia_j.contains("\"work\":null")
+                assert cia_j.contains("\"state\":\"pending\"")
+
+                let lp = d4.op_admin_list_pending_approvals(.None, .None, 50u64)
+                assert lp.exit_code == 0u8
+                assert (lp.data_json ?? "").contains(apr_ref)
+
+                let ia_before = d4.op_admin_inspect_approval(apr_ref)
+                assert ia_before.exit_code == 0u8
+                assert (ia_before.data_json ?? "").contains("\"state\":\"pending\"")
+
+                // Operator approves via op_approve -> returns exit 2 in_flight and executes approved write!
+                let app_res = d4.op_approve(op_uid, apr_ref, true)
+                assert app_res.exit_code == 2u8
+                assert app_res.status == "in_flight"
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == mut_before + 2u64
+
+                // InspectApproval now shows consumed + settled attempt!
+                let ia_after = d4.op_admin_inspect_approval(apr_ref)
+                assert ia_after.exit_code == 0u8
+                let .Some(iaa_j) = ia_after.data_json else { assert false; return }
+                assert iaa_j.contains("\"state\":\"consumed\"")
+                assert iaa_j.contains("\"dispatched_unverified\"")
+
+                // Second approval denied while PAUSED + denial privacy check!
+                let pend2 = d4.op_call(agent_uid, "pay", .Some("pay:hi2"), "{\"amt\":400,\"ccy\":\"usd\",\"ord\":\"hi2\"}", 5u64)
+                assert pend2.exit_code == 2u8
+                let p2_obj = bspent.core.json_strict.parse_strict_object(pend2.data_json ?? "{}")?
+                let apr_ref2: str = match p2_obj.get_view("approval_ref") {
+                    .Some(v) => match v.to_owned() { std.json.Value.Str { value } => value, _ => "" },
+                    .None => "",
+                }
+                assert d4.op_pause(.Some("reviewing")).exit_code == 0u8
+                let deny_ok = d4.op_deny(op_uid, apr_ref2, "PRIVATE_DENIAL_REASON_XYZ")
+                assert deny_ok.exit_code == 0u8
+                assert (deny_ok.data_json ?? "").contains("\"state\":\"denied\"")
+
+                // Admin composite inspect sees private denial reason; Agent composite inspect NEVER sees it!
+                let ad_insp2 = d4.op_inspect(op_uid, "pay:hi2", .Admin)
+                assert ad_insp2.exit_code == 0u8
+                assert (ad_insp2.data_json ?? "").contains("PRIVATE_DENIAL_REASON_XYZ")
+
+                let ag_insp2 = d4.op_inspect(agent_uid, "pay:hi2", .Agent)
+                assert ag_insp2.exit_code == 0u8
+                let .Some(agi2_j) = ag_insp2.data_json else { assert false; return }
+                assert agi2_j.contains("\"state\":\"denied\"")
+                assert !agi2_j.contains("PRIVATE_DENIAL_REASON_XYZ")
+                assert !agi2_j.contains("\"operator_uid\"")
+
+                // Live reactor IPC v3 admin.sock verification: list --pending-approvals + async approve + poll inspect_approval!
+                assert d4.op_resume().exit_code == 0u8
+                let pend3 = d4.op_call(agent_uid, "pay", .Some("pay:hi3"), "{\"amt\":250,\"ccy\":\"usd\",\"ord\":\"hi3\"}", 5u64)
+                assert pend3.exit_code == 2u8
+                let p3_obj = bspent.core.json_strict.parse_strict_object(pend3.data_json ?? "{}")?
+                let apr_ref3: str = match p3_obj.get_view("approval_ref") {
+                    .Some(v) => match v.to_owned() { std.json.Value.Str { value } => value, _ => "" },
+                    .None => "",
+                }
+                assert apr_ref3.starts_with("apr-")
+
+                let res_flag = std.sync.Shared.new_atomic(0u64)
+                defer std.sync.Shared.release_atomic(move res_flag)
+                let srv_ch: std.sync.Channel<bspent.runtime.daemon.TargetDaemon> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move srv_ch) { move td => bspent.runtime.daemon.TargetDaemon.close(move td) }
+                match srv_ch.try_send(d4.share()) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => {
+                        bspent.runtime.daemon.TargetDaemon.close(move item)
+                        assert false
+                    },
+                }
+                let ready_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move ready_ch) { move _ => () }
+                let notifier = bspent.runtime.os.ReadyNotifier.none()
+                scope {
+                    let srv_task = fork {
+                        match try srv_ch.recv() {
+                            .Ok(td) => run_serve_for_test_worker(move td, notifier, ready_ch, res_flag),
+                            .Err(_) => (),
+                        }
+                    }
+                    defer {
+                        d4.request_shutdown()
+                        std.tasks.Task.join_ok(move srv_task)
+                    }
+                    assert (try ready_ch.recv()) is .Ok(())
+                    let list_ipc = bspent.runtime.ipc.send_ipc_request_raw(canon2.admin_socket, "{\"op\":\"list\",\"scope\":\"pending_approvals\",\"limit\":50}", 5u64, .ReadOnly)?
+                    assert list_ipc.0 == 0u8
+                    assert list_ipc.1.contains(apr_ref3)
+
+                    let app_ipc = bspent.runtime.ipc.send_ipc_request_raw(canon2.admin_socket, "{\"op\":\"approve\",\"approval_ref\":\"${apr_ref3}\",\"confirm\":true}", 5u64, .WriteSubmission)?
+                    assert app_ipc.0 == 2u8
+                    assert app_ipc.1.contains("\"status\":\"in_flight\"")
+
+                    let settled: bool = wait_approval_settled_ipc(canon2.admin_socket, apr_ref3, 3_000u64)
+                    assert settled
+                }
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == mut_before + 3u64
+                assert_zero_duplicate_wire_writes(oracle)
+            }
+        }
+    }
+}
+
+priv fn c14_sim_toml(port: u16, op_uid: u32, adm_lim: i64, sum_lim: i64, max_amt: i64) -> str {
+    "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\noperator_uid = ${op_uid}\n[allowance.admissions]\nlimit = ${adm_lim}\n[allowance.sum]\nfield = \"amt\"\nunit_field = \"ccy\"\nunit_value = \"usd\"\nlimit = ${sum_lim}\n[routes.ping]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/ping\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\nwork_key_template = \"pay:{ord}\"\n[routes.pay.body_bounds]\namt = { min_int = 10, max_int = ${max_amt} }\nccy = { enum = [\"usd\"] }\nord = { max_bytes = 32 }\n[routes.pay.approval]\nabove = { field = \"amt\", value = 100 }\nttl_secs = 600\n[routes.pay.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n"
+}
+
+priv fn json_i64_field(raw: str, key: str) -> Option<i64> {
+    let needle: str = "\"${key}\":"
+    let .Ok(idx) = (try raw.find(needle)) else { return .None }
+    let start: u64 = idx + needle.len()
+    let bs: [u8] = raw
+    let end: u64 = start
+    while end < bs.len() && ((bs[end] >= 48u8 && bs[end] <= 57u8) || (end == start && bs[end] == 45u8)) {
+        end += 1u64
+    }
+    if end == start { return .None }
+    let v_opt: Option<i64> = try std.text.parse_i64(raw[start..end])
+    v_opt
+}
+
+test "stateful_sim: 12-seed blind wire-only C1-C4 fault simulation (bounds, template, allowance, approval, limit bumps, restarts)" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let op_uid: u32 = bspent.runtime.os.euid()?
+        let egid_v: u32 = bspent.runtime.os.egid()?
+        let agent_uid: u32 = op_uid + 2000u32
+
+        let (listener, port) = bind_loopback_listener(39_460u16)?
+        let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match lch.try_send(move listener) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+        let oracle = std.sync.Shared.new_mutex(new_oracle_state())
+        defer std.sync.Shared.release_mutex(move oracle)
+
+        scope {
+            let srv = fork { run_blind_mock_server(lch, oracle) }
+            defer {
+                std.sync.Shared.with_mutex(oracle) { mut st => st.stop = true }
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            for seed_i in 0u64..12u64 {
+                let rng: u64 = 0xC1C4_2026u64 + seed_i * 0x9E37_79B9u64
+                let root: str = mk_e2e_dir("c14_s${seed_i}")?
+                let anchor: str = mk_e2e_dir("c14_a${seed_i}")?
+                defer {
+                    let _ = try std.sys.Fs.remove_tree(root)
+                    let _ = try std.sys.Fs.remove_tree(anchor)
+                }
+                let has_two_uid: bool = find_distinct_group_for_test(root, egid_v) is .Some(_)
+                if !has_two_uid { break }
+                {
+                    let dfd = bspent.runtime.os.open_dir_nofollow(root)?
+                    defer bspent.runtime.os.close_dir_quiet(move dfd)
+                    bspent.runtime.os.fchmod_dir(dfd, 0o710u32)?
+                }
+                let adm_lim: i64 = 6i64
+                let sum_lim: i64 = 450i64
+                let max_amt: i64 = 250i64
+                let init_toml: str = c14_sim_toml(port, op_uid, adm_lim, sum_lim, max_amt)
+                write_e2e_file_0600(root, "target.toml", init_toml)?
+                let cfg0 = bspent.config.target.parse_target_toml(init_toml)?
+                {
+                    let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                        canonical_root: root.clone(),
+                        target_origin: "https://api.example.com",
+                        credential_fp: "unbound",
+                        policy_digest: cfg0.policy_digest(),
+                        sum_domain: cfg0.sum_domain_tuple(),
+                        anchor_override: .Some(anchor.clone()),
+                    })?
+                    bspent.runtime.store.AuthorityStore.close(move st0)
+                }
+                let canon = bspent.runtime.os.canonicalize_root_and_check_sockets(root)?
+                let d = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+                assert d.op_resume().exit_code == 0u8
+
+                let prev_adm: i64 = 0i64
+                let prev_sum: i64 = 0i64
+                let pending_refs: Vec<str> = []
+                let consumed_refs: Vec<str> = []
+
+                for step in 0u64..16u64 {
+                    let action: u64 = lcg_next(mut rng) % 9u64
+                    let ord_id: str = "s${seed_i}k${step % 5u64}"
+                    let wk: str = "pay:${ord_id}"
+
+                    if action == 0u64 {
+                        // Out-of-bounds value -> exit 1 body_bound_violation, zero debit
+                        let r = d.op_call(agent_uid, "pay", .Some(wk), "{\"amt\":999,\"ccy\":\"usd\",\"ord\":\"${ord_id}\"}", 3u64)
+                        assert r.exit_code == 1u8 || r.exit_code == 3u8
+                    } else if action == 1u64 {
+                        // Mismatched template -> exit 1 work_key_mismatch (or Phase A conflict if key exists)
+                        let r = d.op_call(agent_uid, "pay", .Some("pay:wrong_${step}"), "{\"amt\":50,\"ccy\":\"usd\",\"ord\":\"${ord_id}\"}", 3u64)
+                        assert r.exit_code == 1u8
+                        assert r.status == "work_key_mismatch"
+                    } else if action == 2u64 || action == 3u64 {
+                        // Direct below-threshold mutation (amt=50) with optional wire fault
+                        let f_mode = if action == 3u64 { FaultMode.CommitThenDrop } else { FaultMode.Clean200 }
+                        std.sync.Shared.with_mutex(oracle) { mut st => st.next_fault = f_mode }
+                        let _ = d.op_call(agent_uid, "pay", .Some(wk), "{\"amt\":50,\"ccy\":\"usd\",\"ord\":\"${ord_id}\"}", 3u64)
+                        std.sync.Shared.with_mutex(oracle) { mut st => st.next_fault = .Clean200 }
+                    } else if action == 4u64 || action == 5u64 {
+                        // Above-threshold mutation (amt=150) -> approval_pending (zero debit!)
+                        let r = d.op_call(agent_uid, "pay", .Some(wk), "{\"amt\":150,\"ccy\":\"usd\",\"ord\":\"${ord_id}\"}", 3u64)
+                        if r.exit_code == 2u8 && r.status == "approval_pending" {
+                            if (try bspent.core.json_strict.parse_strict_object(r.data_json ?? "{}")) is .Ok(obj) {
+                                if obj.get_view("approval_ref") is .Some(v) {
+                                    if v.to_owned() is std.json.Value.Str { value } {
+                                        pending_refs.push(value)
+                                    }
+                                }
+                            }
+                        }
+                    } else if action == 6u64 {
+                        // Operator approves oldest pending ref (one-shot!)
+                        if pending_refs.len() > 0u64 {
+                            let aref: str = pending_refs[0u64].clone()
+                            let ar = d.op_approve(op_uid, aref, true)
+                            if ar.exit_code == 2u8 && ar.status == "in_flight" {
+                                // Must NOT already be in consumed_refs!
+                                for ci in 0u64..consumed_refs.len() {
+                                    assert consumed_refs[ci] != aref
+                                }
+                                consumed_refs.push(aref.clone())
+                                // Second approve of same ref MUST fail closed!
+                                let dup = d.op_approve(op_uid, aref, true)
+                                assert dup.exit_code == 3u8
+                            }
+                            let rest: Vec<str> = []
+                            for pi in 1u64..pending_refs.len() { rest.push(pending_refs[pi].clone()) }
+                            pending_refs = rest
+                        }
+                    } else if action == 7u64 {
+                        // Operator denies oldest pending ref (zero debit!)
+                        if pending_refs.len() > 0u64 {
+                            let aref: str = pending_refs[0u64].clone()
+                            let _ = d.op_deny(op_uid, aref, "sim_deny_${step}")
+                            let rest: Vec<str> = []
+                            for pi in 1u64..pending_refs.len() { rest.push(pending_refs[pi].clone()) }
+                            pending_refs = rest
+                        }
+                    } else {
+                        // Restart daemon with live allowance bump (preserves cumulative usage & approvals!)
+                        bspent.runtime.daemon.TargetDaemon.close(move d)
+                        adm_lim += 2i64
+                        sum_lim += 150i64
+                        write_e2e_file_0600(root, "target.toml", c14_sim_toml(port, op_uid, adm_lim, sum_lim, max_amt))?
+                        d = bspent.runtime.daemon.TargetDaemon.open(canon, .Some(anchor.clone()))?
+                        let _ = d.op_resume()
+                    }
+
+                    // Check invariants after EVERY step via health!
+                    let h = d.op_health()
+                    assert h.exit_code == 0u8
+                    let hj: str = h.data_json ?? ""
+                    let cur_adm: i64 = json_i64_field(hj, "admission_seq") ?? -1i64
+                    assert cur_adm >= prev_adm
+                    assert cur_adm <= adm_lim
+                    prev_adm = cur_adm
+                    // Check sum_used monotonic & bounded via allowance.sum.used
+                    if (try hj.find("\"sum\":{")) is .Ok(sp) {
+                        let cur_sum: i64 = json_i64_field(hj[sp..hj.len()], "used") ?? -1i64
+                        assert cur_sum >= prev_sum
+                        assert cur_sum <= sum_lim
+                        prev_sum = cur_sum
+                    }
+                    // Safe read must NEVER consume allowance!
+                    let rd = d.op_call(agent_uid, "ping", .None, "{}", 3u64)
+                    assert rd.exit_code == 0u8
+                }
+                bspent.runtime.daemon.TargetDaemon.close(move d)
+                assert_zero_duplicate_wire_writes(oracle)
+            }
+        }
+    }
+}
+
+priv fn run_paced_pause_worker(
+    move td: bspent.runtime.daemon.TargetDaemon,
+    uid: u32,
+    out_box: std.sync.Shared<std.sync.Mutex<(u8, str)>>,
+) needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    defer bspent.runtime.daemon.TargetDaemon.close(move td)
+    let r = td.op_call(uid, "pay", .Some("pay:paused-mid-pace"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"paused-mid-pace\"}", 5u64)
+    std.sync.Shared.with_mutex(out_box) { mut o => o = (r.exit_code, r.status) }
+}
+
+test "daemon & reactor regressions: pre-wire pause gate under pacing, pause high-water anti-resurrection, 5s clock tolerance & newly admitted --wait 0" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let op_uid: u32 = bspent.runtime.os.euid()?
+        let egid_v: u32 = bspent.runtime.os.egid()?
+        let agent_uid: u32 = op_uid + 3000u32
+
+        let (listener, port) = bind_loopback_listener(39_520u16)?
+        let lch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move lch) { move fd => std.sys.Net.close_quiet(move fd) }
+        match lch.try_send(move listener) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+        let oracle = std.sync.Shared.new_mutex(new_oracle_state())
+        defer std.sync.Shared.release_mutex(move oracle)
+
+        scope {
+            let srv = fork { run_blind_mock_server(lch, oracle) }
+            defer {
+                std.sync.Shared.with_mutex(oracle) { mut st => st.stop = true }
+                std.tasks.Task.join_ok(move srv)
+            }
+
+            // 1. Pre-wire pause gate under pacing (`min_spacing_ms = 600`) + 5s backward clock tolerance + newly admitted `--wait 0`!
+            let root1: str = mk_e2e_dir("reg_p1")?
+            let anchor1: str = mk_e2e_dir("reg_a1")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root1)
+                let _ = try std.sys.Fs.remove_tree(anchor1)
+            }
+            let pace_toml: str = "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\n[target.limits]\nmin_spacing_ms = 600\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\nreceipt_pointer = \"/id\"\nwork_key_template = \"pay:{ord}\"\n[routes.pay.body_bounds]\nord = { max_bytes = 32 }\n[routes.pay.lookup]\npath = \"/lookup\"\nquery = { ref = \"{attempt_ref}\" }\ncorrelation_header = \"X-Attempt-Ref\"\nmatch_attempt_ref_pointer = \"/attempt_ref\"\nacceptance_id_pointer = \"/acceptance_id\"\nreceipt_pointer = \"/receipt\"\nmax_lookups = 3\n"
+            write_e2e_file_0600(root1, "target.toml", pace_toml)?
+            let cfg1 = bspent.config.target.parse_target_toml(pace_toml)?
+            {
+                let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                    canonical_root: root1.clone(),
+                    target_origin: "https://api.example.com",
+                    credential_fp: "unbound",
+                    policy_digest: cfg1.policy_digest(),
+                    sum_domain: cfg1.sum_domain_tuple(),
+                    anchor_override: .Some(anchor1.clone()),
+                })?
+                bspent.runtime.store.AuthorityStore.close(move st0)
+            }
+            let canon1 = bspent.runtime.os.canonicalize_root_and_check_sockets(root1)?
+            {
+                let d1 = bspent.runtime.daemon.TargetDaemon.open(canon1, .Some(anchor1.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d1)
+                assert d1.op_resume().exit_code == 0u8
+
+                // First mutation dispatches cleanly and sets last_send_mono_ms
+                let m1 = d1.op_call(op_uid, "pay", .Some("pay:m1"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"m1\"}", 5u64)
+                assert m1.exit_code == 0u8
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == 1u64
+
+                // Launch 2nd mutation in background -> enters 600ms pacing sleep; pause BEFORE pacing ends!
+                let out_box = std.sync.Shared.new_mutex((99u8, ""))
+                defer std.sync.Shared.release_mutex(move out_box)
+                let d_ch: std.sync.Channel<bspent.runtime.daemon.TargetDaemon> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move d_ch) { move td => bspent.runtime.daemon.TargetDaemon.close(move td) }
+                match d_ch.try_send(d1.share()) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { bspent.runtime.daemon.TargetDaemon.close(move item); assert false },
+                }
+                scope {
+                    let wt = fork {
+                        match try d_ch.recv() {
+                            .Ok(td) => run_paced_pause_worker(move td, op_uid, out_box),
+                            .Err(_) => (),
+                        }
+                    }
+                    defer std.tasks.Task.join_ok(move wt)
+                    // Wait until 2nd mutation has committed admission and entered pacing sleep
+                    assert wait_active_sender(d1, 2_000u64)
+                    assert d1.op_pause(.Some("halt_before_wire")).exit_code == 0u8
+                }
+                let (w_ec, w_st): (u8, str) = std.sync.Shared.with_mutex(out_box) { mut o => (o.0, o.1.clone()) }
+                // MUST abort before wire with ZERO second HTTP write!
+                assert w_ec != 0u8
+                assert w_st == "paused" || w_st == "aborted_local"
+                assert std.sync.Shared.with_mutex(oracle) { mut st => st.total_mutations } == 1u64
+
+                // 2. 5-second backward clock tolerance: -1s and -5s tolerated; -6s latches clock_discontinuity; 0s returns exit 3 clock_discontinuity!
+                assert d1.op_resume().exit_code == 0u8
+                let t_base: u64 = 1_800_000_000u64
+                d1.set_wall_clock_for_test(.Some(t_base))
+                assert d1.op_health().exit_code == 0u8
+                let r_ok = d1.op_call(op_uid, "pay", .Some("pay:clk0"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"clk0\"}", 5u64)
+                assert r_ok.exit_code == 0u8
+                // Backward 1s and 5s -> tolerated, ZERO clock_discontinuity!
+                d1.set_wall_clock_for_test(.Some(t_base - 1u64))
+                let h_m1 = d1.op_health()
+                assert (h_m1.data_json ?? "").contains("\"clock_discontinuity\":null")
+                d1.set_wall_clock_for_test(.Some(t_base - 5u64))
+                let h_m5 = d1.op_health()
+                assert (h_m5.data_json ?? "").contains("\"clock_discontinuity\":null")
+                // Backward 6s -> MUST latch wall_clock_backward_6s and refuse calls with exit 3 clock_discontinuity!
+                d1.set_wall_clock_for_test(.Some(t_base - 6u64))
+                let r_m6 = d1.op_call(op_uid, "pay", .Some("pay:clk6"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"clk6\"}", 5u64)
+                assert r_m6.exit_code == 3u8
+                assert r_m6.status == "clock_discontinuity"
+                // Clear discontinuity via resume at valid forward time
+                d1.set_wall_clock_for_test(.Some(t_base + 10u64))
+                assert d1.op_resume().exit_code == 0u8
+                // Non-positive wall clock (0) -> returns exit 3 clock_discontinuity!
+                d1.set_wall_clock_for_test(.Some(0u64))
+                let r_zero = d1.op_call(op_uid, "pay", .Some("pay:clkz"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"clkz\"}", 5u64)
+                assert r_zero.exit_code == 3u8
+                assert r_zero.status == "clock_discontinuity"
+                d1.set_wall_clock_for_test(.None)
+                assert d1.op_resume().exit_code == 0u8
+
+                // 3. Newly admitted ordinary mutation with `wait_secs: 0` over live reactor agent.sock returns immediate exit 2 `in_flight`!
+                let res_flag = std.sync.Shared.new_atomic(0u64)
+                defer std.sync.Shared.release_atomic(move res_flag)
+                let srv_ch: std.sync.Channel<bspent.runtime.daemon.TargetDaemon> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move srv_ch) { move td => bspent.runtime.daemon.TargetDaemon.close(move td) }
+                match srv_ch.try_send(d1.share()) {
+                    .Ok(()) => (),
+                    .Err(.Full { item }) | .Err(.Closed { item }) => { bspent.runtime.daemon.TargetDaemon.close(move item); assert false },
+                }
+                let ready_ch: std.sync.Channel<()> = std.sync.Channel.new(1)
+                defer std.sync.Channel.close_drain(move ready_ch) { move _ => () }
+                let notifier = bspent.runtime.os.ReadyNotifier.none()
+                scope {
+                    let srv_task = fork {
+                        match try srv_ch.recv() {
+                            .Ok(td) => run_serve_for_test_worker(move td, notifier, ready_ch, res_flag),
+                            .Err(_) => (),
+                        }
+                    }
+                    defer {
+                        d1.request_shutdown()
+                        std.tasks.Task.join_ok(move srv_task)
+                    }
+                    assert (try ready_ch.recv()) is .Ok(())
+                    let req_w0: str = bspent.runtime.ipc.encode_agent_request(.Call {
+                        route: "pay",
+                        work_key: .Some("pay:w0-new"),
+                        params_json: "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"w0-new\"}",
+                        wait_secs: 0u64,
+                    })
+                    let (ec_w0, body_w0) = bspent.runtime.ipc.send_ipc_request_raw(canon1.agent_socket, req_w0, 5u64, .WriteSubmission)?
+                    assert ec_w0 == 2u8
+                    assert body_w0.contains("\"status\":\"in_flight\"")
+                }
+            }
+
+            // 4. Pause advances durable clock_high_water_unix -> expired approval NEVER resurrects after pause + backward restart!
+            let root2: str = mk_e2e_dir("reg_p2")?
+            let anchor2: str = mk_e2e_dir("reg_a2")?
+            defer {
+                let _ = try std.sys.Fs.remove_tree(root2)
+                let _ = try std.sys.Fs.remove_tree(anchor2)
+            }
+            if find_distinct_group_for_test(root2, egid_v) is .Some(_) {
+                {
+                    let dfd = bspent.runtime.os.open_dir_nofollow(root2)?
+                    defer bspent.runtime.os.close_dir_quiet(move dfd)
+                    bspent.runtime.os.fchmod_dir(dfd, 0o710u32)?
+                }
+                let ap_toml: str = "[target]\norigin = \"https://api.example.com\"\nloopback_relay = \"http://127.0.0.1:${port}\"\noperator_uid = ${op_uid}\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/write_json\"\nbody_required = [\"amt\", \"ccy\", \"ord\"]\nbody_allowed = [\"amt\", \"ccy\", \"ord\"]\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay.approval]\nttl_secs = 60\n"
+                write_e2e_file_0600(root2, "target.toml", ap_toml)?
+                let cfg2 = bspent.config.target.parse_target_toml(ap_toml)?
+                {
+                    let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                        canonical_root: root2.clone(),
+                        target_origin: "https://api.example.com",
+                        credential_fp: "unbound",
+                        policy_digest: cfg2.policy_digest(),
+                        sum_domain: cfg2.sum_domain_tuple(),
+                        anchor_override: .Some(anchor2.clone()),
+                    })?
+                    bspent.runtime.store.AuthorityStore.close(move st0)
+                }
+                let canon2 = bspent.runtime.os.canonicalize_root_and_check_sockets(root2)?
+                let t0: u64 = 1_850_000_000u64
+                let apr_ref: str = ""
+                {
+                    let d2 = bspent.runtime.daemon.TargetDaemon.open(canon2, .Some(anchor2.clone()))?
+                    defer bspent.runtime.daemon.TargetDaemon.close(move d2)
+                    d2.set_wall_clock_for_test(.Some(t0))
+                    assert d2.op_resume().exit_code == 0u8
+                    let p = d2.op_call(agent_uid, "pay", .Some("pay:exp-pause"), "{\"amt\":100,\"ccy\":\"usd\",\"ord\":\"exp-pause\"}", 5u64)
+                    assert p.exit_code == 2u8 && p.status == "approval_pending"
+                    let po = bspent.core.json_strict.parse_strict_object(p.data_json ?? "{}")?
+                    apr_ref = match po.get_view("approval_ref") {
+                        .Some(v) => match v.to_owned() { std.json.Value.Str { value } => value, _ => "" },
+                        .None => "",
+                    }
+                    assert apr_ref.starts_with("apr-")
+                    // Advance past TTL (t0 + 70) and pause idle authority -> MUST advance durable clock_high_water_unix >= t0 + 70!
+                    d2.set_wall_clock_for_test(.Some(t0 + 70u64))
+                    assert d2.op_pause(.Some("idle_pause")).exit_code == 0u8
+                }
+                // Reopen store directly to confirm durable clock_high_water_unix >= t0 + 70 survived restart!
+                {
+                    let (st_chk, _) = bspent.runtime.store.AuthorityStore.open(root2, .Some(anchor2.clone()))?
+                    defer bspent.runtime.store.AuthorityStore.close(move st_chk)
+                    assert st_chk.load_authority()?.clock_high_water_unix >= (t0 + 70u64).to_i64()
+                }
+
+                // Reopen daemon with real wall clock (< t0 + 70, simulating backward clock jump to t0 + 30):
+                // startup detects backward discontinuity, resume invalidates the expired approval, approve MUST fail!
+                let d3 = bspent.runtime.daemon.TargetDaemon.open(canon2, .Some(anchor2.clone()))?
+                defer bspent.runtime.daemon.TargetDaemon.close(move d3)
+                assert d3.op_resume().exit_code == 0u8
+                let late_app = d3.op_approve(op_uid, apr_ref, true)
+                assert late_app.exit_code == 3u8
+                assert late_app.status == "approval_invalidated" || late_app.status == "approval_expired"
+            }
+            assert_zero_duplicate_wire_writes(oracle)
         }
     }
 }

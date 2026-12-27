@@ -428,3 +428,203 @@ pub fn DispatchedLease.settle(
         wire_sent: !(final_state is AttemptState.AbortedLocal),
     }
 }
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum PhaseADecisionCore {
+    Unauthorized,
+    WorkBindingConflict,
+    ReplaySettled,
+    ReturnExistingDisposition,
+    ProceedToPolicy,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct PhaseAPrecedenceInput {
+    pub work_exists: bool,
+    pub caller_matches: bool,
+    pub route_and_params_match: bool,
+    pub disposition: WorkDisposition,
+    pub new_policy_allows: bool,
+}
+
+pub fn evaluate_phase_a_precedence(input: PhaseAPrecedenceInput) -> PhaseADecisionCore {
+    let _ = input.new_policy_allows
+    if !input.work_exists {
+        return .ProceedToPolicy
+    }
+    if !input.caller_matches {
+        return .Unauthorized
+    }
+    if !input.route_and_params_match {
+        return .WorkBindingConflict
+    }
+    match input.disposition {
+        .Accepted | .DispatchedUnverified => .ReplaySettled,
+        .InFlight
+        | .Unknown
+        | .Disputed
+        | .BlockedCapacity
+        | .ReplacementRequired
+        | .LocalAbortLimit => .ReturnExistingDisposition,
+        .Unseen | .Eligible => .ProceedToPolicy,
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ApprovalLifecycleCore {
+    Pending,
+    Denied,
+    Invalidated,
+    Consumed,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ApprovalActionCore {
+    Approve,
+    Deny,
+    InvalidateDrift,
+    ResumeClockReset,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ApprovalTransitionInputCore {
+    pub state: ApprovalLifecycleCore,
+    pub expired: bool,
+    pub operator_distinct: bool,
+    pub policy_and_digest_match: bool,
+    pub allowance_ok: bool,
+    pub lifecycle_running: bool,
+    pub clock_discontinuity: bool,
+    pub action: ApprovalActionCore,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ApprovalTransitionResultCore {
+    pub next_state: ApprovalLifecycleCore,
+    pub permitted_consumption: bool,
+    pub mutated: bool,
+}
+
+pub fn apply_approval_transition_core(input: ApprovalTransitionInputCore) -> ApprovalTransitionResultCore {
+    match input.action {
+        .ResumeClockReset | .InvalidateDrift => match input.state {
+            .Pending => ApprovalTransitionResultCore {
+                next_state: .Invalidated,
+                permitted_consumption: false,
+                mutated: true,
+            },
+            other => ApprovalTransitionResultCore {
+                next_state: other,
+                permitted_consumption: false,
+                mutated: false,
+            },
+        },
+        .Deny => {
+            if !(input.state is .Pending)
+                || input.expired
+                || !input.operator_distinct
+                || input.clock_discontinuity
+            {
+                return ApprovalTransitionResultCore {
+                    next_state: input.state,
+                    permitted_consumption: false,
+                    mutated: false,
+                }
+            }
+            ApprovalTransitionResultCore {
+                next_state: .Denied,
+                permitted_consumption: false,
+                mutated: true,
+            }
+        },
+        .Approve => {
+            if !(input.state is .Pending) {
+                return ApprovalTransitionResultCore {
+                    next_state: input.state,
+                    permitted_consumption: false,
+                    mutated: false,
+                }
+            }
+            if input.expired || !input.operator_distinct || input.clock_discontinuity || !input.lifecycle_running {
+                return ApprovalTransitionResultCore {
+                    next_state: .Pending,
+                    permitted_consumption: false,
+                    mutated: false,
+                }
+            }
+            if !input.policy_and_digest_match {
+                return ApprovalTransitionResultCore {
+                    next_state: .Invalidated,
+                    permitted_consumption: false,
+                    mutated: true,
+                }
+            }
+            if !input.allowance_ok {
+                return ApprovalTransitionResultCore {
+                    next_state: .Pending,
+                    permitted_consumption: false,
+                    mutated: false,
+                }
+            }
+            ApprovalTransitionResultCore {
+                next_state: .Consumed,
+                permitted_consumption: true,
+                mutated: true,
+            }
+        },
+    }
+}
+
+/// Linear capability representing a verified, durable pending operator approval ready for a
+/// single atomic decision (`approve`, `deny`, `invalidate`, or `expire`). Must be consumed once.
+pub linear struct PendingApproval {
+    pub caller_uid: u32,
+    pub revision: u32,
+}
+
+/// Linear capability proving one-shot operator approval consumption and witness durability
+/// completed under distinct `operator_uid != caller_uid`; must be moved into a `WriteTicket`.
+pub linear struct ApprovedDispatch {
+    pub admission_seq: u64,
+    pub revision: u32,
+    pub operator_uid: u32,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ApprovalOutcome {
+    pub final_state: ApprovalLifecycleCore,
+    pub operator_uid: Option<u32>,
+}
+
+pub fn PendingApproval.begin(caller_uid: u32, revision: u32) -> PendingApproval {
+    PendingApproval { caller_uid, revision }
+}
+
+pub fn PendingApproval.approve(
+    move pending: PendingApproval,
+    admission_seq: u64,
+    operator_uid: u32,
+) -> ApprovedDispatch {
+    let PendingApproval { revision, .. } = move pending
+    ApprovedDispatch { admission_seq, revision, operator_uid }
+}
+
+pub fn PendingApproval.deny(move pending: PendingApproval, operator_uid: u32) -> ApprovalOutcome {
+    let PendingApproval { .. } = move pending
+    ApprovalOutcome { final_state: .Denied, operator_uid: .Some(operator_uid) }
+}
+
+pub fn PendingApproval.invalidate(move pending: PendingApproval) -> ApprovalOutcome {
+    let PendingApproval { .. } = move pending
+    ApprovalOutcome { final_state: .Invalidated, operator_uid: .None }
+}
+
+pub fn PendingApproval.expire(move pending: PendingApproval) -> ApprovalOutcome {
+    let PendingApproval { .. } = move pending
+    ApprovalOutcome { final_state: .Pending, operator_uid: .None }
+}
+
+pub fn ApprovedDispatch.into_write_ticket(move ad: ApprovedDispatch) -> WriteTicket {
+    let ApprovedDispatch { admission_seq, revision, .. } = move ad
+    WriteTicket.admit(admission_seq, revision)
+}

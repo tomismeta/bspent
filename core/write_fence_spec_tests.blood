@@ -1389,7 +1389,7 @@ test "exhaustive concurrency proof (verify.Model BFS): concurrent callers never 
 }
 
 // =========================================================================
-// Exhaustive Kani-equivalent policy proofs (100% input domain coverage)
+// Exhaustive bounded policy proofs (100% input domain coverage)
 // =========================================================================
 
 test "exhaustive policy proofs: IPC preface, post-submit loss, auth transport, binding activation" {
@@ -2378,4 +2378,558 @@ test "formal: 5 exhaustive verify.Model concurrency proofs with independent inva
         verify.breaks("conc_m7_shutdown_join", m_shut_join.verdict, op: .Some("conc_shutdown"), kind: .Some(verify.FailureKind.Custom("teardown_before_settle"))),
     ]
     assert verify.all_break(checks) == Result.Ok(7u64)
+}
+
+/// Concurrency Model 7: Concurrent Approval Lifecycle Races
+/// (Operator approve vs second approve vs deny / expiry / credential-drift invalidation / pause).
+@derive(Copy, std.Eq)
+priv enum ApprovalRaceMutant {
+    Sound,
+    AllowDoubleConsume,
+    AllowConsumeAfterDenyOrDrift,
+    AllowConsumeAfterExpiry,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum ApprovalRaceAct {
+    ApproveA,
+    ApproveB,
+    Expire,
+    DenyOrDrift,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct ApprovalRaceState {
+    pc0: u8,
+    pc1: u8,
+    state: bspent.core.work.ApprovalLifecycleCore,
+    expired: bool,
+    drift_or_denied: bool,
+    consumptions: u8,
+    consumed_while_invalid: bool,
+    consumed_while_expired: bool,
+}
+
+@derive(Copy)
+priv struct ApprovalRaceSpec {
+    mutant: ApprovalRaceMutant,
+}
+
+impl verify.Named<ApprovalRaceAct> for ApprovalRaceSpec {
+    fn action_name(_m: Self, a: ApprovalRaceAct) -> str {
+        match a {
+            .ApproveA => "operator_approve_a",
+            .ApproveB => "operator_approve_b",
+            .Expire => "clock_expire",
+            .DenyOrDrift => "deny_or_drift",
+        }
+    }
+}
+
+impl verify.Model<ApprovalRaceState, ApprovalRaceAct> for ApprovalRaceSpec {
+    fn init(_m: Self, mut out: Vec<ApprovalRaceState>) {
+        out.push(ApprovalRaceState {
+            pc0: 0u8,
+            pc1: 0u8,
+            state: .Pending,
+            expired: false,
+            drift_or_denied: false,
+            consumptions: 0u8,
+            consumed_while_invalid: false,
+            consumed_while_expired: false,
+        })
+    }
+
+    fn actions(_m: Self, s: ApprovalRaceState, mut out: Vec<ApprovalRaceAct>) {
+        if s.pc0 < 1u8 { out.push(.ApproveA) }
+        if s.pc1 < 1u8 { out.push(.ApproveB) }
+        if !s.expired { out.push(.Expire) }
+        if !s.drift_or_denied { out.push(.DenyOrDrift) }
+    }
+
+    fn step(m: Self, s: ApprovalRaceState, a: ApprovalRaceAct) -> Option<ApprovalRaceState> {
+        let n = s
+        match a {
+            .ApproveA => {
+                if n.pc0 >= 1u8 { return .None }
+                let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
+                    state: if m.mutant == .AllowConsumeAfterDenyOrDrift && n.drift_or_denied { .Pending } else { n.state },
+                    expired: if m.mutant == .AllowConsumeAfterExpiry { false } else { n.expired },
+                    operator_distinct: true,
+                    policy_and_digest_match: true,
+                    allowance_ok: true,
+                    lifecycle_running: true,
+                    clock_discontinuity: false,
+                    action: .Approve,
+                })
+                if tr.permitted_consumption {
+                    n.consumptions += 1u8
+                    if n.drift_or_denied { n.consumed_while_invalid = true }
+                    if n.expired { n.consumed_while_expired = true }
+                    if m.mutant != .AllowDoubleConsume {
+                        n.state = tr.next_state
+                    }
+                } else {
+                    n.state = tr.next_state
+                }
+                n.pc0 = 1u8
+            },
+            .ApproveB => {
+                if n.pc1 >= 1u8 { return .None }
+                let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
+                    state: if m.mutant == .AllowConsumeAfterDenyOrDrift && n.drift_or_denied { .Pending } else { n.state },
+                    expired: if m.mutant == .AllowConsumeAfterExpiry { false } else { n.expired },
+                    operator_distinct: true,
+                    policy_and_digest_match: true,
+                    allowance_ok: true,
+                    lifecycle_running: true,
+                    clock_discontinuity: false,
+                    action: .Approve,
+                })
+                if tr.permitted_consumption {
+                    n.consumptions += 1u8
+                    if n.drift_or_denied { n.consumed_while_invalid = true }
+                    if n.expired { n.consumed_while_expired = true }
+                    n.state = tr.next_state
+                }
+                n.pc1 = 1u8
+            },
+            .Expire => {
+                if n.expired { return .None }
+                n.expired = true
+            },
+            .DenyOrDrift => {
+                if n.drift_or_denied { return .None }
+                let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
+                    state: n.state,
+                    expired: false,
+                    operator_distinct: true,
+                    policy_and_digest_match: true,
+                    allowance_ok: true,
+                    lifecycle_running: true,
+                    clock_discontinuity: false,
+                    action: .InvalidateDrift,
+                })
+                if tr.mutated {
+                    n.state = tr.next_state
+                    n.drift_or_denied = true
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: ApprovalRaceState, mut broken: Vec<verify.FailureId>) {
+        if s.consumptions > 1u8 {
+            broken.push(verify.FailureId.invariant("conc_approval_race", verify.FailureKind.Custom("approval_double_consume")))
+        }
+        if s.consumed_while_invalid {
+            broken.push(verify.FailureId.invariant("conc_approval_race", verify.FailureKind.Custom("consume_after_deny_or_drift")))
+        }
+        if s.consumed_while_expired {
+            broken.push(verify.FailureId.invariant("conc_approval_race", verify.FailureKind.Custom("consume_expired_approval")))
+        }
+    }
+}
+
+/// Concurrency Model 8: Phase A/B TOCTOU — Ordinary Admission Racing With
+/// Active Approval Creation / Denial on the Same `work_key`.
+@derive(Copy, std.Eq)
+priv enum PhaseABMutant {
+    Sound,
+    SkipTxRecheck,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct PhaseABState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    phase_a_saw_no_approval: bool,
+    active_approval_exists: bool,
+    ordinary_admitted: bool,
+    bypassed_active_approval: bool,
+}
+
+@derive(Copy)
+priv struct PhaseABSpec {
+    mutant: PhaseABMutant,
+}
+
+impl verify.Named<ThreeActorAct> for PhaseABSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "ordinary_phase_a_and_d2",
+            .Actor1 => "create_or_deny_approval",
+            .Actor2 => "idle_observer",
+        }
+    }
+}
+
+impl verify.Model<PhaseABState, ThreeActorAct> for PhaseABSpec {
+    fn init(_m: Self, mut out: Vec<PhaseABState>) {
+        out.push(PhaseABState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            phase_a_saw_no_approval: false,
+            active_approval_exists: false,
+            ordinary_admitted: false,
+            bypassed_active_approval: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PhaseABState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 2u8 { out.push(.Actor0) }
+        if s.pc1 < 1u8 { out.push(.Actor1) }
+    }
+
+    fn step(m: Self, s: PhaseABState, a: ThreeActorAct) -> Option<PhaseABState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 == 0u8 {
+                    // Phase A snapshot before write transaction
+                    n.phase_a_saw_no_approval = !n.active_approval_exists
+                    n.pc0 = 1u8
+                } else if n.pc0 == 1u8 {
+                    // Phase D2 write transaction (`BEGIN IMMEDIATE`)
+                    if n.phase_a_saw_no_approval {
+                        if (m.mutant == .SkipTxRecheck) || !n.active_approval_exists {
+                            n.ordinary_admitted = true
+                            if n.active_approval_exists {
+                                n.bypassed_active_approval = true
+                            }
+                        }
+                    }
+                    n.pc0 = 2u8
+                } else {
+                    return .None
+                }
+            },
+            .Actor1 => {
+                if n.pc1 >= 1u8 { return .None }
+                if !n.ordinary_admitted {
+                    n.active_approval_exists = true
+                }
+                n.pc1 = 1u8
+            },
+            .Actor2 => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: PhaseABState, mut broken: Vec<verify.FailureId>) {
+        if s.bypassed_active_approval {
+            broken.push(verify.FailureId.invariant("conc_phase_ab_toctou", verify.FailureKind.Custom("ordinary_bypassed_active_approval")))
+        }
+    }
+}
+
+/// Concurrency Model 9: Last-Allowance Race (Concurrent Ordinary + Approval Admissions
+/// Competing for Final `admissions_limit` and `sum_limit`).
+@derive(Copy, std.Eq)
+priv enum AllowanceRaceMutant {
+    Sound,
+    StaleAdmissionsSnapshot,
+    StaleSumSnapshot,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct AllowanceRaceState {
+    pc0: u8,
+    pc1: u8,
+    pc2: u8,
+    snap0_adm: i64,
+    snap0_sum: i64,
+    snap1_adm: i64,
+    snap1_sum: i64,
+    db_adm: i64,
+    db_sum: i64,
+}
+
+@derive(Copy)
+priv struct AllowanceRaceSpec {
+    adm_limit: i64,
+    sum_limit: i64,
+    mutant: AllowanceRaceMutant,
+}
+
+impl verify.Named<ThreeActorAct> for AllowanceRaceSpec {
+    fn action_name(_m: Self, a: ThreeActorAct) -> str {
+        match a {
+            .Actor0 => "caller_a_admit",
+            .Actor1 => "caller_b_approve_admit",
+            .Actor2 => "unused",
+        }
+    }
+}
+
+impl verify.Model<AllowanceRaceState, ThreeActorAct> for AllowanceRaceSpec {
+    fn init(_m: Self, mut out: Vec<AllowanceRaceState>) {
+        out.push(AllowanceRaceState {
+            pc0: 0u8,
+            pc1: 0u8,
+            pc2: 0u8,
+            snap0_adm: 0i64,
+            snap0_sum: 0i64,
+            snap1_adm: 0i64,
+            snap1_sum: 0i64,
+            db_adm: 0i64,
+            db_sum: 0i64,
+        })
+    }
+
+    fn actions(_m: Self, s: AllowanceRaceState, mut out: Vec<ThreeActorAct>) {
+        if s.pc0 < 2u8 { out.push(.Actor0) }
+        if s.pc1 < 2u8 { out.push(.Actor1) }
+    }
+
+    fn step(m: Self, s: AllowanceRaceState, a: ThreeActorAct) -> Option<AllowanceRaceState> {
+        let n = s
+        match a {
+            .Actor0 => {
+                if n.pc0 == 0u8 {
+                    n.snap0_adm = n.db_adm
+                    n.snap0_sum = n.db_sum
+                    n.pc0 = 1u8
+                } else if n.pc0 == 1u8 {
+                    let chk_adm: i64 = if m.mutant == .StaleAdmissionsSnapshot { n.snap0_adm } else { n.db_adm }
+                    let chk_sum: i64 = if m.mutant == .StaleSumSnapshot { n.snap0_sum } else { n.db_sum }
+                    if bspent.core.policy.check_allowance_debit_core(chk_adm, .Some(m.adm_limit), chk_sum, .Some(m.sum_limit), 60i64) is .Allowed { .. } {
+                        n.db_adm += 1i64
+                        n.db_sum += 60i64
+                    }
+                    n.pc0 = 2u8
+                } else {
+                    return .None
+                }
+            },
+            .Actor1 => {
+                if n.pc1 == 0u8 {
+                    n.snap1_adm = n.db_adm
+                    n.snap1_sum = n.db_sum
+                    n.pc1 = 1u8
+                } else if n.pc1 == 1u8 {
+                    let chk_adm: i64 = if m.mutant == .StaleAdmissionsSnapshot { n.snap1_adm } else { n.db_adm }
+                    let chk_sum: i64 = if m.mutant == .StaleSumSnapshot { n.snap1_sum } else { n.db_sum }
+                    if bspent.core.policy.check_allowance_debit_core(chk_adm, .Some(m.adm_limit), chk_sum, .Some(m.sum_limit), 60i64) is .Allowed { .. } {
+                        n.db_adm += 1i64
+                        n.db_sum += 60i64
+                    }
+                    n.pc1 = 2u8
+                } else {
+                    return .None
+                }
+            },
+            .Actor2 => return .None,
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: AllowanceRaceState, mut broken: Vec<verify.FailureId>) {
+        if s.db_adm > m.adm_limit {
+            broken.push(verify.FailureId.invariant("conc_last_allowance", verify.FailureKind.Custom("admissions_limit_exceeded_commit")))
+        }
+        if s.db_sum > m.sum_limit {
+            broken.push(verify.FailureId.invariant("conc_last_allowance", verify.FailureKind.Custom("sum_limit_exceeded_commit")))
+        }
+    }
+}
+
+/// Model 10: One-Phase `WF-WITNESS-2` Persistence-Phase BFS covering `authority` + `allowance` +
+/// `approvals` + chained `prev_witness_digest` + non-evictable unexpired `'denied'`.
+@derive(Copy, std.Eq)
+priv enum WitnessV2Mutant {
+    Sound,
+    EvictUnexpiredDenied,
+    RefundAllowanceOnAbort,
+    IgnoreWitnessChainDigest,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct WitnessV2State {
+    db_cont_seq: u8,
+    wit_cont_seq: u8,
+    wit_chain_valid: bool,
+    db_sum_used: u8,
+    max_sum_observed: u8,
+    unexpired_denied_present: bool,
+    unexpired_denied_evicted: bool,
+    approvals_saturated: bool,
+    aborted_attempt_pending_refund: bool,
+    faulted: bool,
+    forged_accepted: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum WitnessV2Act {
+    CreateAndDenyApproval,
+    SaturateAndTryEvict,
+    AdmitWithSumAndAbort,
+    ForgeOneStepWitness,
+    VerifyContinuity,
+}
+
+@derive(Copy)
+priv struct WitnessV2Spec {
+    mutant: WitnessV2Mutant,
+}
+
+impl verify.Named<WitnessV2Act> for WitnessV2Spec {
+    fn action_name(_m: Self, a: WitnessV2Act) -> str {
+        match a {
+            .CreateAndDenyApproval => "create_and_deny_approval",
+            .SaturateAndTryEvict => "saturate_and_try_evict",
+            .AdmitWithSumAndAbort => "admit_with_sum_and_abort",
+            .ForgeOneStepWitness => "forge_one_step_witness",
+            .VerifyContinuity => "verify_continuity",
+        }
+    }
+}
+
+impl verify.Model<WitnessV2State, WitnessV2Act> for WitnessV2Spec {
+    fn init(_m: Self, mut out: Vec<WitnessV2State>) {
+        out.push(WitnessV2State {
+            db_cont_seq: 0u8,
+            wit_cont_seq: 0u8,
+            wit_chain_valid: true,
+            db_sum_used: 0u8,
+            max_sum_observed: 0u8,
+            unexpired_denied_present: false,
+            unexpired_denied_evicted: false,
+            approvals_saturated: false,
+            aborted_attempt_pending_refund: false,
+            faulted: false,
+            forged_accepted: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WitnessV2State, mut out: Vec<WitnessV2Act>) {
+        if s.faulted { return }
+        if !s.unexpired_denied_present && s.db_cont_seq < 3u8 {
+            out.push(.CreateAndDenyApproval)
+        }
+        if s.unexpired_denied_present && !s.approvals_saturated {
+            out.push(.SaturateAndTryEvict)
+        }
+        if s.db_sum_used == 0u8 && s.db_cont_seq < 3u8 {
+            out.push(.AdmitWithSumAndAbort)
+        }
+        if s.wit_chain_valid && s.db_cont_seq > 0u8 {
+            out.push(.ForgeOneStepWitness)
+        }
+        out.push(.VerifyContinuity)
+    }
+
+    fn step(m: Self, s: WitnessV2State, a: WitnessV2Act) -> Option<WitnessV2State> {
+        let n = s
+        match a {
+            .CreateAndDenyApproval => {
+                n.db_cont_seq += 1u8
+                n.wit_cont_seq = n.db_cont_seq
+                n.unexpired_denied_present = true
+            },
+            .SaturateAndTryEvict => {
+                n.approvals_saturated = true
+                if m.mutant == .EvictUnexpiredDenied {
+                    n.unexpired_denied_present = false
+                    n.unexpired_denied_evicted = true
+                }
+            },
+            .AdmitWithSumAndAbort => {
+                n.db_cont_seq += 1u8
+                n.wit_cont_seq = n.db_cont_seq
+                n.db_sum_used += 50u8
+                if n.db_sum_used > n.max_sum_observed {
+                    n.max_sum_observed = n.db_sum_used
+                }
+                // Local abort occurs before wire — allowance MUST NEVER refund!
+                if m.mutant == .RefundAllowanceOnAbort {
+                    n.db_sum_used -= 50u8
+                }
+            },
+            .ForgeOneStepWitness => {
+                // External attacker substitutes a 1-step-ahead witness with broken prev_witness_digest
+                n.wit_chain_valid = false
+            },
+            .VerifyContinuity => {
+                if !n.wit_chain_valid {
+                    if m.mutant == .IgnoreWitnessChainDigest {
+                        n.forged_accepted = true
+                    } else {
+                        n.faulted = true
+                    }
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: WitnessV2State, mut broken: Vec<verify.FailureId>) {
+        if s.unexpired_denied_evicted {
+            broken.push(verify.FailureId.invariant("persist_wf_witness_2", verify.FailureKind.Custom("unexpired_denied_evicted")))
+        }
+        if s.db_sum_used < s.max_sum_observed {
+            broken.push(verify.FailureId.invariant("persist_wf_witness_2", verify.FailureKind.Custom("allowance_rollback")))
+        }
+        if s.forged_accepted {
+            broken.push(verify.FailureId.invariant("persist_wf_witness_2", verify.FailureKind.Custom("witness_chain_forged")))
+        }
+    }
+}
+
+test "formal: C1-C4 concurrency & WF-WITNESS-2 BFS proofs (4 models + 9 exact fail-first mutants)" {
+    let p_ap = verify.spec<ApprovalRaceSpec, ApprovalRaceState, ApprovalRaceAct>(ApprovalRaceSpec { mutant: .Sound })
+        .try_explore(.{ name: "conc_approval_race" })
+    assert match p_ap.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 6u64, _ => false }
+
+    let p_ab = verify.spec<PhaseABSpec, PhaseABState, ThreeActorAct>(PhaseABSpec { mutant: .Sound })
+        .try_explore(.{ name: "conc_phase_ab_toctou" })
+    assert match p_ab.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 4u64, _ => false }
+
+    let p_al_cnt = verify.spec<AllowanceRaceSpec, AllowanceRaceState, ThreeActorAct>(AllowanceRaceSpec { adm_limit: 1i64, sum_limit: 200i64, mutant: .Sound })
+        .try_explore(.{ name: "conc_last_allowance_cnt" })
+    assert match p_al_cnt.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 6u64, _ => false }
+
+    let p_al_sum = verify.spec<AllowanceRaceSpec, AllowanceRaceState, ThreeActorAct>(AllowanceRaceSpec { adm_limit: 5i64, sum_limit: 100i64, mutant: .Sound })
+        .try_explore(.{ name: "conc_last_allowance_sum" })
+    assert match p_al_sum.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 6u64, _ => false }
+
+    let p_w2 = verify.spec<WitnessV2Spec, WitnessV2State, WitnessV2Act>(WitnessV2Spec { mutant: .Sound })
+        .try_explore(.{ name: "persist_wf_witness_2" })
+    assert match p_w2.verdict { verify.Proof.Proved { stats: verify.ProofStats.Graph { states, .. } } => states >= 6u64, _ => false }
+
+    // 9 exact-identity fail-first mutation gates!
+    let m8 = verify.spec<ApprovalRaceSpec, ApprovalRaceState, ApprovalRaceAct>(ApprovalRaceSpec { mutant: .AllowDoubleConsume })
+        .try_explore(.{ name: "conc_approval_m8" })
+    let m9 = verify.spec<ApprovalRaceSpec, ApprovalRaceState, ApprovalRaceAct>(ApprovalRaceSpec { mutant: .AllowConsumeAfterDenyOrDrift })
+        .try_explore(.{ name: "conc_approval_m9" })
+    let m10 = verify.spec<ApprovalRaceSpec, ApprovalRaceState, ApprovalRaceAct>(ApprovalRaceSpec { mutant: .AllowConsumeAfterExpiry })
+        .try_explore(.{ name: "conc_approval_m10" })
+    let m11 = verify.spec<PhaseABSpec, PhaseABState, ThreeActorAct>(PhaseABSpec { mutant: .SkipTxRecheck })
+        .try_explore(.{ name: "conc_phase_ab_m11" })
+    let m12 = verify.spec<AllowanceRaceSpec, AllowanceRaceState, ThreeActorAct>(AllowanceRaceSpec { adm_limit: 1i64, sum_limit: 200i64, mutant: .StaleAdmissionsSnapshot })
+        .try_explore(.{ name: "conc_allowance_m12" })
+    let m13 = verify.spec<AllowanceRaceSpec, AllowanceRaceState, ThreeActorAct>(AllowanceRaceSpec { adm_limit: 5i64, sum_limit: 100i64, mutant: .StaleSumSnapshot })
+        .try_explore(.{ name: "conc_allowance_m13" })
+    let pm9 = verify.spec<WitnessV2Spec, WitnessV2State, WitnessV2Act>(WitnessV2Spec { mutant: .EvictUnexpiredDenied })
+        .try_explore(.{ name: "persist_w2_m9" })
+    let pm10 = verify.spec<WitnessV2Spec, WitnessV2State, WitnessV2Act>(WitnessV2Spec { mutant: .RefundAllowanceOnAbort })
+        .try_explore(.{ name: "persist_w2_m10" })
+    let pm11 = verify.spec<WitnessV2Spec, WitnessV2State, WitnessV2Act>(WitnessV2Spec { mutant: .IgnoreWitnessChainDigest })
+        .try_explore(.{ name: "persist_w2_m11" })
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("conc_m8_approval_double_consume", m8.verdict, op: .Some("conc_approval_race"), kind: .Some(verify.FailureKind.Custom("approval_double_consume"))),
+        verify.breaks("conc_m9_approval_consume_after_deny", m9.verdict, op: .Some("conc_approval_race"), kind: .Some(verify.FailureKind.Custom("consume_after_deny_or_drift"))),
+        verify.breaks("conc_m10_approval_consume_after_expiry", m10.verdict, op: .Some("conc_approval_race"), kind: .Some(verify.FailureKind.Custom("consume_expired_approval"))),
+        verify.breaks("conc_m11_phase_ab_toctou", m11.verdict, op: .Some("conc_phase_ab_toctou"), kind: .Some(verify.FailureKind.Custom("ordinary_bypassed_active_approval"))),
+        verify.breaks("conc_m12_allowance_overdraft_count", m12.verdict, op: .Some("conc_last_allowance"), kind: .Some(verify.FailureKind.Custom("admissions_limit_exceeded_commit"))),
+        verify.breaks("conc_m13_allowance_overdraft_sum", m13.verdict, op: .Some("conc_last_allowance"), kind: .Some(verify.FailureKind.Custom("sum_limit_exceeded_commit"))),
+        verify.breaks("persist_m9_evict_unexpired_denied", pm9.verdict, op: .Some("persist_wf_witness_2"), kind: .Some(verify.FailureKind.Custom("unexpired_denied_evicted"))),
+        verify.breaks("persist_m10_refund_allowance_on_abort", pm10.verdict, op: .Some("persist_wf_witness_2"), kind: .Some(verify.FailureKind.Custom("allowance_rollback"))),
+        verify.breaks("persist_m11_ignore_witness_chain_digest", pm11.verdict, op: .Some("persist_wf_witness_2"), kind: .Some(verify.FailureKind.Custom("witness_chain_forged"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(9u64)
 }

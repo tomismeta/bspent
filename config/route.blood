@@ -13,6 +13,76 @@ pub enum RouteError {
     MissingParameter(str),
     InvalidParameter { key: str, why: str },
     NonScalarFormField(str),
+    BodyBoundViolation(str),
+    WorkKeyInvalidValue(str),
+    WorkKeyMismatch { route: str },
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum WorkKeyValidation {
+    Matched,
+    NotSupplied,
+    NotConfigured,
+}
+
+pub fn WorkKeyValidation.as_str(v: WorkKeyValidation) -> str {
+    match v {
+        .Matched => "matched",
+        .NotSupplied => "not_supplied",
+        .NotConfigured => "not_configured",
+    }
+}
+
+@derive(Eq, Show)
+pub struct RequestProjection {
+    pub method: str,
+    pub origin: str,
+    pub resolved_path: str,
+    pub headers: Vec<(str, str)>,
+    pub body_encoding: bspent.core.policy.BodyEncoding,
+    pub wire_body: Option<str>,
+    pub idempotency_key: Option<str>,
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn RequestProjection.to_canonical_json(p: RequestProjection) -> str {
+    let hdrs = p.headers.clone()
+    if hdrs.len() > 1u64 {
+        std.sort.sort_by_key(mut hdrs.items.slice_mut(0u64, hdrs.len()), |h| h.0.clone())
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"body_encoding\":")
+    let enc_s: str = match p.body_encoding {
+        .Json => "\"json\"",
+        .FormUrlencoded => "\"form_urlencoded\"",
+        .None => "\"none\"",
+    }
+    out.push_str(enc_s)
+    out.push_str(",\"headers\":{")
+    for i in 0u64..hdrs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, hdrs[i].0)
+        out.push_byte(':')
+        std.json.push_str(mut out, hdrs[i].1)
+    }
+    out.push_str("},\"idempotency_key\":")
+    push_opt_str_json(mut out, p.idempotency_key)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, p.method)
+    out.push_str(",\"origin\":")
+    std.json.push_str(mut out, p.origin)
+    out.push_str(",\"resolved_path\":")
+    std.json.push_str(mut out, p.resolved_path)
+    out.push_str(",\"wire_body\":")
+    push_opt_str_json(mut out, p.wire_body)
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
 }
 
 @derive(Eq, Show)
@@ -25,8 +95,14 @@ pub struct ProjectedRequest {
     pub content_type: Option<str>,
     pub body_bytes: Vec<u8>,
     pub canonical_body: str,
-    pub idempotency_header: Option<(str, str)>,
+    pub wire_body_text: Option<str>,
+    pub canonical_params: str,
+    pub params_digest: str,
     pub intent_digest: str,
+    pub sum_debit: i64,
+    pub work_key_validation: WorkKeyValidation,
+    pub approval_trigger: Option<(u64, Option<bspent.config.target.FieldThreshold>)>,
+    pub idempotency_header: Option<(str, str)>,
 }
 
 @derive(Eq, Show)
@@ -38,6 +114,10 @@ pub struct PreviewProjection {
     pub body_encoding: bspent.core.policy.BodyEncoding,
     pub body_text: Option<str>,
     pub credential_transport_note: Option<str>,
+    pub work_key_validation: WorkKeyValidation,
+    pub sum_debit: i64,
+    pub approval_required: bool,
+    pub approval_threshold: Option<bspent.config.target.FieldThreshold>,
 }
 
 @derive(Eq, Show)
@@ -64,14 +144,24 @@ pub struct LookupMatch {
     pub receipt_fp: Option<u64>,
 }
 
+priv fn ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
 /// Validates `work_key`: 1..=256 UTF-8 bytes, containing non-whitespace, zero ASCII control chars.
 pub fn validate_work_key(work_key: str) fails { RouteError } {
     let bs: [u8] = work_key
-    if bs.len() == 0 || bs.len() > MAX_WORK_KEY_LEN {
+    if bs.len() == 0u64 || bs.len() > MAX_WORK_KEY_LEN {
         fail RouteError.InvalidWorkKey("work_key length must be 1..=256 bytes")
     }
     let has_non_ws: bool = false
-    for i in 0..bs.len() {
+    for i in 0u64..bs.len() {
         let b: u8 = bs[i]
         if b < 32u8 || b == 127u8 {
             fail RouteError.InvalidWorkKey("work_key must not contain control characters")
@@ -91,15 +181,18 @@ priv fn validate_positive_integer(key: str, val: std.json.Value) -> str fails { 
         _ => fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer" },
     }
     let bs: [u8] = text
-    if bs.len() == 0 || bs[0] == '0' {
+    if bs.len() == 0u64 || bs[0u64] == '0' {
         fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer > 0" }
     }
-    for i in 0..bs.len() {
-        if bs[i] < '0' || bs[i] > '9' {
-            fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer digits only" }
-        }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match parsed {
+        .Some(n) => if n == 0u64 {
+            fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer > 0" }
+        } else {
+            "${n}"
+        },
+        .None => fail RouteError.InvalidParameter { key: key.clone(), why: "expected positive integer digits only" },
     }
-    text
 }
 
 priv fn validate_safe_segment(key: str, val: std.json.Value) -> str fails { RouteError } {
@@ -107,15 +200,15 @@ priv fn validate_safe_segment(key: str, val: std.json.Value) -> str fails { Rout
         fail RouteError.InvalidParameter { key: key.clone(), why: "expected string safe_segment" }
     }
     let bs: [u8] = s
-    if bs.len() == 0 || bs.len() > 256 || s == "." || s == ".." || s.contains("..") {
+    if bs.len() == 0u64 || bs.len() > 128u64 || s == "." || s == ".." {
         fail RouteError.InvalidParameter { key: key.clone(), why: "unsafe path segment" }
     }
-    for i in 0..bs.len() {
+    for i in 0u64..bs.len() {
         let b: u8 = bs[i]
         let ok: bool = (b >= 'A' && b <= 'Z')
             || (b >= 'a' && b <= 'z')
             || (b >= '0' && b <= '9')
-            || b == '-' || b == '.' || b == '_' || b == '~'
+            || b == '-' || b == '.' || b == '_'
         if !ok {
             fail RouteError.InvalidParameter { key: key.clone(), why: "disallowed character in safe_segment" }
         }
@@ -125,7 +218,7 @@ priv fn validate_safe_segment(key: str, val: std.json.Value) -> str fails { Rout
 
 priv fn validate_workflow_filename(key: str, val: std.json.Value) -> str fails { RouteError } {
     let seg: str = validate_safe_segment(key, val)?
-    if !(seg.ends_with(".yml") || seg.ends_with(".yaml")) || seg.len() <= 4 {
+    if seg.contains("..") || !(seg.ends_with(".yml") || seg.ends_with(".yaml")) || seg.len() <= 4u64 {
         fail RouteError.InvalidParameter { key: key.clone(), why: "workflow_filename must end with .yml or .yaml" }
     }
     seg
@@ -136,15 +229,6 @@ priv fn validate_path_param(key: str, val: std.json.Value, ty: bspent.config.tar
         .PositiveInteger => validate_positive_integer(key, val)?,
         .SafeSegment => validate_safe_segment(key, val)?,
         .WorkflowFilename => validate_workflow_filename(key, val)?,
-        .NonEmpty => {
-            let std.json.Value.Str { value: s } = val else {
-                fail RouteError.InvalidParameter { key: key.clone(), why: "expected non-empty string" }
-            }
-            if s.len() == 0 {
-                fail RouteError.InvalidParameter { key: key.clone(), why: "expected non-empty string" }
-            }
-            s.clone()
-        },
     }
 }
 
@@ -173,25 +257,88 @@ priv fn validate_query_rule(key: str, val: std.json.Value, rule: bspent.config.t
     }
 }
 
+pub fn validate_body_bound_runtime(
+    bound: bspent.config.target.BodyBound,
+    field_name: str,
+    val: std.json.Value,
+) -> str fails { RouteError } {
+    let .Some(kind) = bound.scalar_kind() else {
+        fail RouteError.BodyBoundViolation("body field '${field_name}' has invalid bound definition")
+    }
+    let (input, enum_matched, rendered): (bspent.core.policy.BoundInputCore, bool, str) = match val {
+        std.json.Value.Null => (.Null, false, ""),
+        std.json.Value.List { .. } | std.json.Value.Object { .. } => (.Compound, false, ""),
+        std.json.Value.Bool { value: b } => {
+            let matched: bool = match bound.enum_values {
+                .Some(vals) => for i in 0u64..vals.len() {
+                    if vals[i] == bspent.config.target.BoundScalar.Boolean(b) { break true }
+                } else {
+                    false
+                },
+                .None => false,
+            }
+            (.Bool(b), matched, if b { "true" } else { "false" })
+        },
+        std.json.Value.Str { value: s } => {
+            let matched: bool = match bound.enum_values {
+                .Some(vals) => for i in 0u64..vals.len() {
+                    if vals[i] == bspent.config.target.BoundScalar.String(s.clone()) { break true }
+                } else {
+                    false
+                },
+                .None => false,
+            }
+            (.StrLen(s.len()), matched, s.clone())
+        },
+        std.json.Value.Number { .. } => match bspent.core.json_strict.strict_i64(val) {
+            .Some(n) => {
+                let matched: bool = match bound.enum_values {
+                    .Some(vals) => for i in 0u64..vals.len() {
+                        if vals[i] == bspent.config.target.BoundScalar.Integer(n) { break true }
+                    } else {
+                        false
+                    },
+                    .None => false,
+                }
+                (.StrictInt(n), matched, "${n}")
+            },
+            .None => (.FloatOrOutOfRangeNumber, false, ""),
+        },
+    }
+    let ok: bool = bspent.core.policy.check_body_bound_value_core(bspent.core.policy.BodyBoundCheckInput {
+        kind,
+        min_int: bound.min_int,
+        max_int: bound.max_int,
+        max_bytes: bound.max_bytes,
+        enum_present: bound.enum_values is .Some(_),
+        enum_matched,
+        input,
+    })
+    if !ok {
+        fail RouteError.BodyBoundViolation("body field '${field_name}' violates configured body_bounds")
+    }
+    rendered
+}
+
 priv fn find_path_param_type(list: [(str, bspent.config.target.ParamType)], key: str) -> Option<bspent.config.target.ParamType> {
-    for i in 0..list.len() {
+    for i in 0u64..list.len() {
         if list[i].0 == key { return .Some(list[i].1) }
     }
     .None
 }
 
 priv fn find_query_rule(list: [(str, bspent.config.target.QueryRule)], key: str) -> Option<bspent.config.target.QueryRule> {
-    for i in 0..list.len() {
+    for i in 0u64..list.len() {
         if list[i].0 == key { return .Some(list[i].1.clone()) }
     }
     .None
 }
 
-priv fn str_list_contains(list: [str], key: str) -> bool {
-    for i in 0..list.len() {
-        if list[i] == key { return true }
+priv fn find_template_val(list: [(str, str)], key: str) -> Option<str> {
+    for i in 0u64..list.len() {
+        if list[i].0 == key { return .Some(list[i].1.clone()) }
     }
-    false
+    .None
 }
 
 priv fn sort_pairs(mut pairs: Vec<(str, str)>) {
@@ -200,37 +347,396 @@ priv fn sort_pairs(mut pairs: Vec<(str, str)>) {
     }
 }
 
-/// Derives a brand-neutral deterministic `Idempotency-Key` bound to `(origin, route, work_key, revision)`.
-pub fn derive_idempotency_key(origin: str, route_name: str, work_key: str, revision: u32) -> str {
-    let digest: str = bspent.core.json_strict.sha256_hex_str(
-        "wf-idem-v1\n${origin}\n${route_name}\n${work_key}\n${revision}"
-    )
-    "wf-${digest[0..32]}"
+/// Canonicalizes strict request parameters JSON and computes domain-separated `params_digest`.
+pub fn canonicalize_params_and_digest_with_domain(
+    raw_params_json: str,
+    domain: str,
+) -> (std.json.Value, str, str) fails { RouteError } {
+    let obj: std.json.Value = try {
+        bspent.core.json_strict.parse_strict_object(raw_params_json)?
+    } catch {
+        e => fail RouteError.InvalidJson("${e}"),
+    }
+    let canon: str = bspent.core.json_strict.canonical_json(obj)
+    let dig: str = bspent.core.json_strict.sha256_domain_hex_str(domain, canon)
+    (obj, canon, dig)
 }
 
-/// Derives the `(header_name, idempotency_key)` pair for an authoritative revision without
-/// re-parsing caller parameters.
-pub fn derive_idempotency_header(
-    origin: str,
-    route: bspent.config.target.RouteConfig,
-    work_key: str,
-    revision: u32,
-) -> Option<(str, str)> {
-    match route.idempotency_key_header {
-        .Some(hname) => .Some((hname.clone(), derive_idempotency_key(origin, route.name, work_key, revision))),
-        .None => .None,
+pub fn canonicalize_params_and_digest(raw_params_json: str) -> (std.json.Value, str, str) fails { RouteError } {
+    canonicalize_params_and_digest_with_domain(raw_params_json, "wf.params.v1")?
+}
+
+pub struct IdempotencyKeyInput {
+    pub domain: str = "wf.idempotency.v1",
+    pub prefix: str = "wf-",
+    pub authority_uuid: str,
+    pub work_id: str,
+    pub revision: u32,
+}
+
+/// Derives a brand-neutral deterministic `Idempotency-Key` bound to `(authority_uuid, work_id, revision)`.
+pub fn derive_idempotency_key_with_domain(input: IdempotencyKeyInput) -> str {
+    let rev_s: str = "${input.revision}"
+    let db: [u8] = input.domain
+    let nul: [u8; 1] = [0u8]
+    let ab: [u8] = input.authority_uuid
+    let wb: [u8] = input.work_id
+    let rb: [u8] = rev_s
+    let hex: str = bspent.core.json_strict.sha256_parts_hex([db, nul, ab, nul, wb, nul, rb])
+    "${input.prefix}${hex[0u64..32u64]}"
+}
+
+pub fn derive_idempotency_key(authority_uuid: str, work_id: str, revision: u32) -> str {
+    derive_idempotency_key_with_domain(IdempotencyKeyInput {
+        authority_uuid: authority_uuid.clone(),
+        work_id: work_id.clone(),
+        revision,
+    })
+}
+
+pub struct IntentDigestInput {
+    pub domain: str = "wf.intent.v1",
+    pub binding_fp: str,
+    pub route: str,
+    pub method: str,
+    pub resolved_path: str,
+    pub target_headers: Vec<(str, str)>,
+    pub body_encoding: bspent.core.policy.BodyEncoding,
+    pub canonical_body: str,
+}
+
+/// Computes canonical `intent_digest` over `{binding_fp, body, body_encoding, headers, method, path, route}`.
+pub fn compute_intent_digest(input: IntentDigestInput) -> str {
+    let lower_hdrs: Vec<(str, str)> = Vec.with_capacity(input.target_headers.len())
+    for i in 0u64..input.target_headers.len() {
+        lower_hdrs.push((ascii_lower(input.target_headers[i].0), input.target_headers[i].1.clone()))
+    }
+    sort_pairs(mut lower_hdrs)
+
+    let out = std.bytes.Bytes.with_capacity(256u64 + input.canonical_body.len())
+    out.push_str("{\"binding_fp\":")
+    std.json.push_str(mut out, input.binding_fp)
+    out.push_str(",\"body\":")
+    out.push_str(input.canonical_body)
+    out.push_str(",\"body_encoding\":")
+    let enc_s: str = match input.body_encoding {
+        .Json => "\"json\"",
+        .FormUrlencoded => "\"form_urlencoded\"",
+        .None => "\"none\"",
+    }
+    out.push_str(enc_s)
+    out.push_str(",\"headers\":{")
+    for i in 0u64..lower_hdrs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, lower_hdrs[i].0)
+        out.push_byte(':')
+        std.json.push_str(mut out, lower_hdrs[i].1)
+    }
+    out.push_str("},\"method\":")
+    std.json.push_str(mut out, input.method)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, input.resolved_path)
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, input.route)
+    out.push_byte('}')
+    let canon: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    bspent.core.json_strict.sha256_domain_hex_str(input.domain, canon)
+}
+
+/// Renders a route's precompiled `work_key_template` using validated template values.
+pub fn render_work_key_template_parts(
+    parts: [bspent.config.target.TemplatePart],
+    template_values: [(str, str)],
+) -> str fails { RouteError } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..parts.len() {
+        match parts[i] {
+            .Literal(lit) => out.push_str(lit),
+            .Placeholder { name, terminator } => {
+                let .Some(val) = find_template_val(template_values, name) else {
+                    fail RouteError.WorkKeyInvalidValue("missing validated value for work_key_template placeholder '${name}'")
+                }
+                let vb: [u8] = val
+                if !bspent.core.policy.is_valid_template_value_bytes(vb, terminator) {
+                    fail RouteError.WorkKeyInvalidValue("parameter '${name}' value is invalid for work_key_template (empty, control char, or contains terminator)")
+                }
+                out.push_str(val)
+            },
+        }
+    }
+    if out.len() == 0u64 || out.len() > MAX_WORK_KEY_LEN {
+        fail RouteError.WorkKeyInvalidValue("rendered work_key_template length ${out.len()} out of bounds (1..=${MAX_WORK_KEY_LEN})")
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        _ => fail RouteError.WorkKeyInvalidValue("rendered work_key_template is not valid UTF-8"),
     }
 }
 
-/// Projects an already-resolved `RouteConfig` without repeating linear route lookup or computing
-/// an unused provisional idempotency header when `derive_idem == false`.
-pub fn project_request_for_route(
-    origin: str,
+priv fn validate_work_key_against_route(
     route: bspent.config.target.RouteConfig,
-    work_key: Option<str>,
-    revision: u32,
+    work_key_opt: Option<str>,
+    template_values: [(str, str)],
+) -> WorkKeyValidation fails { RouteError } {
+    let .Some(parts) = route.compiled_work_key_template else {
+        return .NotConfigured
+    }
+    let expected: str = render_work_key_template_parts(parts.view_of(), template_values)?
+    match work_key_opt {
+        .None => .NotSupplied,
+        .Some(wk) => {
+            if expected == wk {
+                .Matched
+            } else {
+                fail RouteError.WorkKeyMismatch { route: route.name.clone() }
+            }
+        },
+    }
+}
+
+priv fn extract_sum_debit_from_body(
+    cfg: bspent.config.target.TargetConfig,
+    route: bspent.config.target.RouteConfig,
+    body_entries: [(str, std.json.Value)],
+    has_body: bool,
+) -> i64 fails { RouteError } {
+    if !(route.kind is .Mutation) {
+        return 0i64
+    }
+    let .Some(al) = cfg.allowance else { return 0i64 }
+    let .Some(sum) = al.sum else { return 0i64 }
+    if !has_body {
+        fail RouteError.BodyBoundViolation("missing request body for [allowance.sum] field '${sum.field}'")
+    }
+    let unit_ok: bool = for i in 0u64..body_entries.len() {
+        if body_entries[i].0 == sum.unit_field {
+            break match body_entries[i].1 {
+                std.json.Value.Str { value: u } => u == sum.unit_value,
+                _ => false,
+            }
+        }
+    } else {
+        false
+    }
+    if !unit_ok {
+        fail RouteError.BodyBoundViolation("body field '${sum.unit_field}' must equal '${sum.unit_value}'")
+    }
+    let field_val_opt: Option<std.json.Value> = for i in 0u64..body_entries.len() {
+        if body_entries[i].0 == sum.field { break .Some(body_entries[i].1.clone()) }
+    } else {
+        .None
+    }
+    let .Some(fval) = field_val_opt else {
+        fail RouteError.BodyBoundViolation("missing required [allowance.sum] field '${sum.field}'")
+    }
+    match bspent.core.json_strict.strict_i64(fval) {
+        .Some(n) => if n >= 0i64 { n } else {
+            fail RouteError.BodyBoundViolation("body field '${sum.field}' must be a non-negative 64-bit integer")
+        },
+        .None => fail RouteError.BodyBoundViolation("body field '${sum.field}' must be a non-negative 64-bit integer"),
+    }
+}
+
+priv fn evaluate_approval_from_body(
+    route: bspent.config.target.RouteConfig,
+    body_entries: [(str, std.json.Value)],
+) -> Option<(u64, Option<bspent.config.target.FieldThreshold>)> fails { RouteError } {
+    let .Some(app) = route.approval else { return .None }
+    let (above_val, field_val): (Option<i64>, Option<i64>) = match app.above {
+        .None => (.None, .None),
+        .Some(th) => {
+            let fv: Option<i64> = for i in 0u64..body_entries.len() {
+                if body_entries[i].0 == th.field {
+                    break bspent.core.json_strict.strict_i64(body_entries[i].1)
+                }
+            } else {
+                .None
+            }
+            (.Some(th.value), fv)
+        },
+    }
+    match bspent.core.policy.evaluate_approval_requirement_core(true, above_val, field_val) {
+        .NotRequired => .None,
+        .RequiredUnconditional => .Some((app.ttl_secs, .None)),
+        .RequiredThreshold => .Some((app.ttl_secs, app.above.clone())),
+        .MissingThresholdValue => fail RouteError.BodyBoundViolation("missing or invalid integer value for approval.above threshold field"),
+    }
+}
+
+priv struct ResolvedInternal {
+    pub resolved_path: str,
+    pub path_and_query: str,
+    pub canonical_params: str,
+    pub params_digest: str,
+    pub canonical_body: str,
+    pub wire_body_text: Option<str>,
+    pub body_bytes: Vec<u8>,
+    pub has_body: bool,
+    pub body_entries: Vec<(str, std.json.Value)>,
+    pub template_values: Vec<(str, str)>,
+}
+
+priv fn resolve_route_params_internal(
+    route: bspent.config.target.RouteConfig,
     params_json: str,
-    derive_idem: bool,
+) -> ResolvedInternal fails { RouteError } {
+    let (obj, canonical_params, params_digest) = canonicalize_params_and_digest(params_json)?
+    let std.json.Value.Object { keys, values } = obj else {
+        fail RouteError.InvalidJson("params must be a JSON object")
+    }
+
+    for i in 0u64..keys.len() {
+        let k: str = keys[i]
+        let known: bool = (find_path_param_type(route.path_params.view_of(), k) is .Some(_))
+            || (find_query_rule(route.query_params.view_of(), k) is .Some(_))
+            || route.body_allowed_set.contains(k)
+        if !known {
+            fail RouteError.UnknownParameter(k.clone())
+        }
+    }
+
+    let template_values: Vec<(str, str)> = []
+    let resolved_path: str = route.path.clone()
+    for i in 0u64..route.path_params.len() {
+        let pk: str = route.path_params[i].0
+        let pty: bspent.config.target.ParamType = route.path_params[i].1
+        let .Some(v) = obj.get_view(pk) else {
+            fail RouteError.MissingParameter(pk.clone())
+        }
+        let validated: str = validate_path_param(pk, v.to_owned(), pty)?
+        template_values.push((pk.clone(), validated.clone()))
+        resolved_path = resolved_path.replace("{${pk}}", validated)
+    }
+
+    for i in 0u64..route.query_required.len() {
+        let req_q: str = route.query_required[i]
+        if obj.get_view(req_q) is .None {
+            fail RouteError.MissingParameter(req_q.clone())
+        }
+    }
+
+    let q_pairs: Vec<(str, str)> = []
+    for i in 0u64..route.static_query.len() {
+        q_pairs.push((route.static_query[i].0.clone(), route.static_query[i].1.clone()))
+    }
+    for i in 0u64..route.query_params.len() {
+        let qk: str = route.query_params[i].0
+        if obj.get_view(qk) is .Some(v) {
+            let validated: str = validate_query_rule(qk, v.to_owned(), route.query_params[i].1.clone())?
+            template_values.push((qk.clone(), validated.clone()))
+            q_pairs.push((qk.clone(), validated))
+        }
+    }
+    sort_pairs(mut q_pairs)
+    let path_and_query: str = if q_pairs.len() == 0u64 {
+        resolved_path.clone()
+    } else {
+        let qs: str = bspent.core.redact.encode_query_pairs(q_pairs.view_of())
+        "${resolved_path}?${qs}"
+    }
+
+    for i in 0u64..route.body_required.len() {
+        let req_k: str = route.body_required[i]
+        if obj.get_view(req_k) is .None {
+            fail RouteError.MissingParameter(req_k.clone())
+        }
+    }
+
+    let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
+    let body_bytes: Vec<u8> = []
+    let canonical_body: str = "null"
+    let wire_body_text: Option<str> = .None
+    let has_body: bool = false
+    let body_entries: Vec<(str, std.json.Value)> = []
+
+    match entity_plan {
+        .NoBody => (),
+        .JsonEntity | .FormUrlencodedEntity => {
+            has_body = true
+            let bkeys: Vec<str> = []
+            let bvals: Vec<std.json.Value> = []
+            for i in 0u64..keys.len() {
+                let k: str = keys[i]
+                if route.body_allowed_set.contains(k) {
+                    let v = values[i].clone()
+                    if route.find_body_bound(k) is .Some(bound) {
+                        let rendered: str = validate_body_bound_runtime(bound, k, v)?
+                        template_values.push((k.clone(), rendered))
+                    }
+                    bkeys.push(k.clone())
+                    bvals.push(v.clone())
+                    body_entries.push((k.clone(), v))
+                }
+            }
+            for i in 0u64..route.static_body_entries.len() {
+                let sk: str = route.static_body_entries[i].0
+                let sv: std.json.Value = route.static_body_entries[i].1.clone()
+                bkeys.push(sk.clone())
+                bvals.push(sv.clone())
+                body_entries.push((sk.clone(), sv))
+            }
+            canonical_body = bspent.core.json_strict.canonical_json_object(bkeys.view_of(), bvals.view_of())
+            match entity_plan {
+                .JsonEntity => {
+                    wire_body_text = .Some(canonical_body.clone())
+                    let cb: [u8] = canonical_body
+                    for i in 0u64..cb.len() { body_bytes.push(cb[i]) }
+                },
+                .FormUrlencodedEntity => {
+                    let f_pairs: Vec<(str, str)> = Vec.with_capacity(body_entries.len())
+                    for i in 0u64..body_entries.len() {
+                        let k: str = body_entries[i].0
+                        let v = body_entries[i].1
+                        if (v is std.json.Value.Null) || v.is_object() || v.is_array() {
+                            fail RouteError.NonScalarFormField(k.clone())
+                        }
+                        let .Some(txt) = bspent.core.json_strict.scalar_to_form_text(v) else {
+                            fail RouteError.NonScalarFormField(k.clone())
+                        }
+                        f_pairs.push((k.clone(), txt))
+                    }
+                    sort_pairs(mut f_pairs)
+                    let encoded: str = bspent.core.redact.encode_form_pairs(f_pairs.view_of())
+                    wire_body_text = .Some(encoded.clone())
+                    let eb: [u8] = encoded
+                    for i in 0u64..eb.len() { body_bytes.push(eb[i]) }
+                },
+                .NoBody => (),
+            }
+        },
+    }
+
+    ResolvedInternal {
+        resolved_path,
+        path_and_query,
+        canonical_params,
+        params_digest,
+        canonical_body,
+        wire_body_text,
+        body_bytes,
+        has_body,
+        body_entries,
+        template_values,
+    }
+}
+
+/// Validates a route's declared `example` JSON at config-parse time (C1 bounds + C2 template).
+pub fn validate_route_example_at_parse(route: bspent.config.target.RouteConfig, example_json: str) fails { RouteError } {
+    let resolved = resolve_route_params_internal(route, example_json)?
+    if route.kind is .Mutation {
+        if route.compiled_work_key_template is .Some(parts) {
+            let _ = render_work_key_template_parts(parts.view_of(), resolved.template_values.view_of())?
+        }
+    }
+}
+
+/// Projects an already-resolved `RouteConfig` enforcing C1 `body_bounds`, C2 `work_key_template`,
+/// C3 `sum_debit`, C4 `approval_trigger`, `params_digest`, and canonical `intent_digest`.
+pub fn project_request_for_route(
+    cfg: bspent.config.target.TargetConfig,
+    route: bspent.config.target.RouteConfig,
+    binding_fp: str,
+    work_key: Option<str>,
+    params_json: str,
 ) -> ProjectedRequest fails { RouteError } {
     match route.kind {
         .Mutation => {
@@ -242,184 +748,134 @@ pub fn project_request_for_route(
         },
     }
 
-    let obj: std.json.Value = try {
-        bspent.core.json_strict.parse_strict_object(params_json)?
-    } catch {
-        e => fail RouteError.InvalidJson("${e}"),
-    }
-
-    let std.json.Value.Object { keys, values } = obj else {
-        fail RouteError.InvalidJson("params must be a JSON object")
-    }
-
-    for i in 0..keys.len() {
-        let k: str = keys[i]
-        let known: bool = (find_path_param_type(route.path_params.view_of(), k) is .Some(_))
-            || (find_query_rule(route.query_params.view_of(), k) is .Some(_))
-            || str_list_contains(route.body_allowed.view_of(), k)
-        if !known {
-            fail RouteError.UnknownParameter(k.clone())
-        }
-    }
-
-    let resolved_path: str = route.path.clone()
-    for i in 0..route.path_params.len() {
-        let pk: str = route.path_params[i].0
-        let pty: bspent.config.target.ParamType = route.path_params[i].1
-        let .Some(v) = obj.get_view(pk) else {
-            fail RouteError.MissingParameter(pk.clone())
-        }
-        let validated: str = validate_path_param(pk, v.to_owned(), pty)?
-        resolved_path = resolved_path.replace("{${pk}}", validated)
-    }
-
-    for req_q in route.query_required {
-        if obj.get_view(req_q) is .None {
-            fail RouteError.MissingParameter(req_q.clone())
-        }
-    }
-
-    let q_pairs: Vec<(str, str)> = []
-    for i in 0..route.static_query.len() {
-        q_pairs.push((route.static_query[i].0.clone(), route.static_query[i].1.clone()))
-    }
-    for i in 0..route.query_params.len() {
-        let qk: str = route.query_params[i].0
-        if obj.get_view(qk) is .Some(v) {
-            let validated: str = validate_query_rule(qk, v.to_owned(), route.query_params[i].1.clone())?
-            q_pairs.push((qk.clone(), validated))
-        }
-    }
-    sort_pairs(mut q_pairs)
-    let path_and_query: str = if q_pairs.len() == 0 {
-        resolved_path.clone()
+    let resolved = resolve_route_params_internal(route, params_json)?
+    let wk_val: WorkKeyValidation = if route.kind is .Mutation {
+        validate_work_key_against_route(route, work_key, resolved.template_values.view_of())?
     } else {
-        let qs: str = bspent.core.redact.encode_form_pairs(q_pairs.view_of())
-        "${resolved_path}?${qs}"
+        .NotConfigured
     }
-
-    for req_k in route.body_required {
-        if obj.get_view(req_k) is .None {
-            fail RouteError.MissingParameter(req_k.clone())
-        }
-    }
-
+    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_entries.view_of(), resolved.has_body)?
+    let approval_trigger = evaluate_approval_from_body(route, resolved.body_entries.view_of())?
     let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
-    let content_type: Option<str> = entity_plan.content_type()
-    let body_bytes: Vec<u8> = []
-    let canonical_body: str = ""
-
-    match entity_plan {
-        .NoBody => (),
-        .JsonEntity => {
-            let bkeys: Vec<str> = []
-            let bvals: Vec<std.json.Value> = []
-            for i in 0..keys.len() {
-                if str_list_contains(route.body_allowed.view_of(), keys[i]) {
-                    bkeys.push(keys[i].clone())
-                    bvals.push(values[i].clone())
-                }
-            }
-            canonical_body = bspent.core.json_strict.canonical_json_object(bkeys.view_of(), bvals.view_of())
-            let cb: [u8] = canonical_body
-            for i in 0..cb.len() { body_bytes.push(cb[i]) }
-        },
-        .FormUrlencodedEntity => {
-            let f_pairs: Vec<(str, str)> = []
-            for i in 0..keys.len() {
-                let k: str = keys[i]
-                if str_list_contains(route.body_allowed.view_of(), k) {
-                    if values[i].is_object() || values[i].is_array() {
-                        fail RouteError.NonScalarFormField(k.clone())
-                    }
-                    if bspent.core.json_strict.scalar_to_form_text(values[i]) is .Some(txt) {
-                        f_pairs.push((k.clone(), txt))
-                    }
-                }
-            }
-            sort_pairs(mut f_pairs)
-            canonical_body = bspent.core.redact.encode_form_pairs(f_pairs.view_of())
-            let cb: [u8] = canonical_body
-            for i in 0..cb.len() { body_bytes.push(cb[i]) }
-        },
-    }
-
-    let idem_hdr: Option<(str, str)> = if derive_idem {
-        match (route.idempotency_key_header, work_key) {
-            (.Some(hname), .Some(wk)) => .Some((hname.clone(), derive_idempotency_key(origin, route.name, wk, revision))),
-            _ => .None,
-        }
-    } else {
-        .None
-    }
-
-    let intent_digest: str = bspent.core.json_strict.sha256_hex_str(
-        "${route.name}\n${route.method}\n${path_and_query}\n${canonical_body}"
-    )
+    let intent_digest: str = compute_intent_digest(IntentDigestInput {
+        binding_fp: binding_fp.clone(),
+        route: route.name.clone(),
+        method: route.method.clone(),
+        resolved_path: resolved.path_and_query.clone(),
+        target_headers: cfg.headers.clone(),
+        body_encoding: route.body_encoding,
+        canonical_body: resolved.canonical_body.clone(),
+    })
 
     ProjectedRequest {
         route_name: route.name.clone(),
         kind: route.kind,
         method: route.method.clone(),
-        resolved_path,
-        path_and_query,
-        content_type,
-        body_bytes,
-        canonical_body,
-        idempotency_header: idem_hdr,
+        resolved_path: resolved.resolved_path,
+        path_and_query: resolved.path_and_query,
+        content_type: entity_plan.content_type(),
+        body_bytes: move resolved.body_bytes,
+        canonical_body: resolved.canonical_body,
+        wire_body_text: resolved.wire_body_text,
+        canonical_params: resolved.canonical_params,
+        params_digest: resolved.params_digest,
         intent_digest,
+        sum_debit,
+        work_key_validation: wk_val,
+        approval_trigger,
+        idempotency_header: .None,
     }
 }
 
-/// Offline request projection (`preview` & tests): looks up `route_name` and computes full
-/// projection including `Idempotency-Key` for `revision`.
+/// Offline request projection: looks up `route_name` and runs full C1-C4 projection.
 pub fn project_request(
     cfg: bspent.config.target.TargetConfig,
     route_name: str,
+    binding_fp: str,
     work_key: Option<str>,
-    revision: u32,
     params_json: str,
 ) -> ProjectedRequest fails { RouteError } {
     let .Some(route) = cfg.find_route(route_name) else {
         fail RouteError.UnknownRoute(route_name.clone())
     }
-    project_request_for_route(cfg.origin.raw, route, work_key, revision, params_json, true)?
+    project_request_for_route(cfg, route, binding_fp, work_key, params_json)?
+}
+
+/// Builds a canonical `RequestProjection` (used for C4 frozen approval snapshots).
+pub fn build_request_projection(
+    cfg: bspent.config.target.TargetConfig,
+    route: bspent.config.target.RouteConfig,
+    proj: ProjectedRequest,
+    idempotency_key: Option<str>,
+) -> RequestProjection {
+    let hdrs: Vec<(str, str)> = Vec.with_capacity(cfg.headers.len() + 1u64)
+    for i in 0u64..cfg.headers.len() {
+        hdrs.push((ascii_lower(cfg.headers[i].0), cfg.headers[i].1.clone()))
+    }
+    if route.kind is .Mutation {
+        if proj.content_type is .Some(ct) {
+            hdrs.push(("content-type", ct.clone()))
+        }
+    }
+    sort_pairs(mut hdrs)
+    RequestProjection {
+        method: proj.method.clone(),
+        origin: cfg.origin.raw.clone(),
+        resolved_path: proj.path_and_query.clone(),
+        headers: hdrs,
+        body_encoding: route.body_encoding,
+        wire_body: proj.wire_body_text.clone(),
+        idempotency_key: idempotency_key.clone(),
+    }
 }
 
 /// Offline dry-run preview projection (`preview <route>`): zero credentials, SQLite, or network.
-pub fn project_preview(
+pub fn project_preview_with_work_key(
     cfg: bspent.config.target.TargetConfig,
     route_name: str,
     params_json: str,
+    work_key_opt: Option<str>,
 ) -> PreviewProjection fails { RouteError } {
     let .Some(route) = cfg.find_route(route_name) else {
         fail RouteError.UnknownRoute(route_name.clone())
     }
-    let dummy_wk: Option<str> = match route.kind {
-        .Mutation => .Some("preview-key"),
-        .Read => .None,
+    if route.kind is .Read {
+        if work_key_opt is .Some(_) {
+            fail .WorkKeyForbiddenOnRead
+        }
+    } else if work_key_opt is .Some(wk) {
+        validate_work_key(wk)?
     }
-    let proj: ProjectedRequest = project_request(cfg, route_name, dummy_wk, 0u32, params_json)?
-    let url: str = "${cfg.effective_base_url()}${proj.path_and_query}"
+    let resolved = resolve_route_params_internal(route, params_json)?
+    let wk_val: WorkKeyValidation = if route.kind is .Mutation {
+        validate_work_key_against_route(route, work_key_opt, resolved.template_values.view_of())?
+    } else {
+        .NotConfigured
+    }
+    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_entries.view_of(), resolved.has_body)?
+    let approval_trigger = evaluate_approval_from_body(route, resolved.body_entries.view_of())?
+    let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
+
+    let url: str = "${cfg.effective_base_url()}${resolved.path_and_query}"
     let headers: Vec<(str, str)> = []
-    for i in 0..cfg.headers.len() {
+    for i in 0u64..cfg.headers.len() {
         headers.push((cfg.headers[i].0.clone(), cfg.headers[i].1.clone()))
     }
-    let has_cred: bool = !(cfg.auth.source is .None)
+    let has_cred: bool = cfg.auth.has_credential_source()
     if has_cred {
         match cfg.auth.scheme {
             .Header => headers.push((cfg.auth.header_name.clone(), "${cfg.auth.header_prefix}<redacted>")),
             .Basic => headers.push(("Authorization", "Basic <redacted>")),
             .QueryParam => {
                 if cfg.auth.query_param_name is .Some(qn) {
-                    let sep: str = if proj.path_and_query.contains("?") { "&" } else { "?" }
+                    let sep: str = if resolved.path_and_query.contains("?") { "&" } else { "?" }
                     url = "${url}${sep}${qn}=<redacted>"
                 }
             },
         }
     }
     if route.kind is .Mutation {
-        if proj.content_type is .Some(ct) {
+        if entity_plan.content_type() is .Some(ct) {
             headers.push(("Content-Type", ct))
         }
     }
@@ -429,20 +885,32 @@ pub fn project_preview(
     if route.lookup is .Some(lk) {
         headers.push((lk.correlation_header, "<attempt-ref-at-dispatch>"))
     }
-    let body_text: Option<str> = match route.body_encoding {
-        .None => .None,
-        .Json | .FormUrlencoded => .Some(proj.canonical_body),
-    }
     let tp = cfg.credential_transport_projection()
+    let (app_req, app_th): (bool, Option<bspent.config.target.FieldThreshold>) = match approval_trigger {
+        .None => (false, .None),
+        .Some((_, th)) => (true, th),
+    }
     PreviewProjection {
         route_name: route.name.clone(),
-        method: proj.method,
+        method: route.method.clone(),
         url,
         headers,
         body_encoding: route.body_encoding,
-        body_text,
+        body_text: resolved.wire_body_text,
         credential_transport_note: tp.credential_transport_note,
+        work_key_validation: wk_val,
+        sum_debit,
+        approval_required: app_req,
+        approval_threshold: app_th,
     }
+}
+
+pub fn project_preview(
+    cfg: bspent.config.target.TargetConfig,
+    route_name: str,
+    params_json: str,
+) -> PreviewProjection fails { RouteError } {
+    project_preview_with_work_key(cfg, route_name, params_json, .None)?
 }
 
 /// Resolves a route's frozen positive-lookup path and query against `attempt_ref`.
@@ -451,10 +919,10 @@ pub fn resolve_lookup_target(
     attempt_ref: str,
 ) -> str fails { RouteError } {
     let bs: [u8] = attempt_ref
-    if bs.len() == 0 {
+    if bs.len() == 0u64 {
         fail RouteError.InvalidParameter { key: "attempt_ref", why: "empty attempt_ref" }
     }
-    for i in 0..bs.len() {
+    for i in 0u64..bs.len() {
         let b: u8 = bs[i]
         let ok: bool = (b >= 'A' && b <= 'Z')
             || (b >= 'a' && b <= 'z')
@@ -465,11 +933,11 @@ pub fn resolve_lookup_target(
         }
     }
     let target: str = lookup.path.replace("{attempt_ref}", attempt_ref)
-    if lookup.query.len() == 0 {
+    if lookup.query.len() == 0u64 {
         return target
     }
     let q_pairs: Vec<(str, str)> = []
-    for i in 0..lookup.query.len() {
+    for i in 0u64..lookup.query.len() {
         let k: str = lookup.query[i].0.clone()
         let raw_v: str = lookup.query[i].1
         let v: str = if raw_v == "{attempt_ref}" {
@@ -482,13 +950,12 @@ pub fn resolve_lookup_target(
         q_pairs.push((k, v))
     }
     sort_pairs(mut q_pairs)
-    let qs: str = bspent.core.redact.encode_form_pairs(q_pairs.view_of())
+    let qs: str = bspent.core.redact.encode_query_pairs(q_pairs.view_of())
     "${target}?${qs}"
 }
 
 /// Validates a strictly blind positive-only lookup HTTP response: requires HTTP 200 strict JSON,
 /// exact `match_attempt_ref_pointer` match, non-null `acceptance_id_pointer`, and optional receipt.
-/// Any mismatch, 404, null, duplicate key, or malformed JSON fails (inconclusive — never proves non-execution).
 pub fn validate_lookup_response(
     lookup: bspent.config.target.PositiveLookupConfig,
     expected_attempt_ref: str,
@@ -536,11 +1003,11 @@ pub fn validate_lookup_response(
         std.json.Value.Number { .. } => bspent.core.json_strict.canonical_json(acc_val),
         _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() },
     }
-    if acc_raw.len() == 0 || acc_raw.len() > 512 || acc_raw.starts_with("operator-attestation:") {
+    if acc_raw.len() == 0u64 || acc_raw.len() > 512u64 || acc_raw.starts_with("operator-attestation:") {
         fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
     }
     let acc_bytes: [u8] = acc_raw
-    for i in 0..acc_bytes.len() {
+    for i in 0u64..acc_bytes.len() {
         let b: u8 = acc_bytes[i]
         if b < 0x20u8 || b == 0x7fu8 {
             fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
@@ -574,8 +1041,7 @@ pub fn validate_lookup_response(
     }
 }
 
-/// Single-pass strict response validation returning `(parsed_doc_opt, receipt_val_opt)` so reads
-/// enforce `route.receipt_pointer` identically to mutations without parsing JSON twice.
+/// Single-pass strict response validation returning `(parsed_doc_opt, receipt_val_opt)`.
 pub fn validate_read_response(
     route: bspent.config.target.RouteConfig,
     status: u16,
@@ -591,7 +1057,7 @@ pub fn validate_read_response(
     }
     match route.response {
         .Empty => {
-            if body.len() != 0 {
+            if body.len() != 0u64 {
                 fail .UnexpectedNonEmptyBody
             }
             (.None, .None)
@@ -603,7 +1069,7 @@ pub fn validate_read_response(
             let doc: std.json.Value = try { bspent.core.json_strict.parse_strict(txt)? } catch {
                 e => fail ResponseCheckError.InvalidJson("${e}"),
             }
-            for i in 0..route.assert_json.len() {
+            for i in 0u64..route.assert_json.len() {
                 let ptr: str = route.assert_json[i].pointer
                 let exp: str = route.assert_json[i].expected_canonical
                 let got_opt: Option<std.json.Value> = try {
@@ -657,9 +1123,6 @@ pub fn validate_response(
 
 pub const HISTORICAL_CONTRACT_VERSION: u32 = 1u32
 
-/// Decoded persisted historical lookup contract stored in `attempts.route_snapshot_json`.
-/// Ensures reconciliation and lookup budget calculations honor the contract active at admission
-/// rather than silently substituting later `target.toml` edits.
 @derive(Eq, Show)
 pub enum HistoricalLookupContract {
     Configured(bspent.config.target.PositiveLookupConfig),
@@ -687,8 +1150,8 @@ pub fn encode_historical_route_contract_parts(
             out.push_str("{\"path\":")
             push_json_escaped(mut out, lk.path)
             out.push_str(",\"query\":[")
-            for i in 0..lk.query.len() {
-                if i > 0 { out.push_byte(',') }
+            for i in 0u64..lk.query.len() {
+                if i > 0u64 { out.push_byte(',') }
                 out.push_byte('[')
                 push_json_escaped(mut out, lk.query[i].0)
                 out.push_byte(',')
@@ -716,7 +1179,7 @@ pub fn encode_historical_route_contract_parts(
 }
 
 pub fn encode_historical_route_contract(route: bspent.config.target.RouteConfig) -> str {
-    if route.historical_contract_json.len() > 0 {
+    if route.historical_contract_json.len() > 0u64 {
         return route.historical_contract_json.clone()
     }
     encode_historical_route_contract_parts(route.name, route.lookup)
@@ -768,7 +1231,6 @@ priv fn obj_req_u32(obj: std.json.Value, key: str) -> Result<u32, str> {
 }
 
 /// Strictly decodes and validates a persisted historical lookup contract from `route_snapshot_json`.
-/// Legacy `"{}"` placeholders return `.LegacyUnavailable` (never substituting live config!).
 pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
     let trimmed: str = raw.trim()
     if trimmed == "{}" {
@@ -799,25 +1261,24 @@ pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
     let corr: str = match obj_req_str(lk_val, "correlation_header") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
     let match_ptr: str = match obj_req_str(lk_val, "match_attempt_ref_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
     let acc_ptr: str = match obj_req_str(lk_val, "acceptance_id_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
-    let rec_ptr: Option<str> = match obj_opt_str(lk_val, "receipt_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let rec_ptr: Option<str> = match obj_opt_str(lk_val, "receipt_pointer") { .Ok(o) => o, .Err(e) => return .Malformed(e) }
     let max_lookups: u32 = match obj_req_u32(lk_val, "max_lookups") { .Ok(n) => n, .Err(e) => return .Malformed(e) }
     let query: Vec<(str, str)> = []
     if lk_val.get_view("query") is .Some(qv) {
-        match qv.to_owned() {
-            std.json.Value.List { items } => {
-                for i in 0..items.len() {
-                    match items[i] {
-                        std.json.Value.List { items: pair } if pair.len() == 2u64 => {
-                            match (pair[0], pair[1]) {
-                                (std.json.Value.Str { value: k }, std.json.Value.Str { value: v }) => query.push((k.clone(), v.clone())),
-                                _ => return .Malformed("query entry must be [string, string]"),
-                            }
-                        },
-                        _ => return .Malformed("query entry must be 2-element array"),
-                    }
-                }
-            },
-            _ => return .Malformed("query must be an array"),
+        let std.json.Value.List { items } = qv.to_owned() else {
+            return .Malformed("lookup.query must be an array")
+        }
+        for i in 0u64..items.len() {
+            let std.json.Value.List { items: pair } = items[i] else {
+                return .Malformed("lookup.query item must be [k, v]")
+            }
+            if pair.len() != 2u64 {
+                return .Malformed("lookup.query item must have 2 elements")
+            }
+            let (std.json.Value.Str { value: k }, std.json.Value.Str { value: v }) = (pair[0u64].clone(), pair[1u64].clone()) else {
+                return .Malformed("lookup.query item elements must be strings")
+            }
+            query.push((k, v))
         }
     }
     let lk = bspent.config.target.PositiveLookupConfig {
@@ -829,8 +1290,8 @@ pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
         receipt_pointer: rec_ptr,
         max_lookups,
     }
-    if (try bspent.config.target.validate_positive_lookup_config("historical.lookup", lk)) is .Err(ce) {
-        return .Malformed("${ce}")
+    if (try bspent.config.target.validate_positive_lookup_config("historical.lookup", lk)) is .Err(e) {
+        return .Malformed("${e}")
     }
     .Configured(lk)
 }

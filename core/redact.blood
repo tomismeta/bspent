@@ -57,8 +57,8 @@ priv fn ascii_upper_hex(b: u8) -> u8 {
     if b >= 'a' && b <= 'f' { b - 32u8 } else { b }
 }
 
-/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` (RFC 3986 percent-encoded).
-pub fn encode_form_pairs(pairs: [(str, str)]) -> str {
+/// Encodes `(key, value)` pairs as URL query string (RFC 3986 unreserved `-._~`, space = `%20`).
+pub fn encode_query_pairs(pairs: [(str, str)]) -> str {
     let out: str = ""
     for i in 0..pairs.len() {
         if i > 0 { out.push("&") }
@@ -67,6 +67,20 @@ pub fn encode_form_pairs(pairs: [(str, str)]) -> str {
         std.enc.push_percent_bytes(mut out, kb, .Component)
         out.push("=")
         std.enc.push_percent_bytes(mut out, vb, .Component)
+    }
+    out
+}
+
+/// Encodes `(key, value)` pairs as `application/x-www-form-urlencoded` (space = `+`, `*-._` unescaped).
+pub fn encode_form_pairs(pairs: [(str, str)]) -> str {
+    let out: str = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        let kb: [u8] = pairs[i].0
+        let vb: [u8] = pairs[i].1
+        std.enc.push_percent_bytes(mut out, kb, .Form)
+        out.push("=")
+        std.enc.push_percent_bytes(mut out, vb, .Form)
     }
     out
 }
@@ -254,12 +268,11 @@ pub fn reject_secret_echo(
 pub fn canonical_acceptance_id_fp(raw: str) -> u64 {
     let trimmed: str = raw.trim()
     let tb: [u8] = trimmed
-    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
-    h.update(tb)
-    let digest: [u8; 32] = h.finish()
-    let acc: u64 = 0
-    for i in 0..8 {
-        acc = (acc << 8) | digest[i].to_u64()
-    }
-    acc
+    bspent.core.json_strict.fingerprint_u64_domain("wf.accept.v1", tb)
+}
+
+pub fn canonical_nonexec_id_fp(raw: str) -> u64 {
+    let trimmed: str = raw.trim()
+    let tb: [u8] = trimmed
+    bspent.core.json_strict.fingerprint_u64_domain("wf.nonexec.v1", tb)
 }

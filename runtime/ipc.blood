@@ -10,8 +10,10 @@ pub const MAX_PROTOCOL_FRAME_BYTES: u64 = MAX_IPC_REQUEST_BYTES
 pub const MAX_IPC_REPLY_BYTES: u64 = 1536 * 1024
 pub const REQUEST_FRAME_TIMEOUT_MS: u64 = 5_000
 pub const PREFACE_BYTES: u64 = 10
-pub const PREFACE_MAGIC: [u8; 4] = b"WFV2"
-pub const REQUEST_MAGIC: [u8; 4] = b"WFQ2"
+priv const PROTOCOL_MAGIC: [u8; 4] = b"WFNT"
+priv const PROTOCOL_VERSION: u8 = 3u8
+pub const REQUEST_MAGIC: [u8; 4] = b"WFRQ"
+pub const REPLY_MAGIC: [u8; 4] = b"WFRP"
 pub const UNCERTAIN_DIRECTIVE: str = "Execution may have occurred. Do not resend the write, change keys, or switch routes/providers."
 
 @derive(Eq, Show, Copy)
@@ -55,16 +57,17 @@ pub enum FrameError {
     Closed,
     InvalidLength { length: u64, limit: u64 },
     ProtocolMismatch,
+    UnsupportedProtocolVersion { found: u8, expected: u8 },
     Io(str),
 }
 
 pub fn encode_server_preface(code: AdmissionCode, max_request_bytes: u32) -> [u8; 10] {
     let out: [u8; 10] = [0u8; 10]
-    out[0] = PREFACE_MAGIC[0]
-    out[1] = PREFACE_MAGIC[1]
-    out[2] = PREFACE_MAGIC[2]
-    out[3] = PREFACE_MAGIC[3]
-    out[4] = bspent.runtime.version.PROTOCOL_SCHEMA_VERSION.to_u8()
+    out[0] = PROTOCOL_MAGIC[0]
+    out[1] = PROTOCOL_MAGIC[1]
+    out[2] = PROTOCOL_MAGIC[2]
+    out[3] = PROTOCOL_MAGIC[3]
+    out[4] = PROTOCOL_VERSION
     out[5] = code.to_byte()
     let lim: u32 = if code is .Ready { max_request_bytes } else { 0u32 }
     out[6] = ((lim >> 24) & 0xFFu32).to_u8()
@@ -75,13 +78,15 @@ pub fn encode_server_preface(code: AdmissionCode, max_request_bytes: u32) -> [u8
 }
 
 pub fn decode_server_preface(raw: [u8; 10]) -> ServerPreface fails { FrameError } {
-    if raw[0] != PREFACE_MAGIC[0]
-        || raw[1] != PREFACE_MAGIC[1]
-        || raw[2] != PREFACE_MAGIC[2]
-        || raw[3] != PREFACE_MAGIC[3]
-        || raw[4] != bspent.runtime.version.PROTOCOL_SCHEMA_VERSION.to_u8()
+    if raw[0] != PROTOCOL_MAGIC[0]
+        || raw[1] != PROTOCOL_MAGIC[1]
+        || raw[2] != PROTOCOL_MAGIC[2]
+        || raw[3] != PROTOCOL_MAGIC[3]
     {
         fail .ProtocolMismatch
+    }
+    if raw[4] != PROTOCOL_VERSION {
+        fail FrameError.UnsupportedProtocolVersion { found: raw[4], expected: PROTOCOL_VERSION }
     }
     let lim: u64 = (raw[6].to_u64() << 24)
         | (raw[7].to_u64() << 16)
@@ -112,6 +117,47 @@ pub fn decode_server_preface(raw: [u8; 10]) -> ServerPreface fails { FrameError 
     }
 }
 
+@derive(Eq, Hash, Show, Copy)
+pub enum AgentListScope {
+    Works,
+    UnresolvedWorks,
+}
+
+pub fn AgentListScope.as_str(s: AgentListScope) -> str {
+    match s {
+        .Works => "works",
+        .UnresolvedWorks => "unresolved_works",
+    }
+}
+
+pub fn AgentListScope.parse(s: str) -> Option<AgentListScope> {
+    if s == "works" { return .Some(.Works) }
+    if s == "unresolved_works" { return .Some(.UnresolvedWorks) }
+    .None
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum AdminListScope {
+    Works,
+    UnresolvedWorks,
+    PendingApprovals,
+}
+
+pub fn AdminListScope.as_str(s: AdminListScope) -> str {
+    match s {
+        .Works => "works",
+        .UnresolvedWorks => "unresolved_works",
+        .PendingApprovals => "pending_approvals",
+    }
+}
+
+pub fn AdminListScope.parse(s: str) -> Option<AdminListScope> {
+    if s == "works" { return .Some(.Works) }
+    if s == "unresolved_works" { return .Some(.UnresolvedWorks) }
+    if s == "pending_approvals" { return .Some(.PendingApprovals) }
+    .None
+}
+
 @derive(Eq, Show)
 pub enum AgentRequest {
     Capabilities,
@@ -121,28 +167,39 @@ pub enum AgentRequest {
         params_json: str,
         wait_secs: u64,
     },
-    Inspect {
+    InspectWork {
         work_key: str,
     },
     List {
         route: Option<str>,
         since_unix: Option<i64>,
         limit: Option<u64>,
-        unresolved: bool,
+        scope: AgentListScope,
     },
 }
 
 @derive(Eq, Show)
 pub enum AdminRequest {
     Health,
-    Inspect {
+    InspectWork {
         work_key: str,
+    },
+    InspectApproval {
+        approval_ref: str,
     },
     List {
         route: Option<str>,
         since_unix: Option<i64>,
         limit: Option<u64>,
-        unresolved: bool,
+        scope: AdminListScope,
+    },
+    Approve {
+        approval_ref: str,
+        confirm: bool,
+    },
+    Deny {
+        approval_ref: str,
+        reason: str,
     },
     Pause {
         reason: Option<str>,
@@ -226,14 +283,19 @@ pub fn IpcResponse.replayed_ok(status: str, data_json: str) -> IpcResponse {
     }
 }
 
-pub fn IpcResponse.local_error(status: str, error: str) -> IpcResponse {
+pub fn IpcResponse.local_error_with_data(status: str, error: str, data_json: Option<str>) -> IpcResponse {
     IpcResponse {
         exit_code: 1u8,
         ok: false,
         status: status.clone(),
         next: .FixInput,
         error: .Some(error.clone()),
+        data_json: data_json.clone(),
     }
+}
+
+pub fn IpcResponse.local_error(status: str, error: str) -> IpcResponse {
+    IpcResponse.local_error_with_data(status, error, .None)
 }
 
 pub fn IpcResponse.deferred(
@@ -274,10 +336,12 @@ pub fn IpcResponse.refused(status: str, error: str, data_json: Option<str>) -> I
         || status == "frame_too_large"
         || status == "response_too_large"
         || status == "not_found"
+        || status == "approval_not_found"
         || status == "work_binding_conflict"
+        || status == "work_intent_mismatch"
     {
         .FixInput
-    } else if status == "live_sender_active" || status == "reconciliation_in_progress" {
+    } else if status == "live_sender_active" || status == "reconciliation_in_progress" || status == "approval_consumed" {
         .Inspect
     } else {
         .OperatorRequired
@@ -411,12 +475,11 @@ pub fn encode_agent_request(req: AgentRequest) -> str {
         .Call { route, work_key, params_json, wait_secs } => {
             "{\"op\":\"call\",\"route\":${json_str(route)},\"work_key\":${json_opt_str(work_key)},\"params_json\":${json_str(params_json)},\"wait_secs\":${wait_secs}}"
         },
-        .Inspect { work_key } => "{\"op\":\"inspect\",\"work_key\":${json_str(work_key)}}",
-        .List { route, since_unix, limit, unresolved } => {
+        .InspectWork { work_key } => "{\"op\":\"inspect_work\",\"work_key\":${json_str(work_key)}}",
+        .List { route, since_unix, limit, scope } => {
             let su: str = match since_unix { .Some(v) => "${v}", .None => "null" }
             let lm: str = match limit { .Some(v) => "${v}", .None => "null" }
-            let ur: str = if unresolved { "true" } else { "false" }
-            "{\"op\":\"list\",\"route\":${json_opt_str(route)},\"since_unix\":${su},\"limit\":${lm},\"unresolved\":${ur}}"
+            "{\"op\":\"list\",\"route\":${json_opt_str(route)},\"since_unix\":${su},\"limit\":${lm},\"scope\":${json_str(scope.as_str())}}"
         },
     }
 }
@@ -424,12 +487,19 @@ pub fn encode_agent_request(req: AgentRequest) -> str {
 pub fn encode_admin_request(req: AdminRequest) -> str {
     match req {
         .Health => "{\"op\":\"health\"}",
-        .Inspect { work_key } => "{\"op\":\"inspect\",\"work_key\":${json_str(work_key)}}",
-        .List { route, since_unix, limit, unresolved } => {
+        .InspectWork { work_key } => "{\"op\":\"inspect_work\",\"work_key\":${json_str(work_key)}}",
+        .InspectApproval { approval_ref } => "{\"op\":\"inspect_approval\",\"approval_ref\":${json_str(approval_ref)}}",
+        .List { route, since_unix, limit, scope } => {
             let su: str = match since_unix { .Some(v) => "${v}", .None => "null" }
             let lm: str = match limit { .Some(v) => "${v}", .None => "null" }
-            let ur: str = if unresolved { "true" } else { "false" }
-            "{\"op\":\"list\",\"route\":${json_opt_str(route)},\"since_unix\":${su},\"limit\":${lm},\"unresolved\":${ur}}"
+            "{\"op\":\"list\",\"route\":${json_opt_str(route)},\"since_unix\":${su},\"limit\":${lm},\"scope\":${json_str(scope.as_str())}}"
+        },
+        .Approve { approval_ref, confirm } => {
+            let cf: str = if confirm { "true" } else { "false" }
+            "{\"op\":\"approve\",\"approval_ref\":${json_str(approval_ref)},\"confirm\":${cf}}"
+        },
+        .Deny { approval_ref, reason } => {
+            "{\"op\":\"deny\",\"approval_ref\":${json_str(approval_ref)},\"reason\":${json_str(reason)}}"
         },
         .Pause { reason } => "{\"op\":\"pause\",\"reason\":${json_opt_str(reason)}}",
         .Resume => "{\"op\":\"resume\"}",
@@ -575,7 +645,7 @@ pub fn decode_agent_request(raw: [u8]) -> Result<AgentRequest, str> {
     let f_wait_secs: Option<u64> = .None
     let f_since_unix: Option<i64> = .None
     let f_limit: Option<u64> = .None
-    let f_unresolved: bool = false
+    let f_scope: Option<str> = .None
 
     loop {
         let key_opt = match try p.next_field_key_bytes(mut key_buf) {
@@ -608,9 +678,9 @@ pub fn decode_agent_request(raw: [u8]) -> Result<AgentRequest, str> {
         } else if key == b"limit" {
             mark_field_bit(mut seen, 1u32 << 6u32, "limit")?
             f_limit = pull_read_opt_u64(mut p, "limit")?
-        } else if key == b"unresolved" {
-            mark_field_bit(mut seen, 1u32 << 7u32, "unresolved")?
-            f_unresolved = pull_read_bool(mut p, "unresolved")?
+        } else if key == b"scope" {
+            mark_field_bit(mut seen, 1u32 << 7u32, "scope")?
+            f_scope = .Some(pull_read_str(mut p, "scope")?)
         } else {
             let k_s: str = try { std.text.from_utf8_slice(key)? } catch { std.Malformed { .. } => "<non-utf8>" }
             return .Err("unknown IPC field '${k_s}'")
@@ -648,25 +718,29 @@ pub fn decode_agent_request(raw: [u8]) -> Result<AgentRequest, str> {
             wait_secs,
         })
     }
-    if op == "inspect" {
+    if op == "inspect_work" {
         let allowed: u32 = (1u32 << 0u32) | (1u32 << 2u32)
         if (seen | allowed) != allowed {
-            return .Err("unknown IPC field for 'inspect'")
+            return .Err("unknown IPC field for 'inspect_work'")
         }
         if f_work_key_null { return .Err("field 'work_key' must be string") }
         let .Some(work_key) = f_work_key else { return .Err("missing field 'work_key'") }
-        return .Ok(.Inspect { work_key })
+        return .Ok(.InspectWork { work_key })
     }
     if op == "list" {
         let allowed: u32 = (1u32 << 0u32) | (1u32 << 1u32) | (1u32 << 5u32) | (1u32 << 6u32) | (1u32 << 7u32)
         if (seen | allowed) != allowed {
             return .Err("unknown IPC field for 'list'")
         }
+        let .Some(scope_s) = f_scope else { return .Err("missing field 'scope'") }
+        let .Some(scope) = AgentListScope.parse(scope_s) else {
+            return .Err("invalid agent list scope '${scope_s}'")
+        }
         return .Ok(.List {
             route: f_route,
             since_unix: f_since_unix,
             limit: f_limit,
-            unresolved: f_unresolved,
+            scope,
         })
     }
     .Err("unknown agent op '${op}'")
@@ -674,7 +748,7 @@ pub fn decode_agent_request(raw: [u8]) -> Result<AgentRequest, str> {
 
 /// Bounded single-pass zero-DOM IPC request decoder for `admin.sock`:
 /// rejects unknown keys, duplicate keys (including escaped keys), nested values, wrong types,
-/// and trailing bytes in strictly O(N) time with at most 12 flat object fields.
+/// and trailing bytes in strictly O(N) time with at most 13 flat object fields.
 pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
     if (try std.text.from_utf8_slice(raw)) is .Err(_) {
         return .Err("IPC request is not valid UTF-8")
@@ -690,7 +764,7 @@ pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
     let f_route: Option<str> = .None
     let f_since_unix: Option<i64> = .None
     let f_limit: Option<u64> = .None
-    let f_unresolved: bool = false
+    let f_scope: Option<str> = .None
     let f_reason: Option<str> = .None
     let f_reason_null: bool = false
     let f_attempt_ref: Option<str> = .None
@@ -698,6 +772,7 @@ pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
     let f_confirm: Option<bool> = .None
     let f_params_json: Option<str> = .None
     let f_wait_secs: Option<u64> = .None
+    let f_approval_ref: Option<str> = .None
 
     loop {
         let key_opt = match try p.next_field_key_bytes(mut key_buf) {
@@ -721,9 +796,9 @@ pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
         } else if key == b"limit" {
             mark_field_bit(mut seen, 1u32 << 4u32, "limit")?
             f_limit = pull_read_opt_u64(mut p, "limit")?
-        } else if key == b"unresolved" {
-            mark_field_bit(mut seen, 1u32 << 5u32, "unresolved")?
-            f_unresolved = pull_read_bool(mut p, "unresolved")?
+        } else if key == b"scope" {
+            mark_field_bit(mut seen, 1u32 << 5u32, "scope")?
+            f_scope = .Some(pull_read_str(mut p, "scope")?)
         } else if key == b"reason" {
             mark_field_bit(mut seen, 1u32 << 6u32, "reason")?
             let (v, is_n) = pull_read_opt_str(mut p, "reason")?
@@ -745,6 +820,9 @@ pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
         } else if key == b"wait_secs" {
             mark_field_bit(mut seen, 1u32 << 11u32, "wait_secs")?
             f_wait_secs = .Some(pull_read_u64(mut p, "wait_secs")?)
+        } else if key == b"approval_ref" {
+            mark_field_bit(mut seen, 1u32 << 12u32, "approval_ref")?
+            f_approval_ref = .Some(pull_read_str(mut p, "approval_ref")?)
         } else {
             let k_s: str = try { std.text.from_utf8_slice(key)? } catch { std.Malformed { .. } => "<non-utf8>" }
             return .Err("unknown IPC field '${k_s}'")
@@ -761,21 +839,46 @@ pub fn decode_admin_request(raw: [u8]) -> Result<AdminRequest, str> {
         if (seen | allowed) != allowed { return .Err("unknown IPC field for 'health'") }
         return .Ok(.Health)
     }
-    if op == "inspect" {
+    if op == "inspect_work" {
         let allowed: u32 = (1u32 << 0u32) | (1u32 << 1u32)
-        if (seen | allowed) != allowed { return .Err("unknown IPC field for 'inspect'") }
+        if (seen | allowed) != allowed { return .Err("unknown IPC field for 'inspect_work'") }
         let .Some(work_key) = f_work_key else { return .Err("missing field 'work_key'") }
-        return .Ok(.Inspect { work_key })
+        return .Ok(.InspectWork { work_key })
+    }
+    if op == "inspect_approval" {
+        let allowed: u32 = (1u32 << 0u32) | (1u32 << 12u32)
+        if (seen | allowed) != allowed { return .Err("unknown IPC field for 'inspect_approval'") }
+        let .Some(approval_ref) = f_approval_ref else { return .Err("missing field 'approval_ref'") }
+        return .Ok(.InspectApproval { approval_ref })
     }
     if op == "list" {
         let allowed: u32 = (1u32 << 0u32) | (1u32 << 2u32) | (1u32 << 3u32) | (1u32 << 4u32) | (1u32 << 5u32)
         if (seen | allowed) != allowed { return .Err("unknown IPC field for 'list'") }
+        let .Some(scope_s) = f_scope else { return .Err("missing field 'scope'") }
+        let .Some(scope) = AdminListScope.parse(scope_s) else {
+            return .Err("invalid admin list scope '${scope_s}'")
+        }
         return .Ok(.List {
             route: f_route,
             since_unix: f_since_unix,
             limit: f_limit,
-            unresolved: f_unresolved,
+            scope,
         })
+    }
+    if op == "approve" {
+        let allowed: u32 = (1u32 << 0u32) | (1u32 << 12u32) | (1u32 << 9u32)
+        if (seen | allowed) != allowed { return .Err("unknown IPC field for 'approve'") }
+        let .Some(approval_ref) = f_approval_ref else { return .Err("missing field 'approval_ref'") }
+        let .Some(confirm) = f_confirm else { return .Err("missing field 'confirm'") }
+        return .Ok(.Approve { approval_ref, confirm })
+    }
+    if op == "deny" {
+        let allowed: u32 = (1u32 << 0u32) | (1u32 << 12u32) | (1u32 << 6u32)
+        if (seen | allowed) != allowed { return .Err("unknown IPC field for 'deny'") }
+        let .Some(approval_ref) = f_approval_ref else { return .Err("missing field 'approval_ref'") }
+        if f_reason_null { return .Err("field 'reason' must be string") }
+        let .Some(reason) = f_reason else { return .Err("missing field 'reason'") }
+        return .Ok(.Deny { approval_ref, reason })
     }
     if op == "pause" {
         let allowed: u32 = (1u32 << 0u32) | (1u32 << 6u32)
@@ -966,8 +1069,11 @@ pub fn read_reply_frame(
     max_bytes: u64,
     deadline_ms: u64,
 ) -> Vec<u8> needs { std.sys.Net, std.os.Libc, std.sys.Clock } fails { FrameError } {
-    let lb = read_exact_until(fd, 4, deadline_ms)?
-    let len: u64 = (lb[0].to_u64() << 24) | (lb[1].to_u64() << 16) | (lb[2].to_u64() << 8) | lb[3].to_u64()
+    let head = read_exact_until(fd, 8, deadline_ms)?
+    if head[0] != REPLY_MAGIC[0] || head[1] != REPLY_MAGIC[1] || head[2] != REPLY_MAGIC[2] || head[3] != REPLY_MAGIC[3] {
+        fail .ProtocolMismatch
+    }
+    let len: u64 = (head[4].to_u64() << 24) | (head[5].to_u64() << 16) | (head[6].to_u64() << 8) | head[7].to_u64()
     if len == 0 || len > max_bytes {
         fail FrameError.InvalidLength { length: len, limit: max_bytes }
     }
@@ -984,7 +1090,8 @@ pub fn write_reply_frame(
         fail FrameError.InvalidLength { length: payload.len(), limit: max_bytes }
     }
     let len: u32 = payload.len().to_u32()
-    let hdr: [u8; 4] = [
+    let hdr: [u8; 8] = [
+        REPLY_MAGIC[0], REPLY_MAGIC[1], REPLY_MAGIC[2], REPLY_MAGIC[3],
         ((len >> 24) & 0xFFu32).to_u8(),
         ((len >> 16) & 0xFFu32).to_u8(),
         ((len >> 8) & 0xFFu32).to_u8(),
@@ -997,23 +1104,47 @@ pub fn write_reply_frame(
 pub enum ClientCallError {
     DaemonUnavailable(str),
     PreSubmission(str),
+    Unauthorized(str),
     ProtocolError(str),
     AdminReplyLost(str),
     PostSubmissionUncertain(str),
 }
 
-/// Sends one IPC request over a Unix domain socket, verifying the server-first binary preface and
-/// classifying any loss strictly through `bspent.core.policy`.
+priv fn post_submit_reply_err(call_kind: bspent.core.policy.IpcCallKind, msg: str) -> ClientCallError {
+    match bspent.core.policy.classify_post_submit_loss(call_kind) {
+        .RetryableExit2 => ClientCallError.DaemonUnavailable(msg.clone()),
+        .UncertainExit4 => {
+            if call_kind is .AdminStateChange {
+                ClientCallError.AdminReplyLost(msg.clone())
+            } else {
+                ClientCallError.PostSubmissionUncertain(msg.clone())
+            }
+        },
+    }
+}
+
+/// Sends one IPC request over a Unix domain socket, verifying the daemon's kernel peer UID
+/// against socket ownership and the server-first binary preface, and classifying any post-submit
+/// loss or malformed reply strictly through `bspent.core.policy`.
 pub fn send_ipc_request_raw(
     socket_path: str,
     payload_json: str,
     read_timeout_secs: u64,
     call_kind: bspent.core.policy.IpcCallKind,
-) -> (u8, str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock } fails { ClientCallError } {
+) -> (u8, str) needs { std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, bspent.runtime.os.PosixHost } fails { ClientCallError } {
+    let sock_meta = try { bspent.runtime.os.lstat_meta(socket_path)? } catch {
+        e => fail ClientCallError.DaemonUnavailable("cannot stat ${socket_path}: ${e.msg}"),
+    }
     let fd: std.os.Fd = try { std.sys.Unix.connect(socket_path)? } catch {
         e => fail ClientCallError.DaemonUnavailable("cannot connect to ${socket_path}: ${e}"),
     }
     defer std.sys.Net.close_quiet(move fd)
+    let peer = try { std.sys.Unix.peer(fd)? } catch {
+        e => fail ClientCallError.PreSubmission("cannot verify daemon peer credentials on ${socket_path}: ${e}"),
+    }
+    if peer.uid() != sock_meta.uid {
+        fail ClientCallError.PreSubmission("daemon peer UID (${peer.uid()}) does not match socket owner UID (${sock_meta.uid}) on ${socket_path}")
+    }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(_) { () }
 
     let preface_dl: u64 = bspent.runtime.os.now_mono_ms() + REQUEST_FRAME_TIMEOUT_MS
@@ -1026,6 +1157,8 @@ pub fn send_ipc_request_raw(
         raw_pre[5], raw_pre[6], raw_pre[7], raw_pre[8], raw_pre[9],
     ]
     let preface = try { decode_server_preface(pre_arr)? } catch {
+        FrameError.UnsupportedProtocolVersion { found, expected } => fail ClientCallError.ProtocolError("unsupported protocol version: expected ${expected}, found ${found}"),
+        FrameError.ProtocolMismatch => fail ClientCallError.ProtocolError("invalid protocol magic"),
         _ => fail ClientCallError.ProtocolError("invalid IPC server preface"),
     }
     let max_req: u64 = match preface {
@@ -1035,7 +1168,7 @@ pub fn send_ipc_request_raw(
             match dec {
                 .ProceedToSubmit => MAX_IPC_REQUEST_BYTES,
                 .RetryableExit2 => fail ClientCallError.DaemonUnavailable("daemon rejected connection before submission (${code})"),
-                .RefusedExit3 => fail ClientCallError.PreSubmission("peer authorization refused (${code})"),
+                .RefusedExit3 => fail ClientCallError.Unauthorized("peer authorization refused (${code})"),
             }
         },
     }
@@ -1047,49 +1180,34 @@ pub fn send_ipc_request_raw(
     let send_dl: u64 = bspent.runtime.os.now_mono_ms() + REQUEST_FRAME_TIMEOUT_MS
     let write_res = try write_request_frame(fd, req_bytes, max_req, send_dl)
     if write_res is .Err(e) {
-        match bspent.core.policy.classify_post_submit_loss(call_kind) {
-            .RetryableExit2 => fail ClientCallError.DaemonUnavailable("request write failed: ${e}"),
-            .UncertainExit4 => {
-                if call_kind is .AdminStateChange {
-                    fail ClientCallError.AdminReplyLost("admin request write interrupted: ${e}")
-                }
-                fail ClientCallError.PostSubmissionUncertain("write submission interrupted: ${e}")
-            },
-        }
+        fail post_submit_reply_err(call_kind, "request write interrupted: ${e}")
     }
 
     let read_dl: u64 = bspent.runtime.os.now_mono_ms() + read_timeout_secs * 1_000
     let reply_raw = match try read_reply_frame(fd, MAX_IPC_REPLY_BYTES, read_dl) {
         .Ok(b) => b,
-        .Err(e) => match bspent.core.policy.classify_post_submit_loss(call_kind) {
-            .RetryableExit2 => fail ClientCallError.DaemonUnavailable("read reply lost: ${e}"),
-            .UncertainExit4 => {
-                if call_kind is .AdminStateChange {
-                    fail ClientCallError.AdminReplyLost("admin reply lost: ${e}")
-                }
-                fail ClientCallError.PostSubmissionUncertain("daemon reply lost after write submission: ${e}")
-            },
-        },
+        .Err(e) => fail post_submit_reply_err(call_kind, "daemon reply lost after submission: ${e}"),
     }
     let reply_str: str = match try std.text.from_utf8(reply_raw) {
         .Ok(s) => s,
-        .Err(_) => fail ClientCallError.ProtocolError("daemon reply is not valid UTF-8"),
+        .Err(_) => fail post_submit_reply_err(call_kind, "daemon reply after submission is not valid UTF-8"),
     }
-    let parsed_exit: u8 = match try bspent.core.json_strict.parse_strict_object(reply_str) {
+    let ipc_max_depth: u64 = bspent.core.json_strict.MAX_JSON_DEPTH + 8u64
+    let parsed_exit: u8 = match try bspent.core.json_strict.parse_strict_object_with_max_depth(reply_str, ipc_max_depth) {
         .Ok(doc) => match doc.get_view("exit_code") {
             .Some(ev) => {
                 let raw_code: u64 = try { std.num.parse_u64(ev.to_owned().encode())? } catch {
-                    std.Malformed { .. } => fail ClientCallError.ProtocolError("daemon reply has invalid exit_code"),
-                    std.Overflow {} => fail ClientCallError.ProtocolError("daemon reply exit_code overflow"),
+                    std.Malformed { .. } => fail post_submit_reply_err(call_kind, "daemon reply after submission has invalid exit_code"),
+                    std.Overflow {} => fail post_submit_reply_err(call_kind, "daemon reply after submission has overflowing exit_code"),
                 }
                 if raw_code > 4u64 {
-                    fail ClientCallError.ProtocolError("daemon reply exit_code ${raw_code} outside permitted domain 0..=4")
+                    fail post_submit_reply_err(call_kind, "daemon reply after submission has exit_code ${raw_code} outside 0..=4")
                 }
                 raw_code.to_u8()
             },
-            .None => fail ClientCallError.ProtocolError("daemon reply missing exit_code"),
+            .None => fail post_submit_reply_err(call_kind, "daemon reply after submission is missing exit_code"),
         },
-        .Err(_) => fail ClientCallError.ProtocolError("daemon reply is not valid JSON"),
+        .Err(_) => fail post_submit_reply_err(call_kind, "daemon reply after submission is not valid JSON"),
     }
     (parsed_exit, reply_str)
 }

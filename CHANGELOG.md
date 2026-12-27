@@ -2,6 +2,42 @@
 
 All notable changes to `bspent` are documented in this file.
 
+## [v0.0.3] - 2026-12-26
+
+Consumable HTTP write authority in pure native **Blood `0.0.23`**: optional per-route `body_bounds`, validation-only `work_key_template`, finite non-renewing `[allowance]`, and OS-authenticated two-UID operator `approval` — with clean-break storage, witness, and IPC v3 contracts, zero custom C, and zero `std.Unsafe`.
+
+### Action Required
+- **Clean-break machine contracts (zero silent migration):** `v0.0.3` uses SQLite `PRAGMA application_id = WFEX` (`1464222808`) + `PRAGMA user_version = 2` with structural `sqlite_schema` verification across 7 `STRICT` tables, `WF-WITNESS-2` external checkpoints, and IPC protocol v3 (`WFNT\x03`, `WFRQ`/`WFRP`). Existing `v0.0.2` databases, witnesses, and `schema = 1` configs fail closed without modifying durable state. Drain and reconcile existing `v0.0.2` authorities, remove any legacy `schema = 1` key from `target.toml`, and initialize fresh `v0.0.3` target directories via `bspent check && bspent init`.
+
+### For Agents
+- **Strict request bounds (`body_bounds`) and key templates (`work_key_template`):** Per-route `min_int`, `max_int`, `max_bytes`, and `enum` bounds enforce strict scalar validation (`body_bound_violation`, exit `1`). Optional validation-only `work_key_template` rules verify caller-supplied `--work-key` values match required request parameters (`work_key_mismatch`, exit `1`) while preserving replay-before-policy precedence (`Phase A`) for already-settled works.
+- **Finite, non-renewing `[allowance]`:** Optional `[allowance.admissions]` and homogeneous `[allowance.sum]` ceilings cap cumulative admitted requests and summed integer fields persisted in SQLite (`allowance`). Allowance debits at admission and never refunds or auto-renews; settled replays, reads, pending approvals, and denials consume zero allowance.
+- **Approval-aware `call`, `inspect`, and `preview`:** Calls triggering route `approval` freeze the credential-free request without sending HTTP bytes and return exit `2` (`approval_pending`, `next: "inspect"`). `bspent inspect <work_key>` returns a composite work + active approval view (never leaking private operator denial reasons on `agent.sock`). `bspent preview <route> [--work-key KEY]` reports template validation, approval requirement, and proposed allowance debit offline.
+
+### For Operators
+- **OS-authenticated two-UID operator approval (`approve`, `deny`, `inspect --approval-ref`, `list --pending-approvals`):** Routes declaring `[routes.<name>.approval]` (`ttl_secs` with optional strict `>` `above` threshold) require non-zero `target.operator_uid` and two-UID `0710` custody in `check`, `init`, and `run`. Operators review frozen credential-free requests via `bspent inspect --approval-ref <ref>` and dispatch verified requests directly from the daemon via `bspent approve <ref> --confirm [--wait SECS]` (or block via `bspent deny <ref> --reason TEXT`, permitted even while `paused`).
+- **Live allowance limit tuning & single-pass operational health:** Allowance ceilings live in `target.toml` (only cumulative usage and the pinned sum domain persist in SQLite); adjusting limits and restarting takes effect immediately with zero DB write and without invalidating pending approvals. `bspent health` computes continuity, allowance, and approval metrics in a single prepared SQLite pass and reports `admission_seq`, remaining `allowance`, `approvals` counts/bytes, and `clock_discontinuity`.
+- **Monotonic clock safety & drift invalidation:** Backward wall-clock steps exceeding `5` seconds latch `clock_discontinuity` and block admission/approval transitions; `bspent resume` atomically invalidates all retained `'pending'` approval rows (including derived-`expired` rows), clamps future-stamped `'denied'` rows, and resets the high-water clock. Policy, operator, binding, or credential drift invalidates pending approvals cleanly.
+- **Diagnostic approval event:** `bspent run` emits non-blocking `bspent event=approval_pending approval_ref=... route=... expires_at_unix=...` on stderr when a new approval is durably created (zero payload, `work_key`, or secret bytes).
+
+### Security & Verification
+- **Pure-Blood capability isolation:** Zero custom C, zero `std.Unsafe`, `caps: []` on `bspent.core` and `bspent.config`, unchanged 9-symbol POSIX syscall allowlist in `bspent.runtime`, and compile-time `linear struct PendingApproval -> ApprovedDispatch -> AuthorizedDispatch -> WriteTicket -> DispatchedLease` custody.
+- **Verified release gates:** 70 uncached Blood tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`), 10 exhaustive `pkg/verify` concurrency and persistence-phase BFS models with 35 exact-identity fail-first mutation gates, 8 bounded policy/clock/approval proofs, `@budget(max_heap_allocs: 0)` across 11 core evaluators, 160-point `SimHost` disk-crash chaos, 12-seed blind wire-only fault simulation, real-process `SIGKILL` crash qualification, seeded property fuzzing (`--seeds 0:250`), `--guard=underflow`, multi-threaded `--tsan`, `0` `blood lint` findings, and CI-validated `examples/stripe.toml` and `examples/github.toml`.
+
+### Install
+- Source (Blood `0.0.23`): `blood build bspent.cli.main --opt z --lto full -o ./bspent`
+- Prebuilt archives attached below: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
+
+### Verify
+- Linux archives and SPDX SBOM: `sha256sum -c SHA256SUMS`
+- macOS archive: `shasum -a 256 -c bspent-v0.0.3-aarch64-apple-darwin.tar.gz.sha256`
+- Build provenance (run once per artifact):
+  - `gh attestation verify bspent-v0.0.3-x86_64-unknown-linux-gnu.tar.gz -R tomismeta/bspent`
+  - `gh attestation verify bspent-v0.0.3-aarch64-unknown-linux-gnu.tar.gz -R tomismeta/bspent`
+  - `gh attestation verify bspent-v0.0.3-aarch64-apple-darwin.tar.gz -R tomismeta/bspent`
+
+[README](https://github.com/tomismeta/bspent/blob/v0.0.3/README.md) · [SECURITY](https://github.com/tomismeta/bspent/blob/v0.0.3/SECURITY.md) · [Changelog](https://github.com/tomismeta/bspent/blob/v0.0.3/CHANGELOG.md)
+
 ## [v0.0.2] - 2026-12-25
 
 Upgrades `bspent` to **Blood `0.0.23`**, fixes three pre-existing storage/TLS/rate-limit boundary bugs surfaced during the upgrade audit, migrates all concurrency formal proofs to exhaustive `verify.Model` BFS with exact-identity mutation gates, and expands offline real-TLS 1.3 and SQLite fault-injection qualification.

@@ -22,6 +22,24 @@ priv fn emit_local_error(status: str, error: str) -> u8 needs { std.sys.Stdio } 
     emit_json(bspent.runtime.ipc.IpcResponse.local_error(status, error))
 }
 
+@cold
+priv fn emit_config_error(err: bspent.config.target.ConfigError) -> u8 needs { std.sys.Stdio } {
+    emit_json(bspent.runtime.ipc.IpcResponse.local_error_with_data(
+        "config_error",
+        err.msg,
+        .Some("{\"field\":${bspent.runtime.ipc.json_str(err.field)},\"reason\":${bspent.runtime.ipc.json_str(err.reason)}}"),
+    ))
+}
+
+@cold
+priv fn emit_config_read_error(err: bspent.runtime.daemon.ConfigReadError) -> u8 needs { std.sys.Stdio } {
+    match err {
+        .RootIo(m) => emit_local_error("invalid_root", m),
+        .FileIo(m) => emit_local_error("config_error", m),
+        .Config(ce) => emit_config_error(ce),
+    }
+}
+
 @derive(Eq, Show)
 priv enum ParsedInvocation {
     Help(Option<str>),
@@ -42,6 +60,7 @@ priv fn is_value_taking_flag(s: str) -> bool {
         || s == "--limit"
         || s == "--reason"
         || s == "--acceptance-id"
+        || s == "--approval-ref"
 }
 
 priv fn parse_top_level(args: [str]) -> Result<ParsedInvocation, str> {
@@ -252,20 +271,8 @@ priv fn read_bounded_stdin() -> Result<str, str> needs { std.sys.Stdio } {
     }
 }
 
-priv fn read_target_toml_nofollow(canonical_root: str) -> Result<bspent.config.target.TargetConfig, (str, str)> needs { std.sys.Fs, bspent.runtime.os.PosixHost } {
-    match try bspent.runtime.daemon.read_target_config_nofollow(canonical_root) {
-        .Ok(cfg) => .Ok(cfg),
-        .Err(e) => {
-            if e.msg.starts_with("cannot open root dir") {
-                .Err(("invalid_root", e.msg))
-            } else {
-                .Err(("config_error", e.msg))
-            }
-        },
-    }
-}
-
 priv fn cmd_init(root: str) -> u8 needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Random,
@@ -279,11 +286,21 @@ priv fn cmd_init(root: str) -> u8 needs {
         .Ok(c) => c,
         .Err(e) => return emit_local_error("invalid_root", e.msg),
     }
-    let cfg = match read_target_toml_nofollow(canonical.path) {
+    let cfg = match try bspent.runtime.daemon.read_target_config_nofollow_structured(canonical.path, .Some(false)) {
         .Ok(c) => c,
-        .Err((st, msg)) => return emit_local_error(st, msg),
+        .Err(e) => return emit_config_read_error(e),
     }
-    let store = match try bspent.runtime.store.AuthorityStore.init(canonical.path, cfg.origin.raw, "unbound", .None) {
+    if (try bspent.runtime.custody.verify_approval_custody(canonical.path, cfg, .None)) is .Err(e) {
+        return emit_config_error(e)
+    }
+    let store = match try bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+        canonical_root: canonical.path.clone(),
+        target_origin: cfg.origin.raw.clone(),
+        credential_fp: "unbound",
+        policy_digest: cfg.policy_digest(),
+        sum_domain: cfg.sum_domain_tuple(),
+        anchor_override: .None,
+    }) {
         .Ok(s) => move s,
         .Err(e) => return emit_local_error("init_failed", "init failed: ${e.msg}"),
     }
@@ -301,6 +318,7 @@ priv fn cmd_check(root: str) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
+    std.sys.Random,
     std.sys.Stdio,
     bspent.runtime.os.PosixHost,
 } {
@@ -312,9 +330,12 @@ priv fn cmd_check(root: str) -> u8 needs {
         .Ok(c) => c,
         .Err(e) => return emit_local_error("invalid_root", e.msg),
     }
-    let cfg = match read_target_toml_nofollow(canonical.path) {
+    let cfg = match try bspent.runtime.daemon.read_target_config_nofollow_structured(canonical.path, .None) {
         .Ok(c) => c,
-        .Err((st, msg)) => return emit_local_error(st, msg),
+        .Err(e) => return emit_config_read_error(e),
+    }
+    if (try bspent.runtime.custody.verify_approval_custody(canonical.path, cfg, .None)) is .Err(e) {
+        return emit_config_error(e)
     }
     let root_dir: std.os.DirFd = match try bspent.runtime.os.open_dir_nofollow(canonical.path) {
         .Ok(d) => move d,
@@ -552,14 +573,9 @@ priv fn parse_call_args_mode(args: [str], allow_call_only: bool) -> Result<Parse
             continue
         }
         if !after_double_dash {
-            if allow_call_only {
-                if take_flag_value(args, mut i, "--work-key", mut work_key)?
-                    || take_flag_value(args, mut i, "--wait", mut wait_raw)?
-                {
-                    continue
-                }
-            }
-            if take_flag_value(args, mut i, "--json", mut json_arg)?
+            if take_flag_value(args, mut i, "--work-key", mut work_key)?
+                || (allow_call_only && take_flag_value(args, mut i, "--wait", mut wait_raw)?)
+                || take_flag_value(args, mut i, "--json", mut json_arg)?
                 || take_bool_flag(args, mut i, "--stdin", mut use_stdin)?
             {
                 continue
@@ -580,7 +596,7 @@ priv fn parse_call_args_mode(args: [str], allow_call_only: bool) -> Result<Parse
         if allow_call_only {
             return .Err("missing <route>; usage: bspent call <route> [--work-key KEY] [--json '{...}' | --stdin] [--wait N]")
         }
-        return .Err("missing <route>; usage: bspent preview <route> [--json '{...}' | --stdin]")
+        return .Err("missing <route>; usage: bspent preview <route> [--work-key KEY] [--json '{...}' | --stdin]")
     }
     if (json_arg is .Some(_)) && use_stdin {
         return .Err("pass either --json or --stdin, not both")
@@ -599,8 +615,22 @@ priv fn read_params_json(json_arg: Option<str>, use_stdin: bool) -> Result<str, 
     .Ok("{}")
 }
 
+priv fn emit_preview_route_error(e: bspent.config.route.RouteError) -> u8 needs { std.sys.Stdio } {
+    match e {
+        .BodyBoundViolation(msg) => emit_local_error("body_bound_violation", msg),
+        .WorkKeyInvalidValue(msg) => emit_local_error("work_key_invalid_value", msg),
+        .WorkKeyMismatch { route } => emit_json(bspent.runtime.ipc.IpcResponse.local_error_with_data(
+            "work_key_mismatch",
+            "work_key does not match work_key_template for route '${route}'",
+            .Some("{\"route\":${bspent.runtime.ipc.json_str(route)}}"),
+        )),
+        other => emit_local_error("invalid_request", "${other}"),
+    }
+}
+
 priv fn cmd_preview(root: str, args: [str]) -> u8 needs {
     std.sys.Fs,
+    std.sys.Random,
     std.sys.Stdio,
     bspent.runtime.os.PosixHost,
 } {
@@ -617,18 +647,26 @@ priv fn cmd_preview(root: str, args: [str]) -> u8 needs {
     } catch {
         std.sys.IoError { kind, .. } => return emit_local_error("invalid_root", "cannot resolve root (${kind})"),
     }
-    let cfg = match read_target_toml_nofollow(canonical_path) {
+    let cfg = match try bspent.runtime.daemon.read_target_config_nofollow_structured(canonical_path, .None) {
         .Ok(c) => c,
-        .Err((st, msg)) => return emit_local_error(st, msg),
+        .Err(e) => return emit_config_read_error(e),
     }
-    if cfg.find_route(parsed.route) is .None {
+    let .Some(route) = cfg.find_route(parsed.route) else {
         return emit_local_error("unknown_route", "unknown route '${parsed.route}'; check routes in target.toml")
     }
-    let preview = match try bspent.config.route.project_preview(cfg, parsed.route, params_json) {
-        .Ok(p) => p,
-        .Err(e) => return emit_local_error("invalid_request", "${e}"),
+    if (route.kind is .Read) && (parsed.work_key is .Some(_)) {
+        return emit_local_error("invalid_arguments", "--work-key is not accepted on read routes")
     }
-    emit_json(bspent.runtime.ipc.IpcResponse.ok("ok", bspent.runtime.custody.format_preview_json(preview)))
+    if parsed.work_key is .Some(wk) {
+        if wk.trim().len() == 0u64 || wk.len() > bspent.config.route.MAX_WORK_KEY_LEN {
+            return emit_local_error("invalid_arguments", "work_key must be 1..=256 non-blank UTF-8 bytes")
+        }
+    }
+    let preview = match try bspent.config.route.project_preview_with_work_key(cfg, parsed.route, params_json, parsed.work_key) {
+        .Ok(p) => p,
+        .Err(e) => return emit_preview_route_error(e),
+    }
+    emit_json(bspent.runtime.ipc.IpcResponse.ok("ok", bspent.runtime.custody.format_preview_json_with_config(cfg, preview)))
 }
 
 priv fn dispatch_ipc_raw(
@@ -642,6 +680,7 @@ priv fn dispatch_ipc_raw(
     std.sys.Net,
     std.sys.Stdio,
     std.sys.Unix,
+    bspent.runtime.os.PosixHost,
 } {
     match try bspent.runtime.ipc.send_ipc_request_raw(socket_path, payload_json, timeout_secs, call_kind) {
         .Ok((ec, raw_json)) => emit_raw_json(ec, raw_json),
@@ -663,6 +702,7 @@ priv fn dispatch_ipc_raw(
             emit_json(resp)
         },
         .Err(.PreSubmission(msg)) => emit_local_error("ipc_error", msg),
+        .Err(.Unauthorized(msg)) => emit_json(bspent.runtime.ipc.IpcResponse.refused("unauthorized", msg, .None)),
         .Err(.ProtocolError(msg)) => emit_json(bspent.runtime.ipc.IpcResponse.refused("protocol_mismatch", msg, .None)),
         .Err(.AdminReplyLost(msg)) => {
             let resp = bspent.runtime.ipc.IpcResponse {
@@ -788,8 +828,15 @@ priv fn cmd_call(root: str, args: [str]) -> u8 needs {
     )
 }
 
-priv fn parse_inspect_args(args: [str]) -> Result<(str, bool), str> {
+@derive(Eq, Show)
+priv enum ParsedInspectTarget {
+    WorkKey { work_key: str, admin: bool },
+    ApprovalRef { approval_ref: str },
+}
+
+priv fn parse_inspect_args(args: [str]) -> Result<ParsedInspectTarget, str> {
     let work_key: Option<str> = .None
+    let approval_ref: Option<str> = .None
     let admin: bool = false
     let after_double_dash: bool = false
     let i: u64 = 0
@@ -801,7 +848,9 @@ priv fn parse_inspect_args(args: [str]) -> Result<(str, bool), str> {
             continue
         }
         if !after_double_dash {
-            if take_bool_flag(args, mut i, "--admin", mut admin)? {
+            if take_bool_flag(args, mut i, "--admin", mut admin)?
+                || take_flag_value(args, mut i, "--approval-ref", mut approval_ref)?
+            {
                 continue
             }
         }
@@ -815,10 +864,12 @@ priv fn parse_inspect_args(args: [str]) -> Result<(str, bool), str> {
         work_key = .Some(a.clone())
         i += 1
     }
-    let .Some(wk) = work_key else {
-        return .Err("usage: bspent inspect [--admin] [--] <work_key>")
+    match (work_key, approval_ref) {
+        (.Some(wk), .None) => .Ok(.WorkKey { work_key: wk, admin }),
+        (.None, .Some(aref)) => .Ok(.ApprovalRef { approval_ref: aref }),
+        (.Some(_), .Some(_)) => .Err("specify either <work_key> or --approval-ref, not both"),
+        (.None, .None) => .Err("usage: bspent inspect [--admin] [--] <work_key> | bspent inspect [--admin] --approval-ref <ref>"),
     }
-    .Ok((wk, admin))
 }
 
 priv fn cmd_inspect(root: str, args: [str]) -> u8 needs {
@@ -829,13 +880,17 @@ priv fn cmd_inspect(root: str, args: [str]) -> u8 needs {
     std.sys.Unix,
     bspent.runtime.os.PosixHost,
 } {
-    let (work_key, admin) = match parse_inspect_args(args) {
-        .Ok(p) => p,
-        .Err(e) => return emit_local_error("invalid_arguments", e),
+    match parse_inspect_args(args) {
+        .Ok(.WorkKey { work_key, admin }) => {
+            if admin {
+                cmd_admin_ipc(root, .InspectWork { work_key }, .ReadOnly, bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS)
+            } else {
+                cmd_agent_ipc(root, .InspectWork { work_key }, .ReadOnly, bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS)
+            }
+        },
+        .Ok(.ApprovalRef { approval_ref }) => cmd_admin_ipc(root, .InspectApproval { approval_ref }, .ReadOnly, bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS),
+        .Err(e) => emit_local_error("invalid_arguments", e),
     }
-    let role: bspent.runtime.daemon.SocketRole = if admin { .Admin } else { .Agent }
-    let payload: str = if admin { bspent.runtime.ipc.encode_admin_request(.Inspect { work_key }) } else { bspent.runtime.ipc.encode_agent_request(.Inspect { work_key }) }
-    cmd_ipc(root, role, payload, .ReadOnly, bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS)
 }
 
 priv struct ParsedListArgs {
@@ -843,6 +898,7 @@ priv struct ParsedListArgs {
     pub since_unix: Option<i64>,
     pub limit: Option<u64>,
     pub unresolved: bool,
+    pub pending_approvals: bool,
     pub admin: bool,
 }
 
@@ -851,11 +907,13 @@ priv fn parse_list_args(args: [str]) -> Result<ParsedListArgs, str> {
     let since_raw: Option<str> = .None
     let limit_raw: Option<str> = .None
     let unresolved: bool = false
+    let pending_approvals: bool = false
     let admin: bool = false
     let i: u64 = 0
     loop {
         if i >= args.len() { break }
         if take_bool_flag(args, mut i, "--unresolved", mut unresolved)?
+            || take_bool_flag(args, mut i, "--pending-approvals", mut pending_approvals)?
             || take_bool_flag(args, mut i, "--admin", mut admin)?
             || take_flag_value(args, mut i, "--route", mut route)?
             || take_flag_value(args, mut i, "--since", mut since_raw)?
@@ -864,6 +922,9 @@ priv fn parse_list_args(args: [str]) -> Result<ParsedListArgs, str> {
             continue
         }
         return .Err("unexpected argument '${args[i]}' for 'list'")
+    }
+    if unresolved && pending_approvals {
+        return .Err("--unresolved and --pending-approvals cannot be combined")
     }
     let since_unix: Option<i64> = match since_raw {
         .Some(s) => try {
@@ -889,7 +950,7 @@ priv fn parse_list_args(args: [str]) -> Result<ParsedListArgs, str> {
         },
         .None => .None,
     }
-    .Ok(ParsedListArgs { route, since_unix, limit, unresolved, admin })
+    .Ok(ParsedListArgs { route, since_unix, limit, unresolved, pending_approvals, admin })
 }
 
 priv fn cmd_list(root: str, args: [str]) -> u8 needs {
@@ -904,13 +965,417 @@ priv fn cmd_list(root: str, args: [str]) -> u8 needs {
         .Ok(p) => p,
         .Err(e) => return emit_local_error("invalid_arguments", e),
     }
-    let role: bspent.runtime.daemon.SocketRole = if parsed.admin { .Admin } else { .Agent }
-    let payload: str = if parsed.admin {
-        bspent.runtime.ipc.encode_admin_request(.List { route: parsed.route, since_unix: parsed.since_unix, limit: parsed.limit, unresolved: parsed.unresolved })
-    } else {
-        bspent.runtime.ipc.encode_agent_request(.List { route: parsed.route, since_unix: parsed.since_unix, limit: parsed.limit, unresolved: parsed.unresolved })
+    if parsed.pending_approvals {
+        return cmd_admin_ipc(
+            root,
+            .List { route: parsed.route, since_unix: parsed.since_unix, limit: parsed.limit, scope: .PendingApprovals },
+            .ReadOnly,
+            bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS,
+        )
     }
-    cmd_ipc(root, role, payload, .ReadOnly, bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS)
+    if parsed.admin {
+        let scope: bspent.runtime.ipc.AdminListScope = if parsed.unresolved { .UnresolvedWorks } else { .Works }
+        cmd_admin_ipc(
+            root,
+            .List { route: parsed.route, since_unix: parsed.since_unix, limit: parsed.limit, scope },
+            .ReadOnly,
+            bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS,
+        )
+    } else {
+        let scope: bspent.runtime.ipc.AgentListScope = if parsed.unresolved { .UnresolvedWorks } else { .Works }
+        cmd_agent_ipc(
+            root,
+            .List { route: parsed.route, since_unix: parsed.since_unix, limit: parsed.limit, scope },
+            .ReadOnly,
+            bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS,
+        )
+    }
+}
+
+priv struct ParsedApproveArgs {
+    pub approval_ref: str,
+    pub wait_secs: u64,
+}
+
+priv fn parse_approve_args(args: [str]) -> Result<ParsedApproveArgs, str> {
+    let approval_ref: Option<str> = .None
+    let confirm: bool = false
+    let wait_raw: Option<str> = .None
+    let after_double_dash: bool = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if !after_double_dash && args[i] == "--" {
+            after_double_dash = true
+            i += 1
+            continue
+        }
+        if !after_double_dash {
+            if take_bool_flag(args, mut i, "--confirm", mut confirm)?
+                || take_flag_value(args, mut i, "--wait", mut wait_raw)?
+            {
+                continue
+            }
+        }
+        let a: str = args[i]
+        if !after_double_dash && a.starts_with("-") {
+            return .Err("unknown option '${a}'; run `bspent approve --help`")
+        }
+        if approval_ref is .Some(_) {
+            return .Err("unexpected positional argument '${a}' for 'approve'")
+        }
+        approval_ref = .Some(a.clone())
+        i += 1
+    }
+    let .Some(aref) = approval_ref else {
+        return .Err("missing <approval_ref>; usage: bspent approve <approval_ref> --confirm [--wait SECS]")
+    }
+    if !confirm {
+        return .Err("approve requires --confirm")
+    }
+    let wait_secs: u64 = parse_wait_secs(wait_raw)?
+    .Ok(ParsedApproveArgs { approval_ref: aref, wait_secs })
+}
+
+priv fn ipc_client_error_msg(err: bspent.runtime.ipc.ClientCallError) -> str {
+    match err {
+        .DaemonUnavailable(m)
+        | .PreSubmission(m)
+        | .Unauthorized(m)
+        | .ProtocolError(m)
+        | .AdminReplyLost(m)
+        | .PostSubmissionUncertain(m) => m.clone(),
+    }
+}
+
+priv fn json_obj_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .Some(v) => match v.to_owned() {
+            std.json.Value.Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn json_obj_bool(obj: std.json.Value, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => match v.to_owned() {
+            std.json.Value.Bool { value } => value,
+            _ => false,
+        },
+        .None => false,
+    }
+}
+
+priv fn json_obj_u64(obj: std.json.Value, key: str) -> Option<u64> {
+    match obj.get_view(key) {
+        .Some(v) => match bspent.core.json_strict.strict_i64(v.to_owned()) {
+            .Some(n) if n >= 0i64 => .Some(n.to_u64()),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn cmd_approve(root: str, args: [str]) -> u8 needs {
+    std.os.Libc,
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Unix,
+    bspent.runtime.os.PosixHost,
+} {
+    let parsed = match parse_approve_args(args) {
+        .Ok(p) => p,
+        .Err(e) => return emit_local_error("invalid_arguments", e),
+    }
+    let canonical = match try bspent.runtime.os.canonicalize_root_and_check_sockets(root) {
+        .Ok(c) => c,
+        .Err(e) => return emit_local_error("invalid_root", e.msg),
+    }
+    let submit_payload: str = bspent.runtime.ipc.encode_admin_request(.Approve {
+        approval_ref: parsed.approval_ref.clone(),
+        confirm: true,
+    })
+    let (init_ec, init_raw): (u8, str) = match try bspent.runtime.ipc.send_ipc_request_raw(
+        canonical.admin_socket,
+        submit_payload,
+        bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS,
+        .WriteSubmission,
+    ) {
+        .Ok(pair) => pair,
+        .Err(.DaemonUnavailable(msg)) => {
+            let resp = bspent.runtime.ipc.IpcResponse {
+                exit_code: 2u8,
+                ok: false,
+                status: "daemon_unavailable",
+                next: .RetrySameRequest,
+                retry_after: .Some(2u64),
+                directive: .Some("Daemon unavailable before admission; approval was not consumed."),
+                error: .Some(msg),
+            }
+            return emit_json(resp)
+        },
+        .Err(.PreSubmission(msg)) => return emit_local_error("ipc_error", msg),
+        .Err(.Unauthorized(msg)) => return emit_json(bspent.runtime.ipc.IpcResponse.refused("unauthorized", msg, .None)),
+        .Err(.ProtocolError(msg)) => return emit_json(bspent.runtime.ipc.IpcResponse.refused("protocol_mismatch", msg, .None)),
+        .Err(.AdminReplyLost(msg)) | .Err(.PostSubmissionUncertain(msg)) => {
+            let resp = bspent.runtime.ipc.IpcResponse {
+                exit_code: 4u8,
+                ok: false,
+                status: "uncertain_after_submission",
+                next: .Inspect,
+                directive: .Some(bspent.runtime.ipc.UNCERTAIN_DIRECTIVE),
+                error: .Some(msg),
+                data_json: .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)}}"),
+            }
+            return emit_json(resp)
+        },
+    }
+
+    if init_ec != 2u8 || parsed.wait_secs == 0u64 {
+        return emit_raw_json(init_ec, init_raw)
+    }
+    let init_obj = match try bspent.core.json_strict.parse_strict_object(init_raw) {
+        .Ok(o) => o,
+        .Err(_) => return emit_raw_json(init_ec, init_raw),
+    }
+    if json_obj_str(init_obj, "status") != .Some("in_flight") {
+        return emit_raw_json(init_ec, init_raw)
+    }
+    let .Some(init_data_v) = init_obj.get_view("data") else {
+        return emit_raw_json(init_ec, init_raw)
+    }
+    let init_data = init_data_v.to_owned()
+    let .Some(work_key) = json_obj_str(init_data, "work_key") else {
+        return emit_raw_json(init_ec, init_raw)
+    }
+    let .Some(attempt_ref) = json_obj_str(init_data, "attempt_ref") else {
+        return emit_raw_json(init_ec, init_raw)
+    }
+    let revision: u64 = json_obj_u64(init_data, "revision") ?? 0u64
+
+    let poll_payload: str = bspent.runtime.ipc.encode_admin_request(.InspectApproval {
+        approval_ref: parsed.approval_ref.clone(),
+    })
+    let deadline_ns: u64 = std.sys.Clock.now() + parsed.wait_secs * 1_000_000_000u64
+    let base_meta: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision}}"
+
+    loop {
+        let now_ns: u64 = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            return emit_raw_json(init_ec, init_raw)
+        }
+        let rem_secs: u64 = ((deadline_ns - now_ns) + 999_999_999u64) / 1_000_000_000u64
+        let poll_timeout: u64 = if rem_secs == 0u64 {
+            1u64
+        } else if rem_secs > bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS {
+            bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS
+        } else {
+            rem_secs
+        }
+        let (poll_ec, poll_raw): (u8, str) = match try bspent.runtime.ipc.send_ipc_request_raw(
+            canonical.admin_socket,
+            poll_payload,
+            poll_timeout,
+            .ReadOnly,
+        ) {
+            .Ok(pair) => pair,
+            .Err(.DaemonUnavailable(_)) => {
+                // Transient admin socket busy / connection_limit during polling: retry until deadline.
+                if std.sys.Clock.now() >= deadline_ns {
+                    return emit_raw_json(init_ec, init_raw)
+                }
+                std.sys.Clock.sleep(std.time.millis(50))
+                continue
+            },
+            .Err(e) => {
+                let resp = bspent.runtime.ipc.IpcResponse {
+                    exit_code: 4u8,
+                    ok: false,
+                    status: "admin_reply_lost",
+                    next: .Inspect,
+                    directive: .Some("Approved write was admitted, but status polling lost contact with the daemon. Inspect the approval or work; do not resubmit."),
+                    error: .Some(ipc_client_error_msg(e)),
+                    data_json: .Some(base_meta),
+                }
+                return emit_json(resp)
+            },
+        }
+        if poll_ec == 2u8 {
+            if std.sys.Clock.now() >= deadline_ns {
+                return emit_raw_json(init_ec, init_raw)
+            }
+            std.sys.Clock.sleep(std.time.millis(50))
+            continue
+        }
+        if poll_ec != 0u8 {
+            let err_msg: str = match try bspent.core.json_strict.parse_strict_object_with_max_depth(poll_raw, bspent.core.json_strict.MAX_JSON_DEPTH + 8u64) {
+                .Ok(po) => json_obj_str(po, "error") ?? "unexpected inspect reply '${json_obj_str(po, "status") ?? "error"}' while waiting for approved attempt settlement",
+                .Err(_) => "unexpected inspect reply while waiting for approved attempt settlement",
+            }
+            let resp = bspent.runtime.ipc.IpcResponse {
+                exit_code: 4u8,
+                ok: false,
+                status: "admin_reply_lost",
+                next: .Inspect,
+                directive: .Some("Approved write was admitted, but status polling failed. Inspect the approval or work; do not resubmit."),
+                error: .Some(err_msg),
+                data_json: .Some(base_meta),
+            }
+            return emit_json(resp)
+        }
+        if (try bspent.core.json_strict.parse_strict_object_with_max_depth(poll_raw, bspent.core.json_strict.MAX_JSON_DEPTH + 8u64)) is .Ok(po) {
+            if po.get_view("data") is .Some(dv) {
+                let d_obj = dv.to_owned()
+                if d_obj.get_view("attempt") is .Some(av) {
+                    let att = av.to_owned()
+                    if json_obj_str(att, "attempt_ref") == .Some(attempt_ref.clone()) {
+                        if json_obj_str(att, "state") is .Some(st_s) {
+                            if st_s != "admitted" {
+                                let disp_s: str = json_obj_str(att, "disposition") ?? st_s.clone()
+                                let acc_j: str = match att.get_view("acceptance_id") {
+                                    .Some(v) => v.to_owned().encode(),
+                                    .None => "null",
+                                }
+                                let rec_j: str = match att.get_view("receipt") {
+                                    .Some(v) => v.to_owned().encode(),
+                                    .None => "null",
+                                }
+                                let rec_omitted: bool = json_obj_bool(att, "receipt_omitted")
+                                if st_s == "accepted" || st_s == "dispatched_unverified" {
+                                    let tail: str = if rec_omitted {
+                                        "\"receipt_omitted\":true,\"omission_reason\":\"ipc_reply_limit\""
+                                    } else {
+                                        "\"receipt\":${rec_j}"
+                                    }
+                                    let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":${bspent.runtime.ipc.json_str(st_s)},\"acceptance_id\":${acc_j},${tail}}"
+                                    return emit_json(bspent.runtime.ipc.IpcResponse.ok(st_s, out_j))
+                                }
+                                if st_s == "aborted_local" {
+                                    if disp_s == "local_abort_limit" {
+                                        let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":\"local_abort_limit\"}"
+                                        return emit_json(bspent.runtime.ipc.IpcResponse.refused("local_abort_limit", "attempt ${attempt_ref} aborted locally and hit local_abort_limit", .Some(out_j)))
+                                    }
+                                    if disp_s == "blocked_capacity" {
+                                        let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":\"blocked_capacity\"}"
+                                        return emit_json(bspent.runtime.ipc.IpcResponse.refused("blocked_capacity", "attempt ${attempt_ref} aborted locally and hit blocked_capacity", .Some(out_j)))
+                                    }
+                                    let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":\"aborted_local\"}"
+                                    return emit_json(bspent.runtime.ipc.IpcResponse.deferred(
+                                        "aborted_local",
+                                        .Inspect,
+                                        .None,
+                                        "Approved attempt aborted locally before dispatch; caller must resubmit reusing work_key '${work_key}' (which requires a new approval).",
+                                        .Some(out_j),
+                                    ))
+                                }
+                                if st_s == "not_executed" {
+                                    let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":\"replacement_required\"}"
+                                    return emit_json(bspent.runtime.ipc.IpcResponse.refused("not_executed", "attempt ${attempt_ref} confirmed not_executed", .Some(out_j)))
+                                }
+                                let out_j: str = "{\"approval_ref\":${bspent.runtime.ipc.json_str(parsed.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":${bspent.runtime.ipc.json_str(st_s)}}"
+                                let next_a: bspent.core.work.NextAction = if st_s == "unknown" { .Inspect } else { .OperatorRequired }
+                                let resp = bspent.runtime.ipc.IpcResponse {
+                                    exit_code: 4u8,
+                                    ok: false,
+                                    status: st_s.clone(),
+                                    next: next_a,
+                                    directive: .Some(bspent.runtime.ipc.UNCERTAIN_DIRECTIVE),
+                                    error: .Some("attempt ${attempt_ref} settled as ${st_s}"),
+                                    data_json: .Some(out_j),
+                                }
+                                return emit_json(resp)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let after_ns: u64 = std.sys.Clock.now()
+        if after_ns >= deadline_ns {
+            return emit_raw_json(init_ec, init_raw)
+        }
+        let rem_ms: u64 = (deadline_ns - after_ns) / 1_000_000u64
+        let sleep_ms: u64 = if rem_ms > 50u64 { 50u64 } else if rem_ms == 0u64 { 1u64 } else { rem_ms }
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+    }
+}
+
+priv struct ParsedDenyArgs {
+    pub approval_ref: str,
+    pub reason: str,
+}
+
+priv fn parse_deny_args(args: [str]) -> Result<ParsedDenyArgs, str> {
+    let approval_ref: Option<str> = .None
+    let reason: Option<str> = .None
+    let after_double_dash: bool = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() { break }
+        if !after_double_dash && args[i] == "--" {
+            after_double_dash = true
+            i += 1
+            continue
+        }
+        if !after_double_dash {
+            if take_flag_value(args, mut i, "--reason", mut reason)? {
+                continue
+            }
+        }
+        let a: str = args[i]
+        if !after_double_dash && a.starts_with("-") {
+            return .Err("unknown option '${a}'; run `bspent deny --help`")
+        }
+        if approval_ref is .Some(_) {
+            return .Err("unexpected positional argument '${a}' for 'deny'")
+        }
+        approval_ref = .Some(a.clone())
+        i += 1
+    }
+    let .Some(aref) = approval_ref else {
+        return .Err("missing <approval_ref>; usage: bspent deny <approval_ref> --reason TEXT")
+    }
+    let .Some(r) = reason else {
+        return .Err("deny requires --reason TEXT")
+    }
+    let has_ctrl: bool = {
+        let bs: [u8] = r
+        for bi in 0u64..bs.len() {
+            let b: u8 = bs[bi]
+            if b <= 0x1Fu8 || b == 0x7Fu8 { break true }
+        } else {
+            false
+        }
+    }
+    if r.trim().len() == 0u64 || r.len() > bspent.runtime.approval.MAX_APPROVAL_REASON_BYTES || has_ctrl {
+        return .Err("--reason must be 1..=${bspent.runtime.approval.MAX_APPROVAL_REASON_BYTES} non-blank UTF-8 bytes without ASCII control characters")
+    }
+    .Ok(ParsedDenyArgs { approval_ref: aref, reason: r })
+}
+
+priv fn cmd_deny(root: str, args: [str]) -> u8 needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Unix,
+    bspent.runtime.os.PosixHost,
+} {
+    let parsed = match parse_deny_args(args) {
+        .Ok(p) => p,
+        .Err(e) => return emit_local_error("invalid_arguments", e),
+    }
+    cmd_admin_ipc(
+        root,
+        .Deny { approval_ref: parsed.approval_ref, reason: parsed.reason },
+        .AdminStateChange,
+        bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS,
+    )
 }
 
 priv enum ParsedResolveMode {
@@ -1088,13 +1553,19 @@ priv fn command_help(cmd: str) -> Option<str> {
         return .Some("Usage: bspent [--root DIR] call <route> [--work-key KEY] [--json JSON | --stdin] [--wait SECS]\n\nInvoke a declared read or mutation route.\nOptions:\n  --work-key KEY    Required for mutation routes (1..=256 non-blank UTF-8 bytes);\n                    persist and reuse the exact same key across retries\n  --json JSON       JSON object of declared path, query, and body parameters (default '{}')\n  --stdin           Read JSON parameters from stdin (bounded to max frame size)\n  --wait SECS       Seconds to wait for settlement (0..=120, default 30;\n                    0 returns immediately after admission as in_flight)\n")
     }
     if cmd == "inspect" {
-        return .Some("Usage: bspent [--root DIR] inspect [--admin] [--] <work_key>\n\nInspect work disposition and attempts.\nOptions:\n  --admin           Query via admin.sock with evidence log and lookup_remaining budget\n                    (subject to IPC reply size bounds)\n")
+        return .Some("Usage:\n  bspent [--root DIR] inspect [--admin] [--] <work_key>\n  bspent [--root DIR] inspect [--admin] --approval-ref <approval_ref>\n\nInspect work disposition, attempts, and active approval state, or review an approval record.\nOptions:\n  --admin               Query via admin.sock with evidence log and lookup_remaining budget\n                        (subject to IPC reply size bounds)\n  --approval-ref REF    Inspect a frozen approval record via admin.sock (--admin optional)\n")
     }
     if cmd == "list" {
-        return .Some("Usage: bspent [--root DIR] list [--admin] [--unresolved] [--route NAME] [--since UNIX] [--limit N]\n\nList works newest first (caller-scoped for agents; authority-wide for authorized admins).\nOptions:\n  --admin           Query via admin.sock\n  --unresolved      Only list works in unknown or disputed state\n  --route NAME      Filter by route name\n  --since UNIX      Filter works updated at or after unix timestamp\n  --limit N         Number of works to return (1..=200, default 50)\n")
+        return .Some("Usage: bspent [--root DIR] list [--admin] [--unresolved | --pending-approvals] [--route NAME] [--since UNIX] [--limit N]\n\nList works newest first (caller-scoped for agents; authority-wide for authorized admins),\nor list pending approvals via admin.sock.\nOptions:\n  --admin               Query via admin.sock\n  --unresolved          Only list works in unknown or disputed state\n  --pending-approvals   List unexpired pending approvals via admin.sock (--admin optional)\n  --route NAME          Filter by route name\n  --since UNIX          Filter by timestamp (updated_at_unix for works; created_at_unix for approvals)\n  --limit N             Number of items to return (1..=200, default 50)\n")
+    }
+    if cmd == "approve" {
+        return .Some("Usage: bspent [--root DIR] approve <approval_ref> --confirm [--wait SECS]\n\nApprove a pending request via admin.sock and dispatch the verified frozen request directly.\nRequires two-UID custody and peer UID equal to target.operator_uid (distinct from the caller).\nOptions:\n  --confirm             Explicitly confirm admission and dispatch of the frozen request\n  --wait SECS           Seconds to poll for settlement (0..=120, default 30;\n                        0 returns immediately after admission as in_flight)\n")
+    }
+    if cmd == "deny" {
+        return .Some("Usage: bspent [--root DIR] deny <approval_ref> --reason TEXT\n\nDeny a pending request via admin.sock without dispatching or consuming allowance.\nRequires two-UID custody and peer UID equal to target.operator_uid (distinct from the caller).\nOptions:\n  --reason TEXT         Non-blank denial reason (1..=512 UTF-8 bytes, no control characters;\n                        visible on admin.sock only, never leaked to agent.sock)\n")
     }
     if cmd == "preview" {
-        return .Some("Usage: bspent [--root DIR] preview <route> [--json JSON | --stdin]\n\nOffline dry-run: project effective destination, bspent-managed application headers, and encoded body from target.toml.\nOnly credential-derived values are replaced with placeholders; static headers, prefixes, parameters, and bodies print verbatim (treat output as sensitive).\nDoes not read credentials, check credential echoes, inspect transport framing/admission, or touch SQLite, witnesses, sockets, or the network.\nOptions:\n  --json JSON       JSON object of declared path, query, and body parameters (default '{}')\n  --stdin           Read JSON parameters from stdin (bounded to max frame size)\n")
+        return .Some("Usage: bspent [--root DIR] preview <route> [--work-key KEY] [--json JSON | --stdin]\n\nOffline dry-run: project effective destination, bspent-managed application headers, and encoded body from target.toml.\nOnly credential-derived values are replaced with placeholders; static headers, prefixes, parameters, and bodies print verbatim (treat output as sensitive).\nDoes not read credentials, check credential echoes, inspect transport framing/admission, modify SQLite, witnesses, or sockets, or touch the network.\nOptions:\n  --work-key KEY    Optional mutation work key to validate against work_key_template\n  --json JSON       JSON object of declared path, query, and body parameters (default '{}')\n  --stdin           Read JSON parameters from stdin (bounded to max frame size)\n")
     }
     if cmd == "init" {
         return .Some("Usage: bspent [--root DIR] init\n\nInitialize unbound target authority (effects.sqlite3 and external witness) without reading credentials.\nRefuses to overwrite an existing authority.\n")
@@ -1125,10 +1596,11 @@ priv fn command_help(cmd: str) -> Option<str> {
 
 @cold
 priv fn main_help_text() -> str {
-    "bspent ${bspent.runtime.version.VERSION} — local at-most-once HTTP write boundary\n\nUSAGE:\n  bspent [--root DIR] <command> [options]\n  bspent <command> [--root DIR] [options]\n\nROOT:\n  --root DIR overrides BSPENT_ROOT.\n\nAGENT COMMANDS (via agent.sock):\n  capabilities                          List configured routes, limits, and exit codes\n  call <route> [--work-key K] [--json J | --stdin] [--wait 0..=120]\n  inspect <work_key> [--admin]          Inspect work disposition and attempts\n  list [--admin] [--unresolved] [--route R] [--since UNIX] [--limit 1..=200]\n\nOPERATOR COMMANDS:\n  init                                  Initialize unbound target authority\n  check                                 Offline preflight for config, socket bounds, and custody\n  preview <route> [--json J | --stdin]  Offline dry-run of resolved destination, headers, and body\n  run                                   Run foreground target daemon (SIGTERM/SIGINT drain)\n  health                                Report ok | waiting | needs_operator (inspect status)\n  pause [--reason R]                    Durably pause mutation admission\n  resume                                Verify binding and resume admission\n  resolve <attempt_ref> --lookup | --accepted | --not-executed | --replace\n  service --systemd | --systemd-user | --launchd  Print native service template (does not install)\n\nOUTPUT:\n  Operational commands emit one compact JSON object on stdout.\n  Follow \"next\" for caller action.\n\nEXIT:\n  0 completed    1 local error    2 pending/deferred\n  3 refused      4 uncertain — do not resend the write\n\nRun `bspent <command> --help` for command-specific options.\n"
+    "bspent ${bspent.runtime.version.VERSION} — local consumable HTTP write authority\n\nUSAGE:\n  bspent [--root DIR] <command> [options]\n  bspent <command> [--root DIR] [options]\n\nROOT:\n  --root DIR overrides BSPENT_ROOT.\n\nAGENT COMMANDS (via agent.sock):\n  capabilities                          List configured routes, limits, and exit codes\n  call <route> [--work-key K] [--json J | --stdin] [--wait 0..=120]\n  inspect <work_key> [--admin]          Inspect work disposition, attempts, and active approval\n  list [--admin] [--unresolved] [--route R] [--since UNIX] [--limit 1..=200]\n\nOPERATOR COMMANDS:\n  init                                  Initialize unbound target authority\n  check                                 Offline preflight for config, socket bounds, and custody\n  preview <route> [--work-key K] [--json J | --stdin]  Offline dry-run of resolved request and checks\n  run                                   Run foreground target daemon (SIGTERM/SIGINT drain)\n  health                                Report ok | waiting | needs_operator (inspect status)\n  pause [--reason R]                    Durably pause mutation admission\n  resume                                Verify binding and resume admission\n  list --pending-approvals [--route R] [--since UNIX] [--limit 1..=200]\n  inspect --approval-ref <ref>          Review a frozen approval record via admin.sock\n  approve <approval_ref> --confirm [--wait 0..=120]  Approve and dispatch a pending request\n  deny <approval_ref> --reason TEXT     Deny a pending request without consuming allowance\n  resolve <attempt_ref> --lookup | --accepted | --not-executed | --replace\n  service --systemd | --systemd-user | --launchd  Print native service template (does not install)\n\nOUTPUT:\n  Operational commands emit one compact JSON object on stdout.\n  Follow \"next\" for caller action.\n\nEXIT:\n  0 completed    1 local error    2 pending/deferred\n  3 refused      4 uncertain — do not resend the write\n\nRun `bspent <command> --help` for command-specific options.\n"
 }
 
 pub fn run_cli(args: [str]) -> u8 needs {
+    std.os.Libc,
     std.sys.Clock,
     std.sys.Dns,
     std.sys.Env,
@@ -1203,6 +1675,12 @@ pub fn run_cli(args: [str]) -> u8 needs {
             }
             if cmd == "resolve" {
                 return cmd_resolve(root_path, cmd_args.view_of())
+            }
+            if cmd == "approve" {
+                return cmd_approve(root_path, cmd_args.view_of())
+            }
+            if cmd == "deny" {
+                return cmd_deny(root_path, cmd_args.view_of())
             }
             if cmd == "capabilities" {
                 if expect_no_args(cmd_args.view_of(), "capabilities") is .Err(e) { return emit_local_error("invalid_arguments", e) }

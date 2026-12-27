@@ -1,5 +1,9 @@
 namespace bspent.runtime.tests
 
+priv fn td(tag: str) -> str {
+    bspent.core.json_strict.sha256_domain_hex("wf.intent.v1", tag)
+}
+
 priv fn make_temp_dir(tag: str) -> str needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { bspent.runtime.os.OsError } {
     let suffix: str = bspent.runtime.os.random_uuid_v4()?
     let p: str = "/tmp/bspent_t_${tag}_${suffix}"
@@ -128,7 +132,7 @@ test "runtime binding: strict mode/nlink/symlink custody, linear Secret wipe, Sh
         defer cleanup_dir(tmp)
         let sentinel: str = "sk_live_SUPER_SECRET_SENTINEL_9876543210"
         let basic_raw: str = "${sentinel}:"
-        let toml_text: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"cred\"\n[routes.go]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/go\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+        let toml_text: str = "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"basic\"\ncredential_file = \"cred\"\n[routes.go]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/go\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
         let cfg = bspent.config.target.parse_target_toml(toml_text)?
         let rdir = bspent.runtime.os.open_dir_nofollow(tmp)?
         defer bspent.runtime.os.close_dir_quiet(move rdir)
@@ -197,14 +201,14 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
             let store = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
             defer bspent.runtime.store.AuthorityStore.close(move store)
             let auth0 = store.load_authority()?
-            assert auth0.dispatch_seq == 0
+            assert auth0.admission_seq == 0
             assert auth0.lifecycle is .Unbound
         }
 
         let dup = try bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))
         assert_store_err(move dup)
 
-        // Reopen, admit 1 attempt (mints linear AuthorizedDispatch & advances dispatch_seq to 1)
+        // Reopen, admit 1 attempt (mints linear AuthorizedDispatch & advances admission_seq to 1)
         let uid: u32 = bspent.runtime.os.euid()?
         let aref: str = {
             let (store1, orphans1) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
@@ -212,9 +216,9 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
             assert orphans1 == 0
             let adm = store1.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-store-1",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig1",
+                intent_digest: td("dig1"),
                 caller_uid: uid,
                 route_snapshot_json: "{}",
                 request_canonical_json: "{\"a\":1}",
@@ -236,7 +240,7 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
                     assert settled.wire_sent
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => {
                     assert false
                     ""
                 },
@@ -246,7 +250,7 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
         }
 
         // Reopen: orphan recovery MUST convert abandoned 'admitted' attempt to 'unknown'!
-        let auth_uuid: str = {
+        let cp_before_admit2: bspent.runtime.witness.WitnessCheckpoint = {
             let (store2, orphans2) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
             defer bspent.runtime.store.AuthorityStore.close(move store2)
             assert orphans2 == 1
@@ -256,21 +260,22 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
                 assert att.state is .Unknown
             }
             let auth2 = store2.load_authority()?
-            assert auth2.dispatch_seq == 1
-            auth2.authority_uuid
+            assert auth2.admission_seq == 1
+            bspent.runtime.store.compute_checkpoint_for_test(mut store2)?
         }
 
-        // Simulate torn crash between SQLite commit (seq=2) and witness fsync (still seq=1):
-        // admit wk-store-2 without settling, roll witness back to 1, then reopen!
+        // Simulate torn crash between SQLite commit (seq=2) and witness fsync (still cp_before_admit2):
+        // admit wk-store-2 without settling, roll witness back to cp_before_admit2, then reopen!
         let wname: str = "${bspent.runtime.witness.anchor_prefix(root)}.witness"
+        let wtmp: str = "${bspent.runtime.witness.anchor_prefix(root)}.witness.tmp"
         {
             let (store2b, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
             defer bspent.runtime.store.AuthorityStore.close(move store2b)
             let adm2 = store2b.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-store-2",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig2",
+                intent_digest: td("dig2"),
                 caller_uid: uid,
                 route_snapshot_json: "{}",
                 request_canonical_json: "{\"a\":2}",
@@ -288,41 +293,51 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
                     let s2 = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad2)
                     assert !s2.wire_sent
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => assert false,
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
             }
-            assert store2b.load_authority()?.dispatch_seq == 2
+            assert store2b.load_authority()?.admission_seq == 2
         }
-        // Roll witness back to 1 to simulate crash AFTER SQLite commit (seq=2) and BEFORE witness fsync!
+        // Roll witness back to exact predecessor checkpoint (matching prev_witness_digest) to simulate crash AFTER SQLite commit (seq=2) and BEFORE witness fsync!
         {
             let adir = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
             defer bspent.runtime.os.close_dir_quiet(move adir)
-            bspent.runtime.witness.write_witness_atomic(adir, wname, bspent.runtime.witness.WitnessRecord {
-                schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
-                authority_uuid: auth_uuid.clone(),
-                dispatch_seq: 1u64,
-            })?
+            bspent.runtime.witness.write_witness_atomic(adir, wname, wtmp, cp_before_admit2)?
         }
 
-        // Reopen MUST repair witness to 2 BEFORE orphan scan converts wk-store-2's admitted attempt to unknown!
-        {
+        // Reopen MUST reconcile witness to seq=2 via prev_witness_digest BEFORE orphan scan converts wk-store-2's admitted attempt to unknown!
+        let cp_at_2: bspent.runtime.witness.WitnessCheckpoint = {
             let (store3, orphans3) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
             defer bspent.runtime.store.AuthorityStore.close(move store3)
             assert orphans3 == 1
-            assert store3.load_authority()?.dispatch_seq == 2
+            assert store3.load_authority()?.admission_seq == 2
             let adir_chk = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
             defer bspent.runtime.os.close_dir_quiet(move adir_chk)
             let wrec = bspent.runtime.witness.read_witness(adir_chk, wname)?.get()?
-            assert wrec.dispatch_seq == 2u64
+            assert wrec.admission_seq == 2u64
+            wrec
         }
 
-        // Simulate stale DB restore: witness ahead of DB (dispatch_seq=3 while DB=2) -> MUST REFUSE TO OPEN!
+        // Simulate forged/unmatched predecessor digest (same continuity_seq-1, wrong digest) -> MUST REFUSE TO OPEN!
+        {
+            let adir_f = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
+            defer bspent.runtime.os.close_dir_quiet(move adir_f)
+            let forged = bspent.runtime.witness.WitnessCheckpoint {
+                authority_digest: "f".repeat(64),
+                ..cp_before_admit2
+            }
+            bspent.runtime.witness.write_witness_atomic(adir_f, wname, wtmp, forged)?
+        }
+        let forged_open = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+        assert_open_err(move forged_open)
+
+        // Simulate stale DB restore: witness ahead of DB (continuity_seq + 1, admission_seq = 3 while DB = 2) -> MUST REFUSE TO OPEN!
         {
             let adir2 = bspent.runtime.witness.open_verified_anchor_dir(anchor)?
             defer bspent.runtime.os.close_dir_quiet(move adir2)
-            bspent.runtime.witness.write_witness_atomic(adir2, wname, bspent.runtime.witness.WitnessRecord {
-                schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
-                authority_uuid: auth_uuid,
-                dispatch_seq: 3u64,
+            bspent.runtime.witness.write_witness_atomic(adir2, wname, wtmp, bspent.runtime.witness.WitnessCheckpoint {
+                continuity_seq: cp_at_2.continuity_seq + 1u64,
+                admission_seq: 3u64,
+                ..cp_at_2
             })?
         }
 
@@ -331,7 +346,7 @@ test "runtime store & witness: init, linear WriteTicket, witness repair (ahead b
     }
 }
 
-test "runtime ipc: WFV2 preface roundtrip, strict deny_unknown_fields, wait_secs cap, honest oversized reply" {
+test "runtime ipc: WFNT v3 preface roundtrip, UnsupportedProtocolVersion, strict deny_unknown_fields, wait_secs cap, honest oversized reply" {
     let raw = bspent.runtime.ipc.encode_server_preface(.Ready, 65_536u32)
     let dec = bspent.runtime.ipc.decode_server_preface(raw)?
     assert dec is .Ready { max_request_bytes: 65_536u64 }
@@ -339,6 +354,14 @@ test "runtime ipc: WFV2 preface roundtrip, strict deny_unknown_fields, wait_secs
     let bad = raw
     bad[0] = 'X'
     assert (try bspent.runtime.ipc.decode_server_preface(bad)) is .Err(_)
+
+    // Older protocol version byte (e.g. v2) yields explicit UnsupportedProtocolVersion!
+    let old_ver = raw
+    old_ver[4] = 2u8
+    assert match try bspent.runtime.ipc.decode_server_preface(old_ver) {
+        .Err(bspent.runtime.ipc.FrameError.UnsupportedProtocolVersion { found: 2u8, expected: 3u8 }) => true,
+        _ => false,
+    }
 
     // Unknown fields refused on both agent & admin requests
     assert bspent.runtime.ipc.decode_agent_request("{\"op\":\"capabilities\",\"extra\":1}") is .Err(_)
@@ -510,9 +533,9 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
 
             let adm1 = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-shared",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig1",
+                intent_digest: td("dig1"),
                 caller_uid: 1001u32,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -535,7 +558,7 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
                     let _ = bspent.core.work.DispatchedLease.settle(move lease, .Uncertain, false)
                     (w_s, r_s)
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => {
                     assert false
                     ("", "")
                 },
@@ -556,9 +579,9 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
             // Different non-admin UID (2002) submitting exact same work_key & payload MUST get Conflict (never disclose UID 1001's work!)
             let adm_other = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-shared",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig1",
+                intent_digest: td("dig1"),
                 caller_uid: 2002u32,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -573,9 +596,9 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
                 max_local_aborts_per_revision: 3,
             }, 1_700_000_002i64)?
             match move adm_other {
-                .Conflict { .. } => (),
+                .Unauthorized => (),
                 .Admitted(ad_bad) => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad); assert false },
-                .AlreadySettled { .. } | .InFlight { .. } | .Blocked { .. } => assert false,
+                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
             }
 
             // Mark rev 0 NotExecuted, authorize rev 1 referencing rev 0 -> succeeds!
@@ -591,13 +614,13 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
                 reason: .Some("confirmed_absent"),
                 metadata_json: "{}",
             }, 1_700_000_003i64)?
-            let new_rev: u32 = st.authorize_replacement(wid, r0, 0u32, "dig2", 4u32, 1_700_000_004i64)?
+            let new_rev: u32 = st.authorize_replacement(wid, r0, 0u32, td("dig2"), 4u32, 1_700_000_004i64)?
             assert new_rev == 1u32
 
             // Reusing stale rev 0 attempt_ref MUST be refused now that current_revision == 1!
-            let stale_rep = try st.authorize_replacement(wid, r0, 0u32, "dig3", 4u32, 1_700_000_005i64)
+            let stale_rep = try st.authorize_replacement(wid, r0, 0u32, td("dig3"), 4u32, 1_700_000_005i64)
             assert stale_rep is .Err(_)
-            let stale_rep2 = try st.authorize_replacement(wid, r0, 1u32, "dig3", 4u32, 1_700_000_005i64)
+            let stale_rep2 = try st.authorize_replacement(wid, r0, 1u32, td("dig3"), 4u32, 1_700_000_005i64)
             assert stale_rep2 is .Err(_)
             (wid, r0)
         }
@@ -614,9 +637,9 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
                 if (try bspent.runtime.os.fchmod_dir(afd, 0o500u32)) is .Err(_) { assert false }
                 let r = try st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                     work_key: "wk-wfault",
-                    route_name: "charge",
+                    route: "charge",
                     binding_fp: "bfp1",
-                    intent_digest: "dig_wf",
+                    intent_digest: td("dig_wf"),
                     caller_uid: 1001u32,
                     is_admin: false,
                     route_snapshot_json: "{}",
@@ -640,7 +663,7 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
                     let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad)
                     assert false
                 },
-                .Ok(.AlreadySettled { .. }) | .Ok(.InFlight { .. }) | .Ok(.Conflict { .. }) | .Ok(.Blocked { .. }) => assert false,
+                .Ok(.AlreadySettled { .. }) | .Ok(.InFlight { .. }) | .Ok(.Unauthorized) | .Ok(.Conflict { .. }) | .Ok(.WorkIntentMismatch { .. }) | .Ok(.ApprovalDenied { .. }) | .Ok(.ClockDiscontinuity { .. }) | .Ok(.Blocked { .. }) | .Ok(.AllowanceExceeded { .. }) => assert false,
             }
         }
 
@@ -649,7 +672,7 @@ test "cross-UID replay isolation, revision-pinned replacement, and witness_sync_
             let (st_rec, orphans_rec) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
             defer bspent.runtime.store.AuthorityStore.close(move st_rec)
             assert orphans_rec == 0
-            assert st_rec.verify_continuity()?.dispatch_seq == 2u64
+            assert st_rec.verify_continuity()?.admission_seq == 2u64
         }
     }
 }
@@ -714,7 +737,7 @@ test "wire & custody hardening: timeout vs EOF, 64 KiB head cap, read-only excha
         assert bspent.core.redact.contains_secret_echo_in_json(quoted_doc, "abc\"def\\ghi", .Header)
 
         // 6b. Malformed query_param_name (whitespace / CRLF / delimiter) rejected at config parse!
-        let bad_qp_toml: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"tok\"\nallow_query_secret = true\nquery_param_name = \"bad key\"\n[routes.r]\nkind = \"read\"\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+        let bad_qp_toml: str = "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nscheme = \"query_param\"\ncredential_file = \"tok\"\nallow_query_secret = true\nquery_param_name = \"bad key\"\n[routes.r]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/r\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
         assert (try bspent.config.target.parse_target_toml(bad_qp_toml)) is .Err(_)
 
         // 7. Native std.os.Libc.getpeername + sockaddr_decode verifies 127.0.0.1 cleanly!
@@ -783,9 +806,9 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
             let ts: i64 = 1_700_000_000i64 + (idx / 2u64).to_i64() // Intentional equal-timestamp pairs!
             let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-unres-${idx}",
-                route_name: rname,
+                route: rname,
                 binding_fp: "bfp1",
-                intent_digest: "dig-u-${idx}",
+                intent_digest: td("dig-u-${idx}"),
                 caller_uid: caller,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -807,7 +830,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
                     let _ = bspent.core.work.DispatchedLease.settle(move ls, .Uncertain, false)
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
             let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
                 attempt_ref: aref.clone(),
@@ -850,9 +873,9 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
             let ts: i64 = 1_700_001_000i64 + (idx / 3u64).to_i64() // Equal-timestamp triples!
             let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-ok-${idx}",
-                route_name: rname,
+                route: rname,
                 binding_fp: "bfp1",
-                intent_digest: "dig-ok-${idx}",
+                intent_digest: td("dig-ok-${idx}"),
                 caller_uid: caller,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -874,7 +897,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
                     let _ = bspent.core.work.DispatchedLease.settle(move ls, .ValidResponse { receipt_fp: .Some(idx + 1u64) }, false)
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
             let rjson: str = if idx == 0u64 { "{\"big\":\"${"y".repeat(65_536)}\"}" } else { "{\"id\":${idx}}" }
             let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
@@ -897,9 +920,9 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
         let multi_ref: str = {
             let adm_a = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-multi",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig-m",
+                intent_digest: td("dig-m"),
                 caller_uid: 1001u32,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -915,7 +938,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
             }, 1_700_002_000i64)?
             let r1: str = match move adm_a {
                 .Admitted(ad) => { let r: str = ad.attempt_ref.clone(); let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad); r },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
             let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
                 attempt_ref: r1,
@@ -934,9 +957,9 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
 
             let adm_b = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-multi",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig-m",
+                intent_digest: td("dig-m"),
                 caller_uid: 1001u32,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -958,7 +981,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
                     let _ = bspent.core.work.DispatchedLease.settle(move ls, .Accepted { acceptance_id: .Some(9u64), receipt_fp: .None, source: .OperatorAttestation }, false)
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
             let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
                 attempt_ref: r2.clone(),
@@ -1067,9 +1090,9 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
         let inflight_ref: str = {
             let adm_inf = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-inflight-now",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig-inf",
+                intent_digest: td("dig-inf"),
                 caller_uid: 1001u32,
                 is_admin: false,
                 route_snapshot_json: "{}",
@@ -1089,7 +1112,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
                     let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
         }
         let top1 = st.list_works(bspent.runtime.store.ListWorksQuery {
@@ -1159,7 +1182,7 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
         assert filtered.len() > 0u64
         for i in 0..filtered.len() {
             assert filtered[i].caller_uid == 2002u32
-            assert filtered[i].route_name == "refund"
+            assert filtered[i].route == "refund"
             assert filtered[i].updated_at_unix >= 1_700_001_000i64
         }
 
@@ -1178,14 +1201,14 @@ test "store: prepared statements, O(1) committed counters, differential list_wor
 
 test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/duplicates in O(1) and prepared bindings stay clean" {
     provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
-        // 1. Round-trip parity across ALL 4 AgentRequest and ALL 9 AdminRequest variants
+        // 1. Round-trip parity across ALL IPC v3 AgentRequest and AdminRequest variants
         let ag_cases: Vec<bspent.runtime.ipc.AgentRequest> = [
             .Capabilities,
             .Call { route: "charge", work_key: .Some("wk-1"), params_json: "{\"amt\":10}", wait_secs: 30u64 },
             .Call { route: "ping", work_key: .None, params_json: "{}", wait_secs: 0u64 },
-            .Inspect { work_key: "wk-1" },
-            .List { route: .Some("charge"), since_unix: .Some(1_700_000_000i64), limit: .Some(25u64), unresolved: true },
-            .List { route: .None, since_unix: .None, limit: .None, unresolved: false },
+            .InspectWork { work_key: "wk-1" },
+            .List { route: .Some("charge"), since_unix: .Some(1_700_000_000i64), limit: .Some(25u64), scope: .UnresolvedWorks },
+            .List { route: .None, since_unix: .None, limit: .None, scope: .Works },
         ]
         for i in 0..ag_cases.len() {
             let enc: str = bspent.runtime.ipc.encode_agent_request(ag_cases[i])
@@ -1196,8 +1219,12 @@ test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/du
 
         let ad_cases: Vec<bspent.runtime.ipc.AdminRequest> = [
             .Health,
-            .Inspect { work_key: "wk-1" },
-            .List { route: .None, since_unix: .Some(-5i64), limit: .Some(10u64), unresolved: true },
+            .InspectWork { work_key: "wk-1" },
+            .InspectApproval { approval_ref: "apr-1" },
+            .List { route: .None, since_unix: .Some(-5i64), limit: .Some(10u64), scope: .UnresolvedWorks },
+            .List { route: .Some("charge"), since_unix: .None, limit: .Some(20u64), scope: .PendingApprovals },
+            .Approve { approval_ref: "apr-1", confirm: true },
+            .Deny { approval_ref: "apr-1", reason: "amount exceeds policy" },
             .Pause { reason: .Some("maint") },
             .Pause { reason: .None },
             .Resume,
@@ -1233,13 +1260,15 @@ test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/du
         assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"health\",\"\\u006fp\":\"health\"}") is .Err(_)
         assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":[[[[[[[[[[1]]]]]]]]]]}") is .Err(_)
         assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"health\"} extra") is .Err(_)
-        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"inspect\",\"work_key\":\"k\",\"wait_secs\":1}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"inspect_work\",\"work_key\":\"k\",\"wait_secs\":1}") is .Err(_)
         assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":null,\"params_json\":\"{}\",\"wait_secs\":0}") is .Err(_)
         assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":-1}") is .Err(_)
         assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":1.5}") is .Err(_)
         assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"call\",\"route\":\"r\",\"params_json\":\"{}\",\"wait_secs\":121}") is .Err(_)
         assert bspent.runtime.ipc.decode_admin_request(b"{\"op\":\"resolve_accepted\",\"attempt_ref\":\"a\",\"reason\":null,\"confirm\":true}") is .Err(_)
-        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"list\",\"route\":null}") is .Ok(.List { route: .None, since_unix: .None, limit: .None, unresolved: false })
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"list\",\"route\":null,\"scope\":\"works\"}") is .Ok(.List { route: .None, since_unix: .None, limit: .None, scope: .Works })
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"list\",\"scope\":\"pending_approvals\"}") is .Err(_)
+        assert bspent.runtime.ipc.decode_agent_request(b"{\"op\":\"inspect\",\"work_key\":\"wk-1\"}") is .Err(_)
 
         // 4. Prepared-statement error/reuse safety on payload-bearing statements
         let root: str = make_temp_dir("w23_f11_r")?
@@ -1270,9 +1299,9 @@ test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/du
 
         let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
             work_key: "wk-f11",
-            route_name: "charge",
+            route: "charge",
             binding_fp: "bfp1",
-            intent_digest: "dig-f11",
+            intent_digest: td("dig-f11"),
             caller_uid: 1001u32,
             is_admin: false,
             route_snapshot_json: "{}",
@@ -1292,7 +1321,7 @@ test "ipc & store: bounded Pull IPC decoder rejects pathological keys/nesting/du
                 let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
                 r
             },
-            .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => {
+            .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => {
                 assert false
                 ""
             },
@@ -1393,7 +1422,9 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                     defer bsqlite.Database.close(move db)
                     bspent.runtime.store.configure_pragmas_for_test(mut db)?
                     let _ = db.exec(bspent.runtime.store.schema_sql_for_test())?
-                    let _ = db.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'sim-uuid', '/sim_prod', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 0, 0, NULL, '{}', NULL);")?
+                    let _ = db.exec("INSERT INTO authority (id, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, admission_seq, continuity_seq, prev_witness_digest, policy_digest, clock_high_water_unix, clock_discontinuity) VALUES (1, 'sim-uuid', '/sim_prod', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 0, 0, NULL, '0000000000000000000000000000000000000000000000000000000000000000', 1700000000, NULL);")?
+                    let _ = db.exec("INSERT INTO traffic_state (id, server_not_before_unix, restriction_reason, breaker_json) VALUES (1, 0, NULL, '{}');")?
+                    let _ = db.exec("INSERT INTO allowance (id, sum_field, sum_unit_field, sum_unit_value, sum_used) VALUES (1, NULL, NULL, NULL, 0);")?
                 }
 
                 // Modeled external witness sequence lags by 1 across crash after DB commit, repaired on restart.
@@ -1411,9 +1442,9 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                         bspent.runtime.store.configure_pragmas_for_test(mut db)?
                         let ok = match try {
                             db.transaction_immediate { mut tx =>
-                                let _ = tx.exec_params("UPDATE authority SET dispatch_seq = ?1 WHERE id = 1 AND dispatch_seq = ?2;", [bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.Int(s_i - 1i64)])?
-                                let _ = tx.exec_params("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES (?1, ?2, 'charge', 'bfp', 'dig', 0, 1, 1000, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.text("wk-${step}")])?
-                                let _ = tx.exec_params("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES (?1, ?2, 0, ?3, 'admitted', '{}', '{}', '/charge', 'POST', ?4, NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("att-${step}"), bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.text("wf-${step}")])?
+                                let _ = tx.exec_params("UPDATE authority SET admission_seq = ?1, continuity_seq = ?1, prev_witness_digest = '1111111111111111111111111111111111111111111111111111111111111111' WHERE id = 1 AND admission_seq = ?2;", [bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.Int(s_i - 1i64)])?
+                                let _ = tx.exec_params("INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix) VALUES (?1, ?2, 'charge', 'bfp', '0000000000000000000000000000000000000000000000000000000000000000', '0000000000000000000000000000000000000000000000000000000000000000', 0, 1000, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.text("wk-${step}")])?
+                                let _ = tx.exec_params("INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES (?1, ?2, 0, ?3, 'admitted', '{}', '{}', '/charge', 'POST', ?4, '0000000000000000000000000000000000000000000000000000000000000000', 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);", [bsqlite.OwnedVal.text("att-${step}"), bsqlite.OwnedVal.text("wid-${step}"), bsqlite.OwnedVal.Int(s_i), bsqlite.OwnedVal.text("wf-${step}")])?
                                 ()
                             }?
                         } {
@@ -1426,17 +1457,16 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                     }
 
                     // Reopen after power-loss, verify one-step witness repair gap (db_seq == witness_seq + 1),
-                    // run REAL production `has_repairable_attempt_at_seq_db_for_test` + `recover_orphans_db_for_test`,
+                    // run REAL production `recover_orphans_db_for_test`,
                     // and assert exact state & evidence!
                     {
                         let db2 = bsqlite.Database.open_rw_with_key(db_path, key)?
                         defer bsqlite.Database.close(move db2)
                         bspent.runtime.store.configure_pragmas_for_test(mut db2)?
-                        let seq_r = db2.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                        let seq_r = db2.query("SELECT admission_seq FROM authority WHERE id = 1;")?
                         let db_seq: i64 = seq_r.cell(0, 0).get()?.as_i64().get()?
                         assert db_seq == s_i
                         assert db_seq == witness_seq + 1i64
-                        assert bspent.runtime.store.has_repairable_attempt_at_seq_db_for_test(mut db2, step)?
                         witness_seq = db_seq
                         let orphans: u64 = bspent.runtime.store.recover_orphans_db_for_test(mut db2, 1_700_000_001i64)?
                         assert orphans == 1u64
@@ -1461,7 +1491,7 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                         subsector_tear: true,
                     })
                     let enospc_res = try db_f.transaction_immediate { mut tx =>
-                        let _ = tx.exec("UPDATE authority SET dispatch_seq = 99 WHERE id = 1;")?
+                        let _ = tx.exec("UPDATE authority SET admission_seq = 99 WHERE id = 1;")?
                         ()
                     }
                     assert enospc_res is .Err(_)
@@ -1471,7 +1501,7 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                 {
                     let db_chk = bsqlite.Database.open_rw_with_key(db_path, key)?
                     defer bsqlite.Database.close(move db_chk)
-                    let seq_r = db_chk.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                    let seq_r = db_chk.query("SELECT admission_seq FROM authority WHERE id = 1;")?
                     assert seq_r.cell(0, 0).get()?.as_i64().get()? == witness_seq
                     let ic = db_chk.query("PRAGMA integrity_check;")?
                     assert ic.cell(0, 0).get()?.as_str().get()? == "ok"
@@ -1483,7 +1513,7 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
     // Explicit deterministic EIO + drop_dirty_on_sync_eio + subsector_tear sweep across WAL write/sync ops!
     let eio_hits: u64 = 0u64
     let pre_commit_hits: u64 = 0u64
-    for target_eio in 1u64..80u64 {
+    for target_eio in 1u64..160u64 {
         if eio_hits >= 12u64 { break }
         provide {
             std.sim.SimTapeStore(),
@@ -1501,8 +1531,11 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                     let db0 = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
                     defer bsqlite.Database.close(move db0)
                     bspent.runtime.store.configure_pragmas_for_test(mut db0)?
-                    let _ = db0.exec(bspent.runtime.store.schema_sql_for_test())?
-                    let _ = db0.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'eio-uuid', '/sim_eio', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 1, 0, NULL, '{}', NULL);")?
+                    db0.transaction_immediate<()> { mut tx =>
+                        let _ = tx.exec(bspent.runtime.store.schema_sql_for_test())?
+                        let _ = tx.exec("INSERT INTO authority (id, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, admission_seq, continuity_seq, prev_witness_digest, policy_digest, clock_high_water_unix, clock_discontinuity) VALUES (1, 'eio-uuid', '/sim_eio', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 1, 1, '1111111111111111111111111111111111111111111111111111111111111111', '0000000000000000000000000000000000000000000000000000000000000000', 1700000000, NULL);")?
+                        ()
+                    }?
                 }
                 let hit_here: bool = {
                     let db_e = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
@@ -1515,7 +1548,7 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                         subsector_tear: true,
                     })
                     let res = try db_e.transaction_immediate { mut tx =>
-                        let _ = tx.exec("UPDATE authority SET dispatch_seq = 99 WHERE id = 1;")?
+                        let _ = tx.exec("UPDATE authority SET admission_seq = 99 WHERE id = 1;")?
                         ()
                     }
                     std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
@@ -1530,7 +1563,7 @@ test "chaos: SimHost deterministic disk-crash chaos on real production schema & 
                     eio_hits += 1u64
                     let db_after = bsqlite.Database.open_rw_with_key(eio_path, eio_key)?
                     defer bsqlite.Database.close(move db_after)
-                    let seq_r = db_after.query("SELECT dispatch_seq FROM authority WHERE id = 1;")?
+                    let seq_r = db_after.query("SELECT admission_seq FROM authority WHERE id = 1;")?
                     let seq_val: i64 = seq_r.cell(0, 0).get()?.as_i64().get()?
                     // Preserve strict pre-commit proof on the first 3 WAL write/sync fault points,
                     // while allowing post-commit checkpoint EIO (`seq == 99`) on later extended points.
@@ -1602,9 +1635,9 @@ test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspe
         let snap_json: str = "{\"v\":1,\"route\":\"charge\",\"lookup\":null}"
         let adm_f = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
             work_key: "wk-failed-ev",
-            route_name: "charge",
+            route: "charge",
             binding_fp: "bfp1",
-            intent_digest: "dig-fail",
+            intent_digest: td("dig-fail"),
             caller_uid: 1001u32,
             is_admin: false,
             route_snapshot_json: snap_json.clone(),
@@ -1624,16 +1657,16 @@ test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspe
                 let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
                 r
             },
-            .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+            .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
         }
 
         // 2. Admit 5 NEWER settled works AFTER wk-failed-ev to verify pre-LIMIT --unresolved SQL!
         for k in 1u64..6u64 {
             let adm_k = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: "wk-newer-${k}",
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig-n-${k}",
+                intent_digest: td("dig-n-${k}"),
                 caller_uid: 1001u32,
                 is_admin: false,
                 route_snapshot_json: snap_json.clone(),
@@ -1653,7 +1686,7 @@ test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspe
                     let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
                     r
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => { assert false; "" },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => { assert false; "" },
             }
             let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
                 attempt_ref: kref,
@@ -1674,9 +1707,9 @@ test "store: unified failed_evidence_attempts overlay (probe, narrow agent inspe
         // 3. probe_existing_admit sees InFlight WITHOUT overlay, Blocked(Unknown) WITH overlay!
         let probe_req_raw = bspent.runtime.store.AdmitRequest {
             work_key: "wk-failed-ev",
-            route_name: "charge",
+            route: "charge",
             binding_fp: "bfp1",
-            intent_digest: "dig-fail",
+            intent_digest: td("dig-fail"),
             caller_uid: 1001u32,
             is_admin: false,
             route_snapshot_json: snap_json,
@@ -2234,16 +2267,18 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
                 defer bsqlite.Database.close(move db)
                 bspent.runtime.store.configure_pragmas_for_test(mut db)?
                 let _ = db.exec(bspent.runtime.store.schema_sql_for_test())?
-                let _ = db.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'ref-uuid', '/sim_refusal_a', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 0, NULL, '{}', NULL);")?
-                let _ = db.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w1', 'wk1', 'charge', 'bfp', 'd1', 0, 1, 1000, 1700000000, 1700000000);")?
-                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-unk', 'w1', 0, 1, 'unknown', '{}', '{}', '/charge', 'POST', 'wf-1', NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);")?
-                let _ = db.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', 'd2', 0, 1, 1000, 1700000000, 1700000000);")?
-                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO authority (id, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, admission_seq, continuity_seq, prev_witness_digest, policy_digest, clock_high_water_unix, clock_discontinuity) VALUES (1, 'ref-uuid', '/sim_refusal_a', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 2, '1111111111111111111111111111111111111111111111111111111111111111', '0000000000000000000000000000000000000000000000000000000000000000', 1700000000, NULL);")?
+                let _ = db.exec("INSERT INTO traffic_state (id, server_not_before_unix, restriction_reason, breaker_json) VALUES (1, 0, NULL, '{}');")?
+                let _ = db.exec("INSERT INTO allowance (id, sum_field, sum_unit_field, sum_unit_value, sum_used) VALUES (1, NULL, NULL, NULL, 0);")?
+                let _ = db.exec("INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix) VALUES ('w1', 'wk1', 'charge', 'bfp', '0000000000000000000000000000000000000000000000000000000000000001', '0000000000000000000000000000000000000000000000000000000000000000', 0, 1000, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-unk', 'w1', 0, 1, 'unknown', '{}', '{}', '/charge', 'POST', 'wf-1', '0000000000000000000000000000000000000000000000000000000000000000', 0, NULL, NULL, NULL, NULL, NULL, NULL, 0, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', '0000000000000000000000000000000000000000000000000000000000000002', '0000000000000000000000000000000000000000000000000000000000000000', 0, 1000, 1700000000, 1700000000);")?
+                let _ = db.exec("INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', '0000000000000000000000000000000000000000000000000000000000000000', 0, NULL, NULL, NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
 
                 // 1. Business quota & state refusals -> business_refusal=true!
                 let lk_ref = try bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db, "att-unk", 0u32, 1_700_000_010i64)
                 assert match lk_ref { .Err(e) => e.business_refusal && e.msg == "lookup_limit_reached", _ => false }
-                let rep_ref = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db, "w2", "att-ne", 0u32, "d2b", 1u32, .Some(1000u32), 1_700_000_010i64)
+                let rep_ref = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db, "w2", "att-ne", 0u32, td("d2b"), "0000000000000000000000000000000000000000000000000000000000000000", 1u32, .Some(1000u32), 1_700_000_010i64)
                 assert match rep_ref { .Err(e) => e.business_refusal && e.msg == "max_revisions_per_work reached", _ => false }
                 let miss_ref = try bspent.runtime.store.reserve_lookup_budget_db_for_test(mut db, "att-missing", 3u32, 1_700_000_010i64)
                 assert match miss_ref { .Err(e) => e.business_refusal && e.not_found, _ => false }
@@ -2270,12 +2305,14 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
                 defer bsqlite.Database.close(move db_b)
                 bspent.runtime.store.configure_pragmas_for_test(mut db_b)?
                 let _ = db_b.exec(bspent.runtime.store.schema_sql_for_test())?
-                let _ = db_b.exec("INSERT INTO authority (id, schema_version, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, dispatch_seq, server_not_before_unix, restriction_reason, breaker_json, clock_discontinuity) VALUES (1, 1, 'ref-uuid-b', '/sim_refusal_b', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 0, NULL, '{}', NULL);")?
-                let _ = db_b.exec("INSERT INTO works (work_id, work_key, route_name, binding_fp, intent_digest, current_revision, revisions_used, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', 'd2', 0, 1, 1000, 1700000000, 1700000000);")?
-                let _ = db_b.exec("INSERT INTO attempts (attempt_ref, work_id, intent_revision, dispatch_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
+                let _ = db_b.exec("INSERT INTO authority (id, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, admission_seq, continuity_seq, prev_witness_digest, policy_digest, clock_high_water_unix, clock_discontinuity) VALUES (1, 'ref-uuid-b', '/sim_refusal_b', 'https://api.example.com', 'p1', 'cfp', 'bfp', 'running', NULL, 2, 2, '1111111111111111111111111111111111111111111111111111111111111111', '0000000000000000000000000000000000000000000000000000000000000000', 1700000000, NULL);")?
+                let _ = db_b.exec("INSERT INTO traffic_state (id, server_not_before_unix, restriction_reason, breaker_json) VALUES (1, 0, NULL, '{}');")?
+                let _ = db_b.exec("INSERT INTO allowance (id, sum_field, sum_unit_field, sum_unit_value, sum_used) VALUES (1, NULL, NULL, NULL, 0);")?
+                let _ = db_b.exec("INSERT INTO works (work_id, work_key, route, binding_fp, intent_digest, params_digest, current_revision, caller_uid, created_at_unix, updated_at_unix) VALUES ('w2', 'wk2', 'charge', 'bfp', '0000000000000000000000000000000000000000000000000000000000000002', '0000000000000000000000000000000000000000000000000000000000000000', 0, 1000, 1700000000, 1700000000);")?
+                let _ = db_b.exec("INSERT INTO attempts (attempt_ref, work_id, revision, admission_seq, state, route_snapshot_json, request_canonical_json, resolved_path, method, idempotency_key, policy_digest, sum_debit, approval_ref, approved_by_uid, receipt_fp, receipt_json, acceptance_id, nonexec_id, lookup_count, created_at_unix, updated_at_unix) VALUES ('att-ne', 'w2', 0, 2, 'not_executed', '{}', '{}', '/charge', 'POST', 'wf-2', '0000000000000000000000000000000000000000000000000000000000000000', 0, NULL, NULL, NULL, NULL, NULL, 'ne-1', 0, 1700000000, 1700000000);")?
 
                 std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 1u64, drop_dirty_on_sync_eio: true, subsector_tear: false })
-                let rep_fault = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b, "w2", "att-ne", 0u32, "d2c", 5u32, .Some(1000u32), 1_700_000_020i64)
+                let rep_fault = try bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b, "w2", "att-ne", 0u32, td("d2c"), "0000000000000000000000000000000000000000000000000000000000000000", 5u32, .Some(1000u32), 1_700_000_020i64)
                 std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
                 assert match rep_fault { .Err(e) => !e.business_refusal, _ => false }
             }
@@ -2284,7 +2321,7 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
                 let db_b_rec = bsqlite.Database.open_rw_with_key("/sim_refusal_b/effects.sqlite3", key)?
                 defer bsqlite.Database.close(move db_b_rec)
                 bspent.runtime.store.configure_pragmas_for_test(mut db_b_rec)?
-                assert bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b_rec, "w2", "att-ne", 0u32, "d2c", 5u32, .Some(1000u32), 1_700_000_025i64)? == 1u32
+                assert bspent.runtime.store.authorize_replacement_audited_db_for_test(mut db_b_rec, "w2", "att-ne", 0u32, td("d2c"), "0000000000000000000000000000000000000000000000000000000000000000", 5u32, .Some(1000u32), 1_700_000_025i64)? == 1u32
             }
         }
     }
@@ -2312,9 +2349,9 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
         for i in 0..6 {
             let ad = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
                 work_key: keys[i].clone(),
-                route_name: "charge",
+                route: "charge",
                 binding_fp: "bfp1",
-                intent_digest: "dig-${i}",
+                intent_digest: td("dig-${i}"),
                 caller_uid: 1000u32,
                 is_admin: true,
                 route_snapshot_json: "{}",
@@ -2348,7 +2385,7 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
                         metadata_json: "{}",
                     }, ts_vals[i])?
                 },
-                .AlreadySettled { .. } | .InFlight { .. } | .Conflict { .. } | .Blocked { .. } => assert false,
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
             }
         }
 
@@ -2394,5 +2431,1247 @@ test "sqlite boundary: typed StoreRefusal never masks real bsqlite storage fault
         assert tied_wids[0] < tied_wids[1]
         assert tied_wids[1] < tied_wids[2]
         assert tied_wids[2] < tied_wids[3]
+    }
+}
+
+test "clean-break storage & witness contracts: SCHEMA_SQL sha256, non-mutating pre-WAL format refusal, live readonly peek & strict_i64" {
+    // 1. Exact 7-table STRICT DDL SHA-256 lockstep verification!
+    let ddl_b: [u8] = bspent.runtime.store.schema_sql_for_test()
+    let ddl_hex: str = std.enc.hex_32(std.crypto.sha256(ddl_b))
+    assert ddl_hex == "bf658d199eb0fcc45928053ccc667d96a15f904e99d6e372d7fb1a727a7cdc0c"
+
+    // 2. strict_i64 & parse_strict integer range edge cases (-0, -0.0, 1.0, 1e2, i64::MIN/MAX, >u64::MAX)
+    let v_neg0 = bspent.core.json_strict.parse_strict("-0")?
+    assert bspent.core.json_strict.strict_i64(v_neg0) == .None
+    let v_min = bspent.core.json_strict.parse_strict("-9223372036854775808")?
+    assert bspent.core.json_strict.strict_i64(v_min) == .Some(std.i64.MIN)
+    let v_max = bspent.core.json_strict.parse_strict("9223372036854775807")?
+    assert bspent.core.json_strict.strict_i64(v_max) == .Some(std.i64.MAX)
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("-0.0")?) == .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("1.0")?) == .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("1e2")?) == .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("\"42\"")?) == .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("9223372036854775808")?) == .None
+    assert (try bspent.core.json_strict.parse_strict("18446744073709551616")) is .Err(bspent.core.json_strict.JsonStrictError.IntegerOutOfRange)
+    assert (try bspent.core.json_strict.parse_strict("-9223372036854775809")) is .Err(bspent.core.json_strict.JsonStrictError.IntegerOutOfRange)
+
+    // 3. Little-endian fingerprint_u64_domain matches first 8 bytes of SHA-256(domain || 0x00 || payload)
+    let fp_val: u64 = bspent.core.json_strict.fingerprint_u64_domain("wf.receipt.v1", "{\"ok\":true}")
+    let expected_buf = std.bytes.Bytes.with_capacity(64u64)
+    expected_buf.push_str("wf.receipt.v1")
+    expected_buf.push_byte(0u8)
+    expected_buf.push_str("{\"ok\":true}")
+    let dig = std.crypto.sha256(expected_buf.view_of())
+    let le_u64: u64 = dig[0].to_u64()
+        | (dig[1].to_u64() << 8)
+        | (dig[2].to_u64() << 16)
+        | (dig[3].to_u64() << 24)
+        | (dig[4].to_u64() << 32)
+        | (dig[5].to_u64() << 40)
+        | (dig[6].to_u64() << 48)
+        | (dig[7].to_u64() << 56)
+    assert fp_val == le_u64
+
+    // 4. Witness header & field strictness
+    assert (try bspent.runtime.witness.parse_witness_bytes(b"WF-WITNESS-1\n{}")) is .Err(_)
+    assert (try bspent.runtime.witness.parse_witness_bytes(b"WF-WITNESS-2\n{\"authority_uuid\":\"u\",\"continuity_seq\":0,\"admission_seq\":0,\"authority_digest\":\"a\",\"allowance_digest\":\"b\",\"approvals_digest\":\"c\",\"extra\":1}\n")) is .Err(_)
+
+    // 5. Non-mutating pre-WAL format & schema checks (wrong application_id, wrong user_version, tampered sqlite_schema)
+    provide { std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live, bspent.runtime.os.PosixSys, std.os.Libc } {
+        let key = std.crypto.SipKey.random()?
+
+        // a) Wrong application_id on non-WAL DB -> refused without mutating bytes or creating -wal/-shm!
+        {
+            let root: str = make_temp_dir("cb_appid_r")?
+            let anchor: str = make_temp_dir("cb_appid_a")?
+            defer cleanup_dir(root)
+            defer cleanup_dir(anchor)
+            let db_p: str = "${root}/effects.sqlite3"
+            {
+                let db = bsqlite.Database.open_rw_with_key(db_p, key)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("PRAGMA application_id = 12345; PRAGMA user_version = 2; CREATE TABLE t (x INTEGER);")?
+            }
+            {
+                let rfd = bspent.runtime.os.open_dir_nofollow(root)?
+                defer bspent.runtime.os.close_dir_quiet(move rfd)
+                let fd = bspent.runtime.os.openat_nofollow_rdonly(rfd, "effects.sqlite3", true)?
+                defer bspent.runtime.os.close_fd_quiet(move fd)
+                bspent.runtime.os.fchmod_fd(fd, 0o600u32)?
+            }
+            let before_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            let open_res = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+            assert_open_err(move open_res)
+            let after_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            assert before_bytes == after_bytes
+            assert !(std.sys.Fs.exists("${db_p}-wal")?)
+            assert !(std.sys.Fs.exists("${db_p}-shm")?)
+        }
+
+        // b) Wrong user_version (e.g. old v1) -> refused without mutating bytes!
+        {
+            let root: str = make_temp_dir("cb_ver_r")?
+            let anchor: str = make_temp_dir("cb_ver_a")?
+            defer cleanup_dir(root)
+            defer cleanup_dir(anchor)
+            let db_p: str = "${root}/effects.sqlite3"
+            {
+                let db = bsqlite.Database.open_rw_with_key(db_p, key)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("PRAGMA application_id = 1464222808; PRAGMA user_version = 1; CREATE TABLE t (x INTEGER);")?
+            }
+            {
+                let rfd = bspent.runtime.os.open_dir_nofollow(root)?
+                defer bspent.runtime.os.close_dir_quiet(move rfd)
+                let fd = bspent.runtime.os.openat_nofollow_rdonly(rfd, "effects.sqlite3", true)?
+                defer bspent.runtime.os.close_fd_quiet(move fd)
+                bspent.runtime.os.fchmod_fd(fd, 0o600u32)?
+            }
+            let before_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            let open_res = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+            assert_open_err(move open_res)
+            let after_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            assert before_bytes == after_bytes
+            assert !(std.sys.Fs.exists("${db_p}-wal")?)
+        }
+
+        // c) Right application_id + user_version=2, but tampered sqlite_schema (extra table) -> refused without mutating bytes!
+        {
+            let root: str = make_temp_dir("cb_ddl_r")?
+            let anchor: str = make_temp_dir("cb_ddl_a")?
+            defer cleanup_dir(root)
+            defer cleanup_dir(anchor)
+            let db_p: str = "${root}/effects.sqlite3"
+            {
+                let db = bsqlite.Database.open_rw_with_key(db_p, key)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec(bspent.runtime.store.schema_sql_for_test())?
+                let _ = db.exec("PRAGMA application_id = 1464222808; PRAGMA user_version = 2; CREATE TABLE rogue (x INTEGER) STRICT;")?
+            }
+            {
+                let rfd = bspent.runtime.os.open_dir_nofollow(root)?
+                defer bspent.runtime.os.close_dir_quiet(move rfd)
+                let fd = bspent.runtime.os.openat_nofollow_rdonly(rfd, "effects.sqlite3", true)?
+                defer bspent.runtime.os.close_fd_quiet(move fd)
+                bspent.runtime.os.fchmod_fd(fd, 0o600u32)?
+            }
+            let before_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            let open_res = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+            assert_open_err(move open_res)
+            let after_bytes: Vec<u8> = std.sys.Fs.read(db_p)?
+            assert before_bytes == after_bytes
+            assert !(std.sys.Fs.exists("${db_p}-wal")?)
+        }
+
+        // d) peek_existing_admission_seq_readonly works while live WAL AuthorityStore is open!
+        {
+            let root: str = make_temp_dir("cb_peek_r")?
+            let anchor: str = make_temp_dir("cb_peek_a")?
+            defer cleanup_dir(root)
+            defer cleanup_dir(anchor)
+            assert bspent.runtime.store.AuthorityStore.peek_existing_admission_seq_readonly(root) == .None
+            let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "cfp", .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st)
+            assert bspent.runtime.store.AuthorityStore.peek_existing_admission_seq_readonly(root) == .Some(0u64)
+            let adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+                work_key: "wk-peek-1",
+                route: "charge",
+                binding_fp: "bfp1",
+                intent_digest: td("dig-peek-1"),
+                caller_uid: 1000u32,
+                is_admin: true,
+                route_snapshot_json: "{}",
+                request_canonical_json: "{}",
+                resolved_path: "/charge",
+                method: "POST",
+                idempotency_key: .None,
+                max_unresolved_attempts: 5u32,
+                max_work_keys: 100u64,
+                max_attempts_per_work: 8u32,
+                max_revisions_per_work: 4u32,
+                max_local_aborts_per_revision: 3u32,
+            }, 1_700_000_000i64)?
+            match move adm {
+                .Admitted(ad) => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad) },
+                .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
+            }
+            assert bspent.runtime.store.AuthorityStore.peek_existing_admission_seq_readonly(root) == .Some(1u64)
+        }
+    }
+}
+
+
+priv const C4_TEST_TOML: str = r#"
+[target]
+origin = "https://api.example.com"
+operator_uid = 501
+
+[allowance.admissions]
+limit = 10
+
+[allowance.sum]
+field = "amount"
+unit_field = "currency"
+unit_value = "usd"
+limit = 5000
+
+[routes.pay]
+kind = "mutation"
+method = "POST"
+path = "/pay"
+body_required = ["amount", "currency"]
+body_allowed = ["amount", "currency"]
+idempotency_key_header = "Idempotency-Key"
+success_statuses = [200]
+response = "json"
+receipt_pointer = "/id"
+
+[routes.pay.body_bounds]
+amount = { min_int = 1, max_int = 4000 }
+currency = { enum = ["usd"] }
+
+[routes.pay.approval]
+ttl_secs = 600
+above = { field = "amount", value = 1000 }
+"#
+
+test "c4 approval storage: witnessed lifecycle, linear AuthorizedDispatch, deny-while-paused, privacy boundary, clock clamping, rotation drift & self-replace refusal" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let cfg = bspent.config.target.parse_target_toml(C4_TEST_TOML)?
+        let pdig: str = cfg.policy_digest()
+        let .Some(route) = cfg.find_route("pay") else { assert false; return }
+
+        let root: str = make_temp_dir("c4_life_r")?
+        let anchor: str = make_temp_dir("c4_life_a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+
+        let st = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+            canonical_root: root.clone(),
+            target_origin: cfg.origin.raw.clone(),
+            credential_fp: "cfp-1",
+            policy_digest: pdig.clone(),
+            sum_domain: cfg.sum_domain_tuple(),
+            anchor_override: .Some(anchor.clone()),
+        })?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+
+        // Activate to running with binding_fp = "bfp-1"
+        let auth0 = st.load_authority()?
+        assert st.commit_guarded_binding(bspent.runtime.store.GuardedBindingUpdate {
+            authority_uuid: auth0.authority_uuid.clone(),
+            target_origin: cfg.origin.raw.clone(),
+            prior_lifecycle: .Unbound,
+            prior_principal_id: .None,
+            prior_binding_fp: .None,
+            prior_credential_fp: "cfp-1",
+            new_principal_id: .Some("\"acct-1\""),
+            new_binding_fp: .Some("bfp-1"),
+            new_credential_fp: "cfp-1",
+            next_lifecycle: .Running,
+            clear_pause_reason: true,
+            reset_breaker_json: .None,
+            clear_clock_discontinuity_to: .None,
+            now_unix: 1_700_000_000i64,
+        })?
+
+        let now0: i64 = 1_700_000_100i64
+        let proj = bspent.config.route.project_request_for_route(cfg, route, "bfp-1", .Some("wk-c4-1"), "{\"amount\":2500,\"currency\":\"usd\"}")?
+        let wid1: str = "wrk-00000000-0000-4000-8000-000000000011"
+        let ik1: str = bspent.config.route.derive_idempotency_key(auth0.authority_uuid, wid1, 0u32)
+        let rp1 = bspent.config.route.build_request_projection(cfg, route, proj, .Some(ik1.clone()))
+        let frozen1 = bspent.runtime.approval.FrozenRequest {
+            work_id: wid1.clone(),
+            revision: 0i64,
+            prior_attempt_ref: .None,
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            intent_digest: proj.intent_digest.clone(),
+            sum_debit: proj.sum_debit,
+            threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 1000i64 }),
+            canonical_params: proj.canonical_params.clone(),
+            projection: rp1,
+        }
+
+        // Verify strict FrozenRequest decode rejects tampering & unknown fields
+        let (f_json, f_dig) = bspent.runtime.approval.encode_frozen_request(frozen1)
+        assert bspent.runtime.approval.decode_and_verify_frozen_request(f_json, f_dig)? == frozen1
+        assert (try bspent.runtime.approval.decode_and_verify_frozen_request(f_json, td("wrong-dig"))) is Result.Err(_)
+        assert (try bspent.runtime.approval.decode_and_verify_frozen_request(" ${f_json}", f_dig)) is Result.Err(_)
+
+        // 1. Create pending approval & verify idempotent reuse, conflict, unauthorized, Phase B, stats, list & inspect
+        let cr1 = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-1",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0,
+            frozen: frozen1.clone(),
+            limits: cfg.limits.clone(),
+        })?
+        let apr1: str = match cr1 {
+            .Created { approval_ref, expires_at_unix } => {
+                assert approval_ref.starts_with("apr-")
+                assert expires_at_unix == now0 + 600i64
+                approval_ref
+            },
+            _ => { assert false; "" },
+        }
+
+        // Idempotent reuse with same caller/route/params
+        let cr1_re = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-1",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0 + 5i64,
+            frozen: frozen1.clone(),
+            limits: cfg.limits.clone(),
+        })?
+        assert cr1_re is .Reused { .. }
+
+        // Cross-UID caller on same work_key -> Unauthorized
+        let cr1_uid = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-1",
+            route: "pay",
+            caller_uid: 2002u32,
+            params_digest: proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0 + 5i64,
+            frozen: frozen1.clone(),
+            limits: cfg.limits.clone(),
+        })?
+        assert cr1_uid is .Unauthorized
+
+        // Phase B lookup + health stats + list + admin inspect
+        let pb = st.lookup_approval_phase_b(bspent.runtime.store.PhaseBApprovalLookup {
+            work_key: "wk-c4-1",
+            caller_uid: 1001u32,
+            route: "pay",
+            params_digest: proj.params_digest.clone(),
+            effective_now: now0 + 10i64,
+        })?
+        assert pb is .ExistingPending { .. }
+
+        let hstats = st.approval_health_stats(now0 + 10i64)?
+        assert hstats.pending_count == 1u64
+        assert hstats.retained_count == 1u64
+        assert hstats.non_evictable_count == 1u64
+        assert hstats.frozen_bytes_used == f_json.len()
+        assert hstats.oldest_pending_age_secs == .Some(10u64)
+
+        let plist = st.list_pending_approvals_admin(bspent.runtime.store.ListApprovalsQuery {
+            route_filter: .Some("pay"),
+            since_unix: .None,
+            limit: 10u64,
+            effective_now: now0 + 10i64,
+        })?
+        assert plist.len() == 1u64 && plist[0u64].approval_ref == apr1 && plist[0u64].sum_debit == 2500i64
+
+        let .Some(insp_live) = st.inspect_approval_admin(bspent.runtime.store.InspectApprovalQuery {
+            approval_ref: apr1.clone(),
+            effective_now: now0 + 10i64,
+            sum_unit_value: .Some("usd"),
+            limits: cfg.limits.clone(),
+        })? else { assert false; return }
+        assert insp_live.contains("\"state\":\"pending\"") && insp_live.contains("\"debit\":2500")
+
+        // Ordinary admission MUST NOT bypass an active pending approval on the same work_key!
+        let bypass_adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+            work_key: "wk-c4-1",
+            route: "pay",
+            binding_fp: "bfp-1",
+            intent_digest: proj.intent_digest.clone(),
+            params_digest: proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            sum_debit: 500i64,
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_snapshot_json: route.historical_contract_json.clone(),
+            request_canonical_json: proj.canonical_body.clone(),
+            resolved_path: proj.path_and_query.clone(),
+            method: "POST",
+            idempotency_key: .None,
+            max_unresolved_attempts: 5u32,
+            max_work_keys: 100u64,
+            max_attempts_per_work: 8u32,
+            max_revisions_per_work: 4u32,
+            max_local_aborts_per_revision: 3u32,
+        }, now0 + 15i64)?
+        match move bypass_adm {
+            .Conflict { .. } => (),
+            .Admitted(ad_bad) => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad); assert false },
+            .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .WorkIntentMismatch { .. } | .ApprovalDenied { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
+        }
+
+        // 2. Self-approval (operator_uid == caller_uid) refused; distinct operator consumes once and mints linear AuthorizedDispatch!
+        let self_app = st.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: apr1.clone(),
+            operator_uid: 1001u32,
+            effective_now: now0 + 20i64,
+            loaded_policy_digest: pdig.clone(),
+            live_binding_fp: "bfp-1",
+            live_credential_fp: "cfp-1",
+            cfg: cfg.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        match move self_app {
+            .Unauthorized => (),
+            .Admitted { dispatch, .. } => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch); assert false },
+            .NotFound | .AlreadyConsumed { .. } | .Denied { .. } | .Invalidated { .. } | .Expired { .. } | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } => assert false,
+        }
+
+        let ok_app = st.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: apr1.clone(),
+            operator_uid: 501u32,
+            effective_now: now0 + 25i64,
+            loaded_policy_digest: pdig.clone(),
+            live_binding_fp: "bfp-1",
+            live_credential_fp: "cfp-1",
+            cfg: cfg.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        let att1_ref: str = match move ok_app {
+            .Admitted { dispatch, work_key, .. } => {
+                assert work_key == "wk-c4-1"
+                assert dispatch.approved_by_uid == .Some(501u32)
+                assert dispatch.idempotency_key == .Some(ik1.clone())
+                let r: str = dispatch.attempt_ref.clone()
+                let tk = bspent.runtime.store.AuthorizedDispatch.into_ticket(move dispatch)
+                let lease = bspent.core.work.WriteTicket.dispatch_wire(move tk)
+                let _ = bspent.core.work.DispatchedLease.settle(move lease, .NotExecuted { nonexec_id: 1u64 }, false)
+                r
+            },
+            .NotFound | .AlreadyConsumed { .. } | .Denied { .. } | .Invalidated { .. } | .Expired { .. } | .Unauthorized | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } => { assert false; "" },
+        }
+        let _ = st.record_evidence(bspent.runtime.store.EvidenceWriteInput {
+            attempt_ref: att1_ref.clone(),
+            evidence: .NotExecuted { nonexec_id: 1u64 },
+            kind_label: "not_executed",
+            value_id: .Some("absent-1"),
+            receipt_json: .None,
+            source: "operator",
+            provenance: "operator",
+            operator_uid: .Some(501u32),
+            reason: .Some("verified absent"),
+            metadata_json: "{}",
+        }, now0 + 30i64)?
+        assert st.load_allowance()?.sum_used == 2500i64
+
+        // Second approve returns AlreadyConsumed & admin inspect returns consumed view with attempt!
+        let dup_app = st.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: apr1.clone(),
+            operator_uid: 501u32,
+            effective_now: now0 + 35i64,
+            loaded_policy_digest: pdig.clone(),
+            live_binding_fp: "bfp-1",
+            live_credential_fp: "cfp-1",
+            cfg: cfg.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        match move dup_app {
+            .AlreadyConsumed { attempt_ref, .. } => assert attempt_ref == att1_ref,
+            .Admitted { dispatch, .. } => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch); assert false },
+            .NotFound | .Denied { .. } | .Invalidated { .. } | .Expired { .. } | .Unauthorized | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } => assert false,
+        }
+        let .Some(insp_cons) = st.inspect_approval_admin(bspent.runtime.store.InspectApprovalQuery {
+            approval_ref: apr1.clone(),
+            effective_now: now0 + 35i64,
+            sum_unit_value: .Some("usd"),
+            limits: cfg.limits.clone(),
+        })? else { assert false; return }
+        assert insp_cons.contains("\"state\":\"consumed\"") && insp_cons.contains(att1_ref)
+
+        // 3. Self-replacement refused on approval-gated route; distinct operator succeeds!
+        let rep_proj = bspent.config.route.project_request_for_route(cfg, route, "bfp-1", .Some("wk-c4-1"), "{\"amount\":1200,\"currency\":\"usd\"}")?
+        let self_rep = st.admit_operator_replacement_witnessed(bspent.runtime.store.ReplacementAdmitRequest {
+            prior_attempt_ref: att1_ref.clone(),
+            operator_uid: 1001u32,
+            configured_operator_uid: cfg.operator_uid,
+            approved_by_uid: .Some(1001u32),
+            binding_fp: "bfp-1",
+            policy_digest: pdig.clone(),
+            route: route.clone(),
+            projected: rep_proj.clone(),
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            limits: cfg.limits.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+            now_unix: now0 + 40i64,
+        })?
+        match move self_rep {
+            .Refused(_) => (),
+            .Admitted { dispatch, .. } => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch); assert false },
+            .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } | .BlockedDisposition { .. } => assert false,
+        }
+        let ok_rep = st.admit_operator_replacement_witnessed(bspent.runtime.store.ReplacementAdmitRequest {
+            prior_attempt_ref: att1_ref.clone(),
+            operator_uid: 501u32,
+            configured_operator_uid: cfg.operator_uid,
+            approved_by_uid: .Some(501u32),
+            binding_fp: "bfp-1",
+            policy_digest: pdig.clone(),
+            route: route.clone(),
+            projected: rep_proj.clone(),
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            limits: cfg.limits.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+            now_unix: now0 + 45i64,
+        })?
+        match move ok_rep {
+            .Admitted { dispatch, .. } => {
+                assert dispatch.revision == 1u32 && dispatch.approved_by_uid == .Some(501u32)
+                let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch)
+            },
+            .Refused(_) | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } | .BlockedDisposition { .. } => assert false,
+        }
+        assert st.load_allowance()?.sum_used == 3700i64
+
+        // 4. Deny-while-paused, denial privacy boundary, denied blocks ordinary admit, rotation drift, clock clamping!
+        let proj2 = bspent.config.route.project_request_for_route(cfg, route, "bfp-1", .Some("wk-c4-deny"), "{\"amount\":1100,\"currency\":\"usd\"}")?
+        let wid2: str = "wrk-00000000-0000-4000-8000-000000000022"
+        let rp2 = bspent.config.route.build_request_projection(cfg, route, proj2, .Some(bspent.config.route.derive_idempotency_key(auth0.authority_uuid, wid2, 0u32)))
+        let frozen2 = bspent.runtime.approval.FrozenRequest {
+            work_id: wid2,
+            revision: 0i64,
+            prior_attempt_ref: .None,
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            intent_digest: proj2.intent_digest.clone(),
+            sum_debit: proj2.sum_debit,
+            threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 1000i64 }),
+            canonical_params: proj2.canonical_params.clone(),
+            projection: rp2,
+        }
+        let cr2 = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-deny",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: proj2.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0 + 5000i64,
+            frozen: frozen2,
+            limits: cfg.limits.clone(),
+        })?
+        let apr2: str = match cr2 { .Created { approval_ref, .. } => approval_ref, _ => { assert false; "" } }
+
+        // Pause target, then deny MUST STILL SUCCEED!
+        let cur_a = st.load_authority()?
+        st.save_authority(bspent.runtime.store.AuthorityRow { lifecycle: .Paused, pause_reason: .Some("ops_pause"), ..cur_a })?
+        let den_out = st.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: apr2.clone(),
+            operator_uid: 501u32,
+            reason: "private_ops_reason",
+            effective_now: now0 + 5010i64, // deliberately future-stamped to verify clamp on resume!
+            cfg: cfg.clone(),
+        })?
+        assert den_out is .Denied { .. }
+
+        // Denial privacy boundary: agent view omits reason/operator_uid/decided_at_unix; admin includes them!
+        let .Some(ag_sum) = st.load_active_approval_summary(bspent.runtime.store.ActiveApprovalSummaryQuery {
+            work_key: "wk-c4-deny",
+            viewer_uid: 1001u32,
+            can_view_any_caller: false,
+            include_private_denial: false,
+            effective_now: now0 + 5010i64,
+        })? else { assert false; return }
+        assert ag_sum.state == "denied" && ag_sum.reason is .None && ag_sum.operator_uid is .None && ag_sum.decided_at_unix is .None
+
+        let .Some(ad_sum) = st.load_active_approval_summary(bspent.runtime.store.ActiveApprovalSummaryQuery {
+            work_key: "wk-c4-deny",
+            viewer_uid: 501u32,
+            can_view_any_caller: true,
+            include_private_denial: true,
+            effective_now: now0 + 5010i64,
+        })? else { assert false; return }
+        assert ad_sum.reason == .Some("private_ops_reason") && ad_sum.operator_uid == .Some(501u32)
+
+        // Ordinary admission on a denied work_key returns ApprovalDenied!
+        let den_adm = st.admit_for_wire(bspent.runtime.store.AdmitRequest {
+            work_key: "wk-c4-deny",
+            route: "pay",
+            binding_fp: "bfp-1",
+            intent_digest: proj2.intent_digest.clone(),
+            params_digest: proj2.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            sum_debit: 500i64,
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            caller_uid: 1001u32,
+            is_admin: false,
+            route_snapshot_json: route.historical_contract_json.clone(),
+            request_canonical_json: proj2.canonical_body.clone(),
+            resolved_path: proj2.path_and_query.clone(),
+            method: "POST",
+            idempotency_key: .None,
+            max_unresolved_attempts: 5u32,
+            max_work_keys: 100u64,
+            max_attempts_per_work: 8u32,
+            max_revisions_per_work: 4u32,
+            max_local_aborts_per_revision: 3u32,
+        }, now0 + 5010i64)?
+        match move den_adm {
+            .ApprovalDenied { approval_ref, .. } => assert approval_ref == apr2,
+            .Admitted(ad_bad) => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad_bad); assert false },
+            .AlreadySettled { .. } | .InFlight { .. } | .Unauthorized | .Conflict { .. } | .WorkIntentMismatch { .. } | .ClockDiscontinuity { .. } | .Blocked { .. } | .AllowanceExceeded { .. } => assert false,
+        }
+
+        // Unpause, create pending approval apr3, then latch clock_discontinuity -> blocks deny/approve/create;
+        // then resume clears clock_discontinuity, invalidates apr3 (clock_discontinuity_reset), and clamps apr2!
+        let cur_a2 = st.load_authority()?
+        st.save_authority(bspent.runtime.store.AuthorityRow { lifecycle: .Running, pause_reason: .None, ..cur_a2 })?
+        let proj3 = bspent.config.route.project_request_for_route(cfg, route, "bfp-1", .Some("wk-c4-clk"), "{\"amount\":1100,\"currency\":\"usd\"}")?
+        let wid3: str = "wrk-00000000-0000-4000-8000-000000000033"
+        let rp3 = bspent.config.route.build_request_projection(cfg, route, proj3, .Some(bspent.config.route.derive_idempotency_key(auth0.authority_uuid, wid3, 0u32)))
+        let cr3 = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-clk",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: proj3.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0 + 60i64,
+            frozen: bspent.runtime.approval.FrozenRequest {
+                work_id: wid3,
+                revision: 0i64,
+                prior_attempt_ref: .None,
+                binding_fp: "bfp-1",
+                credential_fp: "cfp-1",
+                intent_digest: proj3.intent_digest.clone(),
+                sum_debit: proj3.sum_debit,
+                threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 1000i64 }),
+                canonical_params: proj3.canonical_params.clone(),
+                projection: rp3,
+            },
+            limits: cfg.limits.clone(),
+        })?
+        let apr3: str = match cr3 { .Created { approval_ref, .. } => approval_ref, _ => { assert false; "" } }
+
+        let cur_a3 = st.load_authority()?
+        st.save_authority(bspent.runtime.store.AuthorityRow { clock_discontinuity: .Some("wall_clock_backward_90s"), ..cur_a3 })?
+        assert (st.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: apr3.clone(),
+            operator_uid: 501u32,
+            reason: "blocked",
+            effective_now: now0 + 70i64,
+            cfg: cfg.clone(),
+        })?) is .ClockDiscontinuity(_)
+
+        let reset_now: i64 = now0 + 100i64
+        let auth_pre_res = st.load_authority()?
+        assert st.commit_guarded_binding(bspent.runtime.store.GuardedBindingUpdate {
+            authority_uuid: auth_pre_res.authority_uuid.clone(),
+            target_origin: cfg.origin.raw.clone(),
+            prior_lifecycle: .Running,
+            prior_principal_id: .Some("\"acct-1\""),
+            prior_binding_fp: .Some("bfp-1"),
+            prior_credential_fp: "cfp-1",
+            new_principal_id: .Some("\"acct-1\""),
+            new_binding_fp: .Some("bfp-1"),
+            new_credential_fp: "cfp-1",
+            next_lifecycle: .Running,
+            clear_pause_reason: true,
+            reset_breaker_json: .None,
+            clear_clock_discontinuity_to: .Some(reset_now),
+            now_unix: reset_now,
+        })?
+
+        // apr3 invalidated with clock_discontinuity_reset; apr2 clamped from (now0+5600) down to (reset_now+600)!
+        let .Some(i_apr3) = st.inspect_approval_admin(bspent.runtime.store.InspectApprovalQuery {
+            approval_ref: apr3,
+            effective_now: reset_now + 1i64,
+            sum_unit_value: .Some("usd"),
+            limits: cfg.limits.clone(),
+        })? else { assert false; return }
+        assert i_apr3.contains("\"state\":\"invalidated\"") && i_apr3.contains("\"reason\":\"clock_discontinuity_reset\"")
+
+        let .Some(clamped_sum) = st.load_active_approval_summary(bspent.runtime.store.ActiveApprovalSummaryQuery {
+            work_key: "wk-c4-deny",
+            viewer_uid: 501u32,
+            can_view_any_caller: true,
+            include_private_denial: true,
+            effective_now: reset_now + 1i64,
+        })? else { assert false; return }
+        assert clamped_sum.expires_at_unix == reset_now + 600i64
+
+        // activate_rotated_credential invalidates pending approvals with credential_drift!
+        let proj4 = bspent.config.route.project_request_for_route(cfg, route, "bfp-1", .Some("wk-c4-rot"), "{\"amount\":1100,\"currency\":\"usd\"}")?
+        let wid4: str = "wrk-00000000-0000-4000-8000-000000000044"
+        let rp4 = bspent.config.route.build_request_projection(cfg, route, proj4, .Some(bspent.config.route.derive_idempotency_key(auth0.authority_uuid, wid4, 0u32)))
+        let cr4 = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-c4-rot",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: proj4.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-1",
+            credential_fp: "cfp-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: reset_now + 5i64,
+            frozen: bspent.runtime.approval.FrozenRequest {
+                work_id: wid4,
+                revision: 0i64,
+                prior_attempt_ref: .None,
+                binding_fp: "bfp-1",
+                credential_fp: "cfp-1",
+                intent_digest: proj4.intent_digest.clone(),
+                sum_debit: proj4.sum_debit,
+                threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 1000i64 }),
+                canonical_params: proj4.canonical_params.clone(),
+                projection: rp4,
+            },
+            limits: cfg.limits.clone(),
+        })?
+        let apr4: str = match cr4 { .Created { approval_ref, .. } => approval_ref, _ => { assert false; "" } }
+        assert st.activate_rotated_credential(bspent.runtime.store.RotateCredentialInput {
+            authority_uuid: auth0.authority_uuid.clone(),
+            target_origin: cfg.origin.raw.clone(),
+            principal_id: "\"acct-1\"",
+            binding_fp: "bfp-1",
+            prior_credential_fp: "cfp-1",
+            new_credential_fp: "cfp-2",
+            now_unix: reset_now + 10i64,
+        })?
+        let .Some(i_apr4) = st.inspect_approval_admin(bspent.runtime.store.InspectApprovalQuery {
+            approval_ref: apr4,
+            effective_now: reset_now + 11i64,
+            sum_unit_value: .Some("usd"),
+            limits: cfg.limits.clone(),
+        })? else { assert false; return }
+        assert i_apr4.contains("\"state\":\"invalidated\"") && i_apr4.contains("\"reason\":\"credential_drift\"")
+    }
+}
+
+test "c4 approval eviction & invariants: non-evictable unexpired denied saturates cleanly, tiered eviction & startup tampered refusal" {
+    // 1. Pure eviction planner: unexpired denied is NEVER evicted -> saturates (None)
+    let full_denied: Vec<bspent.runtime.approval.EvictionCandidate> = []
+    for i in 0u64..bspent.runtime.approval.MAX_RETAINED_APPROVALS {
+        full_denied.push(bspent.runtime.approval.EvictionCandidate {
+            approval_ref: "apr-den-${i}",
+            state: "denied",
+            created_at_unix: 1000i64 + i.to_i64(),
+            expires_at_unix: 2000i64,
+            byte_len: 256u64,
+        })
+    }
+    assert bspent.runtime.approval.plan_approval_evictions(full_denied.view_of(), 1500i64, 256u64) is .None
+
+    // Once 1 row expires (now == expires_at_unix -> expired), Tier 2 evicts only what is needed;
+    // Tier 1 (invalidated / expired pending) is always evicted BEFORE Tier 2 (expired denied)!
+    let mixed: Vec<bspent.runtime.approval.EvictionCandidate> = []
+    mixed.push(bspent.runtime.approval.EvictionCandidate {
+        approval_ref: "apr-t2-exp-denied",
+        state: "denied",
+        created_at_unix: 500i64,
+        expires_at_unix: 1000i64,
+        byte_len: 256u64,
+    })
+    mixed.push(bspent.runtime.approval.EvictionCandidate {
+        approval_ref: "apr-t1-inv",
+        state: "invalidated",
+        created_at_unix: 900i64,
+        expires_at_unix: 2000i64,
+        byte_len: 256u64,
+    })
+    for i in 2u64..bspent.runtime.approval.MAX_RETAINED_APPROVALS {
+        mixed.push(bspent.runtime.approval.EvictionCandidate {
+            approval_ref: "apr-live-${i}",
+            state: "denied",
+            created_at_unix: 1000i64 + i.to_i64(),
+            expires_at_unix: 2000i64,
+            byte_len: 256u64,
+        })
+    }
+    let .Some(evicted) = bspent.runtime.approval.plan_approval_evictions(mixed.view_of(), 1500i64, 256u64) else {
+        assert false
+        return
+    }
+    assert evicted.len() == 1u64 && evicted[0u64] == "apr-t1-inv"
+
+    // 2. Startup verify_approvals_invariants_db fails closed when frozen_request_json is tampered!
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemFs,
+        std.sys.Random.Live,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let cfg = bspent.config.target.parse_target_toml(C4_TEST_TOML)?
+        let pdig: str = cfg.policy_digest()
+        let root: str = make_temp_dir("c4_tamp_r")?
+        let anchor: str = make_temp_dir("c4_tamp_a")?
+        defer cleanup_dir(root)
+        defer cleanup_dir(anchor)
+        let st = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+            canonical_root: root.clone(),
+            target_origin: cfg.origin.raw.clone(),
+            credential_fp: "cfp-1",
+            policy_digest: pdig.clone(),
+            sum_domain: cfg.sum_domain_tuple(),
+            anchor_override: .Some(anchor.clone()),
+        })?
+        bspent.runtime.store.AuthorityStore.close(move st)
+
+        // Inject a syntactically valid SQLite approvals row with a tampered non-matching frozen_request_json!
+        let db_p: str = std.path.join(root, "effects.sqlite3")
+        {
+            let sip = std.crypto.SipKey.random()?
+            let db = bsqlite.Database.open_rw_with_key(db_p, sip)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("INSERT INTO approvals (approval_ref, work_key, route, caller_uid, params_digest, policy_digest, frozen_request_digest, frozen_request_json, state, created_at_unix, expires_at_unix, decided_at_unix, operator_uid, reason) VALUES ('apr-bad', 'wk-bad', 'pay', 1001, '${td("p")}', '${pdig}', '${td("f")}', '{\"tampered\":true}', 'pending', 1700000000, 1700000600, NULL, NULL, NULL);")?
+        }
+        let open_res = try bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))
+        assert_open_err(move open_res)
+    }
+}
+
+test "SimHost disk-crash chaos: C4 approval create/deny/consume under EIO & ENOSPC preserves witness continuity" {
+    let cfg = bspent.config.target.parse_target_toml(C4_TEST_TOML)?
+    let pdig: str = cfg.policy_digest()
+    let .Some(route) = cfg.find_route("pay") else { assert false; return }
+    let proj = bspent.config.route.project_request_for_route(cfg, route, "bfp-sim", .Some("wk-sim-c4"), "{\"amount\":2000,\"currency\":\"usd\"}")?
+    let wid: str = "wrk-00000000-0000-4000-8000-000000000099"
+    let rp = bspent.config.route.build_request_projection(cfg, route, proj, .Some(bspent.config.route.derive_idempotency_key("00000000-0000-4000-8000-000000000001", wid, 0u32)))
+    let frozen = bspent.runtime.approval.FrozenRequest {
+        work_id: wid.clone(),
+        revision: 0i64,
+        prior_attempt_ref: .None,
+        binding_fp: "bfp-sim",
+        credential_fp: "cfp-sim",
+        intent_digest: proj.intent_digest.clone(),
+        sum_debit: proj.sum_debit,
+        threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 1000i64 }),
+        canonical_params: proj.canonical_params.clone(),
+        projection: rp,
+    }
+    let (f_json, f_dig) = bspent.runtime.approval.encode_frozen_request(frozen)
+
+    let hit_fault: bool = false
+    for fault_op in 1u64..160u64 {
+        provide {
+            std.sim.SimTapeStore(),
+            std.sim.SimClockStore(),
+            std.sim.SimDisk(),
+            std.sim.SimNetStore(),
+            std.sim.SimEnvStore(),
+        } {
+            provide { std.sim.SimHost } {
+                std.sim.Env.seed(700u64 + fault_op)
+                std.sys.Fs.make_dir_all("/sim")?
+                let db_path: str = "/sim/c4_chaos.sqlite3"
+                let sip = std.crypto.SipKey.random()?
+                {
+                    let db0 = bsqlite.Database.open_rw_with_key(db_path, sip)?
+                    defer bsqlite.Database.close(move db0)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db0)?
+                    let _ = db0.transaction_immediate<()> { mut tx =>
+                        let _ = tx.exec(bspent.runtime.store.schema_sql_for_test())?
+                        let _ = tx.exec("INSERT INTO authority (id, authority_uuid, root_path, target_origin, principal_id, credential_fp, binding_fp, lifecycle_state, pause_reason, admission_seq, continuity_seq, prev_witness_digest, policy_digest, clock_high_water_unix, clock_discontinuity) VALUES (1, '00000000-0000-4000-8000-000000000001', '/sim', 'https://api.example.com', '\"p\"', 'cfp-sim', 'bfp-sim', 'running', NULL, 0, 0, NULL, '${pdig}', 1700000000, NULL);")?
+                        let _ = tx.exec("INSERT INTO traffic_state (id, server_not_before_unix, restriction_reason, breaker_json) VALUES (1, 0, NULL, '{}');")?
+                        let _ = tx.exec("INSERT INTO allowance (id, sum_field, sum_unit_field, sum_unit_value, sum_used) VALUES (1, 'amount', 'currency', 'usd', 0);")?
+                    }?
+                }
+                std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                    eio_at: fault_op,
+                    space: 0u64,
+                    drop_dirty_on_sync_eio: true,
+                    subsector_tear: true,
+                })
+                let tx_res: Option<()> = try {
+                    let db1 = bsqlite.Database.open_rw_with_key(db_path, sip)?
+                    defer bsqlite.Database.close(move db1)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db1)?
+                    db1.transaction_immediate<()> { mut tx =>
+                        let _ = tx.exec_params(
+                            "INSERT INTO approvals (approval_ref, work_key, route, caller_uid, params_digest, policy_digest, frozen_request_digest, frozen_request_json, state, created_at_unix, expires_at_unix, decided_at_unix, operator_uid, reason) VALUES (?1, ?2, 'pay', 1001, ?3, ?4, ?5, ?6, 'pending', 1700000100, 1700000700, NULL, NULL, NULL)",
+                            [
+                                bsqlite.OwnedVal.text("apr-sim-1"),
+                                bsqlite.OwnedVal.text("wk-sim-c4"),
+                                bsqlite.OwnedVal.text(proj.params_digest),
+                                bsqlite.OwnedVal.text(pdig),
+                                bsqlite.OwnedVal.text(f_dig),
+                                bsqlite.OwnedVal.text(f_json),
+                            ],
+                        )?
+                        let _ = tx.exec("UPDATE authority SET continuity_seq = 1, prev_witness_digest = '${td("prev")}' WHERE id = 1")?
+                    }?
+                }
+                if tx_res is .None {
+                    hit_fault = true
+                }
+                std.sim.Env.disk_crash()
+                std.sim.Env.disk_faults(std.sim.SimFsFaults {
+                    eio_at: 0u64,
+                    space: 0u64,
+                    drop_dirty_on_sync_eio: false,
+                    subsector_tear: false,
+                })
+                // After power-loss / EIO, SQLite MUST pass integrity_check & foreign_key_check AND be atomic (0 or 1 rows matching continuity_seq)!
+                {
+                    let db2 = bsqlite.Database.open_rw_with_key(db_path, sip)?
+                    defer bsqlite.Database.close(move db2)
+                    bspent.runtime.store.configure_pragmas_for_test(mut db2)?
+                    let ic = db2.query("PRAGMA integrity_check;")?
+                    assert ic.cell(0u64, 0u64).get()?.as_str().get()? == "ok"
+                    let fk = db2.query("PRAGMA foreign_key_check;")?
+                    assert fk.len() == 0u64
+                    let ac = db2.query("SELECT COUNT(*) FROM approvals;")?
+                    let cs = db2.query("SELECT continuity_seq FROM authority WHERE id = 1;")?
+                    let ac_n: i64 = ac.cell(0u64, 0u64).get()?.as_i64().get()?
+                    let cs_n: i64 = cs.cell(0u64, 0u64).get()?.as_i64().get()?
+                    assert (ac_n == 0i64 && cs_n == 0i64) || (ac_n == 1i64 && cs_n == 1i64)
+                }
+            }
+        }
+    }
+    assert hit_fault
+}
+
+test "storage & ipc regressions: pre-delete capacity witness integrity, expired-denied clock high-water, transactional operator check, disk reserve & post-submit IPC classification" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Random.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let root: str = make_temp_dir("reg_r1")?
+        let anchor: str = make_temp_dir("reg_r1_a")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(anchor)
+        }
+        let cfg_toml: str = "[target]\norigin = \"https://api.example.com\"\noperator_uid = 501\n[allowance.admissions]\nlimit = 200\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 500000\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/pay\"\nbody_required = [\"amount\", \"currency\"]\nbody_allowed = [\"amount\", \"currency\", \"note\"]\nidempotency_key_header = \"Idempotency-Key\"\nsuccess_statuses = [200]\nresponse = \"json\"\n[routes.pay.body_bounds]\namount = { min_int = 1, max_int = 10000 }\ncurrency = { enum = [\"usd\"] }\n[routes.pay.approval]\nabove = { field = \"amount\", value = 500 }\nttl_secs = 600\n"
+        let cfg = bspent.config.target.parse_target_toml(cfg_toml)?
+        let pdig: str = cfg.policy_digest()
+        let .Some(route) = cfg.find_route("pay") else { assert false; return }
+        let now0: i64 = 1_750_000_000i64
+
+        {
+            let st0 = bspent.runtime.store.AuthorityStore.init_with_policy(bspent.runtime.store.InitAuthoritySpec {
+                canonical_root: root.clone(),
+                target_origin: "https://api.example.com",
+                credential_fp: "cred-gen-1",
+                policy_digest: pdig.clone(),
+                sum_domain: cfg.sum_domain_tuple(),
+                anchor_override: .Some(anchor.clone()),
+            })?
+            defer bspent.runtime.store.AuthorityStore.close(move st0)
+            let a0 = st0.load_authority()?
+            st0.save_authority(bspent.runtime.store.AuthorityRow {
+                lifecycle: .Running,
+                principal_id: .Some("acct_reg"),
+                binding_fp: .Some("bfp-reg"),
+                clock_high_water_unix: now0,
+                ..a0
+            })?
+        }
+
+        let cont_before_sat: u64 = 0u64
+        {
+        let (st, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+        defer bspent.runtime.store.AuthorityStore.close(move st)
+        let auth0 = st.load_authority()?
+
+        // 1. Free-disk reserve gate on approval creation (0 bytes -> TargetGated, 0 continuity bump!)
+        let small_proj = bspent.config.route.project_request_for_route(cfg, route, "bfp-reg", .Some("wk-disk"), "{\"amount\":1000,\"currency\":\"usd\",\"note\":\"ok\"}")?
+        let small_rp = bspent.config.route.build_request_projection(cfg, route, small_proj, .Some("wf-disk-0"))
+        let small_fr = bspent.runtime.approval.FrozenRequest {
+            work_id: "wrk-00000000-0000-4000-8000-0000000000a1",
+            revision: 0i64,
+            prior_attempt_ref: .None,
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            intent_digest: small_proj.intent_digest.clone(),
+            sum_debit: 1000i64,
+            threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 500i64 }),
+            canonical_params: small_proj.canonical_params.clone(),
+            projection: small_rp,
+        }
+        let disk_res = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-disk",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: small_proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0,
+            frozen: small_fr.clone(),
+            limits: cfg.limits.clone(),
+            free_bytes: 0u64,
+        })?
+        assert disk_res is .TargetGated { status: "insufficient_free_disk_reserve", .. }
+        assert st.verify_continuity()?.continuity_seq == auth0.continuity_seq
+
+        // 2. Transactional configured-operator check + expired-denied durable clock high-water advancement!
+        let c_den = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-den",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: small_proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 60u64,
+            effective_now: now0,
+            frozen: small_fr.clone(),
+            limits: cfg.limits.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        let .Created { approval_ref: den_ref, .. } = c_den else { assert false; return }
+        let cont_after_create: u64 = st.verify_continuity()?.continuity_seq
+
+        // Unconfigured operator UID 777 (distinct from caller 1001, but != configured 501) MUST be refused on deny & approve with 0 continuity change!
+        let bad_deny = st.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: den_ref.clone(),
+            operator_uid: 777u32,
+            reason: "unconfigured operator",
+            effective_now: now0 + 5i64,
+            cfg: cfg.clone(),
+        })?
+        assert bad_deny is .Unauthorized
+        let bad_app = st.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: den_ref.clone(),
+            operator_uid: 777u32,
+            effective_now: now0 + 5i64,
+            loaded_policy_digest: pdig.clone(),
+            live_binding_fp: "bfp-reg",
+            live_credential_fp: "cred-gen-1",
+            cfg: cfg.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        match move bad_app {
+            .Unauthorized => (),
+            .Admitted { dispatch, .. } => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch); assert false },
+            .NotFound | .AlreadyConsumed { .. } | .Denied { .. } | .Invalidated { .. } | .Expired { .. } | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } => assert false,
+        }
+        assert st.verify_continuity()?.continuity_seq == cont_after_create
+
+        // Legitimate configured operator 501 denies at now0 + 10 (expires at now0 + 610 because route ttl_secs = 600)
+        let ok_deny = st.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: den_ref.clone(),
+            operator_uid: 501u32,
+            reason: "denied_reg",
+            effective_now: now0 + 10i64,
+            cfg: cfg.clone(),
+        })?
+        assert ok_deny is .Denied { .. }
+
+        // Observe expired stored 'denied' row via deny_approval at now0 + 700 -> MUST return .Expired AND advance durable clock_high_water_unix!
+        let exp_den1 = st.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: den_ref.clone(),
+            operator_uid: 501u32,
+            reason: "late deny",
+            effective_now: now0 + 700i64,
+            cfg: cfg.clone(),
+        })?
+        assert exp_den1 is .Expired { .. }
+        assert st.verify_continuity()?.clock_high_water_unix >= now0 + 700i64
+
+        // Observe expired stored 'denied' row via admit_approved_mutation at now0 + 750 -> MUST also advance durable clock_high_water_unix!
+        let exp_app1 = st.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: den_ref.clone(),
+            operator_uid: 501u32,
+            effective_now: now0 + 750i64,
+            loaded_policy_digest: pdig.clone(),
+            live_binding_fp: "bfp-reg",
+            live_credential_fp: "cred-gen-1",
+            cfg: cfg.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        match move exp_app1 {
+            .Expired { .. } => (),
+            .Admitted { dispatch, .. } => { let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move dispatch); assert false },
+            .NotFound | .AlreadyConsumed { .. } | .Denied { .. } | .Invalidated { .. } | .Unauthorized | .ClockDiscontinuity(_) | .AllowanceExceeded { .. } | .TargetGated { .. } => assert false,
+        }
+        assert st.verify_continuity()?.clock_high_water_unix >= now0 + 750i64
+
+        // 3. Pre-delete capacity refusal witness integrity:
+        //    Create 1 small expired pending row for wk-rep, fill ~8 MiB with 42 non-evictable ~200 KiB live pending rows,
+        //    resubmit wk-rep with a ~220 KiB frozen request -> MUST return CapacityExceeded, leave DB & witness intact,
+        //    and survive close + AuthorityStore.open cleanly!
+        let c_rep = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-rep",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: small_proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 10u64,
+            effective_now: now0 + 760i64,
+            frozen: small_fr.clone(),
+            limits: cfg.limits.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        assert c_rep is .Created { .. }
+
+        let pad_100k: str = "a".repeat(100_000u64)
+        let big_proj = bspent.config.route.project_request_for_route(cfg, route, "bfp-reg", .Some("wk-fill"), "{\"amount\":1000,\"currency\":\"usd\",\"note\":\"${pad_100k}\"}")?
+        let big_rp = bspent.config.route.build_request_projection(cfg, route, big_proj, .Some("wf-fill-0"))
+        let big_fr = bspent.runtime.approval.FrozenRequest {
+            work_id: "wrk-00000000-0000-4000-8000-0000000000b1",
+            revision: 0i64,
+            prior_attempt_ref: .None,
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            intent_digest: big_proj.intent_digest.clone(),
+            sum_debit: 1000i64,
+            threshold: .Some(bspent.config.target.FieldThreshold { field: "amount", value: 500i64 }),
+            canonical_params: big_proj.canonical_params.clone(),
+            projection: big_rp,
+        }
+        let filled: u64 = 0u64
+        for fi in 0u64..42u64 {
+            let f_res = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+                work_key: "wk-fill-${fi}",
+                route: "pay",
+                caller_uid: 1001u32,
+                params_digest: big_proj.params_digest.clone(),
+                policy_digest: pdig.clone(),
+                binding_fp: "bfp-reg",
+                credential_fp: "cred-gen-1",
+                admissions_limit: cfg.admissions_limit(),
+                sum_limit: cfg.sum_limit(),
+                ttl_secs: 600u64,
+                effective_now: now0 + 780i64,
+                frozen: big_fr.clone(),
+                limits: cfg.limits.clone(),
+                free_bytes: 100u64 * 1024u64 * 1024u64,
+            })?
+            if f_res is .Created { .. } {
+                filled += 1u64
+            } else {
+                break
+            }
+        }
+        assert filled >= 38u64
+        cont_before_sat = st.verify_continuity()?.continuity_seq
+
+        // Now wk-rep (expires at now0 + 770) is Replaceable at now0 + 790, and big_fr (~200 KiB) cannot fit!
+        let sat_res = st.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: "wk-rep",
+            route: "pay",
+            caller_uid: 1001u32,
+            params_digest: big_proj.params_digest.clone(),
+            policy_digest: pdig.clone(),
+            binding_fp: "bfp-reg",
+            credential_fp: "cred-gen-1",
+            admissions_limit: cfg.admissions_limit(),
+            sum_limit: cfg.sum_limit(),
+            ttl_secs: 600u64,
+            effective_now: now0 + 790i64,
+            frozen: big_fr,
+            limits: cfg.limits.clone(),
+            free_bytes: 100u64 * 1024u64 * 1024u64,
+        })?
+        assert sat_res is .CapacityExceeded
+        // Continuity MUST remain valid with unchanged continuity_seq AND survive close + reopen!
+        assert st.verify_continuity()?.continuity_seq == cont_before_sat
+        }
+        {
+            let (st_re, _) = bspent.runtime.store.AuthorityStore.open(root, .Some(anchor.clone()))?
+            defer bspent.runtime.store.AuthorityStore.close(move st_re)
+            assert st_re.verify_continuity()?.continuity_seq == cont_before_sat
+            assert st_re.load_authority()?.clock_high_water_unix >= now0 + 750i64
+        }
+
+        // 4. Max-depth receipt wrapped in IPC envelope parses cleanly (depth 34 <= MAX_JSON_DEPTH + 8)
+        let deep_rec: str = ""
+        for _ in 0u64..32u64 { deep_rec.push("[") }
+        deep_rec.push("1")
+        for _ in 0u64..32u64 { deep_rec.push("]") }
+        let env_json: str = "{\"exit_code\":0,\"ok\":true,\"status\":\"dispatched_unverified\",\"next\":\"done\",\"data\":{\"receipt\":${deep_rec}}}"
+        assert (try bspent.core.json_strict.parse_strict_object_with_max_depth(env_json, bspent.core.json_strict.MAX_JSON_DEPTH + 8u64)) is .Ok(_)
+
+        // 5. Post-submit malformed reply classification & Unauthorized preface -> ClientCallError.Unauthorized
+        let sock_dir: str = make_temp_dir("ipc_reg")?
+        defer { let _ = try std.sys.Fs.remove_tree(sock_dir) }
+        let sock_path: str = "${sock_dir}/t.sock"
+        let srv_fd = std.sys.Unix.listen_with_mode(sock_path, 8i32, 0o600u32)?
+        let s_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1)
+        defer std.sync.Channel.close_drain(move s_ch) { move f => std.sys.Net.close_quiet(move f) }
+        match s_ch.try_send(move srv_fd) {
+            .Ok(()) => (),
+            .Err(.Full { item }) | .Err(.Closed { item }) => { std.sys.Net.close_quiet(move item); assert false },
+        }
+        scope {
+            let t_srv = fork {
+                if (try s_ch.recv()) is .Ok(lfd) {
+                    defer std.sys.Net.close_quiet(move lfd)
+                    // Conn 1: Ready preface, read request, reply malformed JSON -> WriteSubmission must be PostSubmissionUncertain (exit 4)!
+                    if (try std.sys.Unix.accept(lfd)) is .Ok(c1) {
+                        defer std.sys.Net.close_quiet(move c1)
+                        let dl: u64 = bspent.runtime.os.now_mono_ms() + 2_000u64
+                        let pre = bspent.runtime.ipc.encode_server_preface(.Ready, 65536u32)
+                        let _ = try bspent.runtime.ipc.write_all_until(c1, pre, dl)
+                        let _ = try bspent.runtime.ipc.read_request_frame(c1, 65536u64, dl)
+                        let bad_body: [u8] = "{not-valid-json"
+                        let _ = try bspent.runtime.ipc.write_reply_frame(c1, bad_body, 65536u64, dl)
+                    }
+                    // Conn 2: Rejected(.Unauthorized) preface -> must return ClientCallError.Unauthorized (exit 3)!
+                    if (try std.sys.Unix.accept(lfd)) is .Ok(c2) {
+                        defer std.sys.Net.close_quiet(move c2)
+                        let dl: u64 = bspent.runtime.os.now_mono_ms() + 2_000u64
+                        let pre = bspent.runtime.ipc.encode_server_preface(.Unauthorized, 65536u32)
+                        let _ = try bspent.runtime.ipc.write_all_until(c2, pre, dl)
+                    }
+                }
+            }
+            defer std.tasks.Task.join_ok(move t_srv)
+            let r1 = try bspent.runtime.ipc.send_ipc_request_raw(sock_path, "{\"op\":\"health\"}", 2u64, .WriteSubmission)
+            assert r1 is .Err(.PostSubmissionUncertain(_))
+            let r2 = try bspent.runtime.ipc.send_ipc_request_raw(sock_path, "{\"op\":\"health\"}", 2u64, .ReadOnly)
+            assert r2 is .Err(.Unauthorized(_))
+        }
     }
 }

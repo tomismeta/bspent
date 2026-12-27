@@ -18,6 +18,7 @@ priv struct DaemonState {
     pub cached_lifecycle: bspent.core.policy.Lifecycle,
     pub cached_origin_matches: bool,
     pub cached_credential_fp: str,
+    pub cached_binding_fp: str,
     pub binding_verified_this_boot: bool,
     pub binding_epoch: u64,
     pub storage_fault: Option<str>,
@@ -30,6 +31,9 @@ priv struct DaemonState {
     pub restriction_until_mono_secs: u64,
     pub restriction_reason: Option<str>,
     pub last_valid_wall_unix: i64,
+    pub clock_high_water_unix: i64,
+    pub clock_anchor_unix: i64,
+    pub clock_anchor_mono_secs: u64,
     pub clock_discontinuity: Option<str>,
     pub persisted_clock_discontinuity: Option<str>,
     pub next_req_seq: u64,
@@ -171,6 +175,7 @@ priv fn notify_settlement_waiters(mut st: DaemonState) {
 /// roots, atomic connection/drain counters, and two-socket custody state.
 pub linear struct TargetDaemon {
     pub config: bspent.config.target.TargetConfig,
+    pub policy_digest: str,
     pub canonical: bspent.runtime.os.CanonicalRoot,
     pub custody: bspent.runtime.custody.CustodyMode,
     pub controller_uid: u32,
@@ -192,6 +197,7 @@ pub linear struct TargetDaemon {
 pub fn TargetDaemon.share(d: TargetDaemon) -> TargetDaemon {
     TargetDaemon {
         config: d.config.clone(),
+        policy_digest: d.policy_digest.clone(),
         canonical: d.canonical.clone(),
         custody: d.custody,
         controller_uid: d.controller_uid,
@@ -208,6 +214,24 @@ pub fn TargetDaemon.share(d: TargetDaemon) -> TargetDaemon {
         teardown_delay_ms: d.teardown_delay_ms.share(),
         test_clock_override_enabled: d.test_clock_override_enabled.share(),
         test_clock_override_secs: d.test_clock_override_secs.share(),
+    }
+}
+
+pub fn TargetDaemon.run_idle_maintenance(d: TargetDaemon) needs { std.sys.Fs } {
+    let should_trim: bool = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return false },
+        }
+        defer { slot = .Some(move st) }
+        if st.storage_fault is .Some(_) {
+            return false
+        }
+        st.store.periodic_maintenance()
+        true
+    }
+    if should_trim {
+        let _ = std.mem.trim_heap()
     }
 }
 
@@ -260,7 +284,7 @@ pub fn TargetDaemon.read_pool_min_epoch_for_test(d: TargetDaemon) -> u64 {
     Shared.with_mutex(d.read_pool) { mut p => p.min_epoch_for_test() }
 }
 
-pub fn TargetDaemon.inject_storage_fault_for_test(d: TargetDaemon, reason: str) needs { std.sys.Fs, std.sys.Net } {
+pub fn TargetDaemon.inject_storage_fault_for_test(d: TargetDaemon, reason: str) needs { std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
             .Some(s) => move s,
@@ -284,7 +308,7 @@ pub fn TargetDaemon.inject_failed_evidence_for_test(d: TargetDaemon, attempt_ref
     }
 }
 
-pub fn TargetDaemon.observe_clock_for_test(d: TargetDaemon, now_unix: i64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+pub fn TargetDaemon.observe_clock_for_test(d: TargetDaemon, now_unix: i64) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let now_mono: u64 = bspent.runtime.os.now_mono_ms()
     Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
@@ -360,6 +384,17 @@ pub fn TargetDaemon.db_ops_count_for_test(d: TargetDaemon) -> u64 {
         }
         defer { slot = .Some(move st) }
         st.store.db_ops_count()
+    }
+}
+
+pub fn TargetDaemon.active_senders_count_for_test(d: TargetDaemon) -> u64 {
+    Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return 0u64 },
+        }
+        defer { slot = .Some(move st) }
+        st.active_senders.len()
     }
 }
 
@@ -461,34 +496,59 @@ priv fn rebase_breaker_on_boot(b: bspent.core.traffic.Breaker, now_mono_ms: u64)
     }
 }
 
-pub fn read_target_config_nofollow(root_path: str) -> bspent.config.target.TargetConfig needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { DaemonError } {
+@derive(Eq, Show)
+pub enum ConfigReadError {
+    RootIo(str),
+    FileIo(str),
+    Config(bspent.config.target.ConfigError),
+}
+
+pub fn read_target_config_nofollow_structured(
+    root_path: str,
+    allow_retired_override: Option<bool>,
+) -> bspent.config.target.TargetConfig needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { ConfigReadError } {
     let dir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(root_path)? } catch {
-        e => fail DaemonError { msg: "cannot open root dir: ${e.msg}" },
+        e => fail ConfigReadError.RootIo("cannot open root dir: ${e.msg}"),
     }
     defer bspent.runtime.os.close_dir_quiet(move dir)
     let file: std.os.Fd = try { bspent.runtime.os.openat_nofollow_rdonly(dir, "target.toml", true)? } catch {
-        e => fail DaemonError { msg: "cannot open target.toml: ${e.msg}" },
+        e => fail ConfigReadError.FileIo("cannot open target.toml: ${e.msg}"),
     }
     defer bspent.runtime.os.close_fd_quiet(move file)
     let meta = try { bspent.runtime.os.fstat_meta(file)? } catch {
-        e => fail DaemonError { msg: "cannot stat target.toml: ${e.msg}" },
+        e => fail ConfigReadError.FileIo("cannot stat target.toml: ${e.msg}"),
     }
     if !meta.is_file {
-        fail DaemonError { msg: "target.toml must be a regular file" }
+        fail ConfigReadError.FileIo("target.toml must be a regular file")
     }
     let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(file, 1024 * 1024)? } catch {
-        e => fail DaemonError { msg: "cannot read target.toml: ${e.msg}" },
+        e => fail ConfigReadError.FileIo("cannot read target.toml: ${e.msg}"),
     }
     let text: str = try { std.bytes.Bytes.into_str(move raw)? } catch {
-        _ => fail DaemonError { msg: "target.toml is not valid UTF-8" },
+        _ => fail ConfigReadError.FileIo("target.toml is not valid UTF-8"),
     }
-    try { bspent.config.target.parse_target_toml(text)? } catch {
-        e => fail DaemonError { msg: "invalid target.toml: ${e}" },
+    let allow_retired: bool = match allow_retired_override {
+        .Some(v) => v,
+        .None => match bspent.runtime.store.AuthorityStore.peek_existing_admission_seq_readonly(root_path) {
+            .Some(seq) => seq > 0u64,
+            .None => false,
+        },
+    }
+    try { bspent.config.target.parse_target_toml_with_options(text, allow_retired)? } catch {
+        e => fail ConfigReadError.Config(e),
     }
 }
 
-/// Opens a target daemon over an initialized authority directory, verifies continuity, repairs any
-/// torn admission witness before orphan recovery, loads credentials & TLS roots once.
+pub fn read_target_config_nofollow(root_path: str) -> bspent.config.target.TargetConfig needs { std.sys.Fs, std.sys.Random, bspent.runtime.os.PosixHost } fails { DaemonError } {
+    try { read_target_config_nofollow_structured(root_path, .None)? } catch {
+        ConfigReadError.RootIo(m) | ConfigReadError.FileIo(m) => fail DaemonError { msg: m },
+        ConfigReadError.Config(e) => fail DaemonError { msg: "invalid target.toml: ${e}" },
+    }
+}
+
+/// Opens a target daemon over an initialized authority directory, verifies continuity, enforces
+/// approval custody posture, repairs any torn witness before orphan recovery, loads credentials
+/// & TLS roots once.
 pub fn TargetDaemon.open(
     canonical: bspent.runtime.os.CanonicalRoot,
     anchor_override: Option<str>,
@@ -500,7 +560,14 @@ pub fn TargetDaemon.open(
     std.sys.TlsRoots,
     bspent.runtime.os.PosixHost,
 } fails { DaemonError } {
-    let cfg = read_target_config_nofollow(canonical.path)?
+    let cfg = try { read_target_config_nofollow_structured(canonical.path, .Some(true))? } catch {
+        ConfigReadError.RootIo(m) | ConfigReadError.FileIo(m) => fail DaemonError { msg: m },
+        ConfigReadError.Config(e) => fail DaemonError { msg: "invalid target.toml: ${e}" },
+    }
+    try { bspent.runtime.custody.verify_approval_custody(canonical.path, cfg, anchor_override)? } catch {
+        e => fail DaemonError { msg: "${e.reason}: ${e.msg}" },
+    }
+    let policy_digest: str = cfg.policy_digest()
     let wire_target = bspent.runtime.wire.WireTarget.from_config(cfg)
     let trust_store: tls.TrustStore = if wire_target.use_tls {
         try { tls.TrustStore.system()? } catch {
@@ -520,6 +587,68 @@ pub fn TargetDaemon.open(
     errdefer bspent.runtime.store.AuthorityStore.close(move store)
     if orphans > 0u64 {
         let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=recovered marked_unknown=${orphans}\n")
+    }
+
+    let auth0 = try { store.load_authority()? } catch {
+        e => fail DaemonError { msg: e.msg },
+    }
+    if (cfg.allowance is .Some(_)) && !cfg.has_mutation_routes() && auth0.admission_seq == 0u64 {
+        fail DaemonError { msg: "allowance_without_mutations: [allowance] requires at least one mutation route on an unused authority" }
+    }
+
+    let systemd_cred_dir: Option<str> = std.sys.Env.var("CREDENTIALS_DIRECTORY")
+    let loaded_cred: Option<bspent.runtime.binding.LoadedCredential> = {
+        let rdir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(canonical.path)? } catch {
+            e => fail DaemonError { msg: e.msg },
+        }
+        defer bspent.runtime.os.close_dir_quiet(move rdir)
+        match try bspent.runtime.binding.load_credential(rdir, cfg, systemd_cred_dir) {
+            .Ok(c) => move c,
+            .Err(_) => .None,
+        }
+    }
+    errdefer match move loaded_cred {
+        .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c),
+        .None => (),
+    }
+
+    let cur_cred_gen: str = if loaded_cred is .Some(lc) { lc.generation.clone() } else { "none" }
+    let initial_unbound: bool = (auth0.lifecycle is .Unbound) && auth0.credential_fp == "unbound"
+    let credential_changed: bool = !initial_unbound && (loaded_cred is .Some(_) || cfg.auth.source is .None) && auth0.credential_fp != cur_cred_gen
+    let startup_pause: Option<str> = if auth0.target_origin != cfg.origin.raw {
+        .Some("target_origin_drift_detected")
+    } else if credential_changed && (cfg.auth.rotation_mode is .Pause) {
+        .Some("credential_drift_detected")
+    } else {
+        .None
+    }
+
+    let now_unix_boot: i64 = bspent.runtime.os.now_unix_secs()
+    let startup_clock_disc: Option<str> = if now_unix_boot <= 0i64 {
+        .Some("non_positive_wall_clock_at_startup")
+    } else if bspent.core.policy.detect_backward_clock_step_core(auth0.clock_high_water_unix, now_unix_boot) {
+        let step_s: i64 = auth0.clock_high_water_unix - now_unix_boot
+        .Some("wall_clock_backward_${step_s}s_at_startup")
+    } else {
+        .None
+    }
+    let eff_boot_now: i64 = if now_unix_boot > auth0.clock_high_water_unix {
+        now_unix_boot
+    } else if auth0.clock_high_water_unix > 0i64 {
+        auth0.clock_high_water_unix
+    } else {
+        0i64
+    }
+    try {
+        store.apply_startup_state(bspent.runtime.store.StartupStateInput {
+            new_policy_digest: policy_digest.clone(),
+            configured_sum_domain: cfg.sum_domain_tuple(),
+            pause_reason: startup_pause,
+            clock_discontinuity: startup_clock_disc,
+            effective_now: eff_boot_now,
+        })?
+    } catch {
+        e => fail DaemonError { msg: e.msg },
     }
 
     let auth = try { store.load_authority()? } catch {
@@ -550,7 +679,11 @@ pub fn TargetDaemon.open(
     let init_nbf: i64 = auth.server_not_before_unix
     let init_reason: Option<str> = auth.restriction_reason.clone()
     let (init_last_valid_wall, init_clock_disc): (i64, Option<str>) = if now_unix <= 0i64 {
-        (0i64, .Some("non_positive_wall_clock_at_startup"))
+        let cd: Option<str> = match auth.clock_discontinuity {
+            .Some(d_s) => .Some(d_s.clone()),
+            .None => .Some("non_positive_wall_clock_at_startup"),
+        }
+        (0i64, cd)
     } else {
         (now_unix, auth.clock_discontinuity.clone())
     }
@@ -585,23 +718,8 @@ pub fn TargetDaemon.open(
     }
     let custody_rep = bspent.runtime.custody.inspect_custody_mode(canonical.path, cfg.operator_uid, cred_file_opt)
 
-    let systemd_cred_dir: Option<str> = std.sys.Env.var("CREDENTIALS_DIRECTORY")
-    let loaded_cred: Option<bspent.runtime.binding.LoadedCredential> = {
-        let rdir: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(canonical.path)? } catch {
-            e => fail DaemonError { msg: e.msg },
-        }
-        defer bspent.runtime.os.close_dir_quiet(move rdir)
-        match try bspent.runtime.binding.load_credential(rdir, cfg, systemd_cred_dir) {
-            .Ok(c) => move c,
-            .Err(_) => .None,
-        }
-    }
-
     let ctrl_uid: u32 = try { bspent.runtime.os.euid()? } catch {
-        e => {
-            match move loaded_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
-            fail DaemonError { msg: e.msg }
-        },
+        e => fail DaemonError { msg: e.msg },
     }
 
     let st = DaemonState {
@@ -611,6 +729,7 @@ pub fn TargetDaemon.open(
         cached_lifecycle: auth.lifecycle,
         cached_origin_matches: auth.target_origin == cfg.origin.raw,
         cached_credential_fp: auth.credential_fp.clone(),
+        cached_binding_fp: auth.binding_fp ?? "unbound",
         binding_verified_this_boot: false,
         binding_epoch: 0u64,
         storage_fault: .None,
@@ -622,6 +741,9 @@ pub fn TargetDaemon.open(
         restriction_until_mono_secs: rest_mono_secs,
         restriction_reason: init_reason,
         last_valid_wall_unix: init_last_valid_wall,
+        clock_high_water_unix: auth.clock_high_water_unix,
+        clock_anchor_unix: eff_boot_now,
+        clock_anchor_mono_secs: now_mono / 1_000,
         clock_discontinuity: init_clock_disc,
         persisted_clock_discontinuity: init_persisted_clock_disc,
         next_req_seq: 1u64,
@@ -634,6 +756,7 @@ pub fn TargetDaemon.open(
 
     TargetDaemon {
         config: cfg,
+        policy_digest,
         canonical: canonical.clone(),
         custody: custody_rep.mode,
         controller_uid: ctrl_uid,
@@ -669,7 +792,7 @@ pub fn TargetDaemon.peer_is_authorized_agent(d: TargetDaemon, peer_uid: u32, pee
     }
 }
 
-priv fn credential_generation_opt(c: Option<view bspent.runtime.binding.LoadedCredential>) -> str {
+priv fn credential_generation_opt(c: Option<bspent.runtime.binding.LoadedCredential>) -> str {
     match c {
         .Some(lc) => lc.generation.clone(),
         .None => "none",
@@ -677,7 +800,7 @@ priv fn credential_generation_opt(c: Option<view bspent.runtime.binding.LoadedCr
 }
 
 @cold
-priv fn latch_fault_locked(d: TargetDaemon, mut st: DaemonState, reason: str) needs { std.sys.Fs, std.sys.Net } {
+priv fn latch_fault_locked(d: TargetDaemon, mut st: DaemonState, reason: str) needs { std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     if st.storage_fault is .None {
         st.storage_fault = .Some(reason.clone())
     }
@@ -705,6 +828,109 @@ priv fn check_secret_echo_1(st: DaemonState, text: str) -> Option<bspent.runtime
         ))
     }
     .None
+}
+
+/// Fail-closed credential echo audit for operator-supplied reasons (`pause --reason`, `deny`,
+/// `resolve --accepted`, `resolve --not-executed`) when `st.credential` may not be resident yet
+/// (e.g. while `unbound` or `paused`). Refuses with `credential_unreadable` when
+/// `require_cred_if_configured` is true and a configured credential cannot be loaded.
+priv fn check_secret_echo_fail_closed(
+    d: TargetDaemon,
+    st: DaemonState,
+    texts: [str],
+    require_cred_if_configured: bool,
+    context_label: str,
+) -> Option<bspent.runtime.ipc.IpcResponse> needs { std.sys.Fs, bspent.runtime.os.PosixHost } {
+    if st.credential is .Some(c) {
+        for i in 0u64..texts.len() {
+            if c.contains_echo_str(texts[i]) {
+                return .Some(bspent.runtime.ipc.IpcResponse.refused(
+                    "invalid_request",
+                    "request input rejected by credential redaction policy",
+                    .None,
+                ))
+            }
+        }
+        return .None
+    }
+    if !d.config.auth.has_credential_source() {
+        return .None
+    }
+    let rdir = match try bspent.runtime.os.open_dir_nofollow(d.canonical.path) {
+        .Ok(f) => move f,
+        .Err(e) => {
+            if require_cred_if_configured {
+                return .Some(bspent.runtime.ipc.IpcResponse.refused(
+                    "credential_unreadable",
+                    "cannot verify credential echo policy for ${context_label}: ${e.msg}",
+                    .None,
+                ))
+            }
+            return .None
+        },
+    }
+    defer bspent.runtime.os.close_dir_quiet(move rdir)
+    match try bspent.runtime.binding.load_credential(rdir, d.config, d.systemd_cred_dir) {
+        .Ok(.Some(fc)) => {
+            let hit: bool = for i in 0u64..texts.len() {
+                if fc.contains_echo_str(texts[i]) { break true }
+            } else {
+                false
+            }
+            bspent.runtime.binding.LoadedCredential.wipe(move fc)
+            if hit {
+                .Some(bspent.runtime.ipc.IpcResponse.refused(
+                    "invalid_request",
+                    "request input rejected by credential redaction policy",
+                    .None,
+                ))
+            } else {
+                .None
+            }
+        },
+        .Ok(.None) => .None,
+        .Err(e) => {
+            if require_cred_if_configured {
+                .Some(bspent.runtime.ipc.IpcResponse.refused(
+                    "credential_unreadable",
+                    "cannot verify credential echo policy for ${context_label}: ${e.msg}",
+                    .None,
+                ))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn current_effective_now_locked(
+    d: TargetDaemon,
+    st: DaemonState,
+    durable_high_water_unix: i64,
+    now_unix: i64,
+    now_mono_ms: u64,
+) -> i64 {
+    let mono_s: u64 = now_mono_ms / 1_000u64
+    let elapsed_s: u64 = if mono_s > st.clock_anchor_mono_secs {
+        mono_s - st.clock_anchor_mono_secs
+    } else {
+        0u64
+    }
+    bspent.core.policy.effective_now_core(
+        now_unix,
+        durable_high_water_unix,
+        st.clock_anchor_unix,
+        elapsed_s,
+    )
+}
+
+priv fn active_clock_discontinuity(
+    auth: bspent.runtime.store.AuthorityRow,
+    st: DaemonState,
+) -> Option<str> {
+    if auth.clock_discontinuity is .Some(d) { return .Some(d.clone()) }
+    if st.persisted_clock_discontinuity is .Some(d) { return .Some(d.clone()) }
+    st.clock_discontinuity.clone()
 }
 
 /// Audits a JSON text string's decoded values and keys (catching `"`/`\`/`\uXXXX` escapes that
@@ -892,12 +1118,16 @@ priv fn clock_gate_err(
 ) -> Option<bspent.runtime.ipc.IpcResponse> {
     match gate {
         .Proceed => .None,
-        .ClockInvalid => .Some(bspent.runtime.ipc.IpcResponse.pending(
-            "clock_invalid",
-            2,
-            "System wall clock is non-positive; ${op_label} deferred.",
-            .None,
-        )),
+        .ClockInvalid => {
+            if st.clock_discontinuity is .Some(cd) {
+                return .Some(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", cd, .None))
+            }
+            .Some(bspent.runtime.ipc.IpcResponse.refused(
+                "clock_discontinuity",
+                "System wall clock is non-positive; ${op_label} refused until clock is repaired and operator runs `bspent resume`.",
+                .None,
+            ))
+        },
         .StorageFault => .Some(bspent.runtime.ipc.IpcResponse.refused(
             "storage_fault",
             st.storage_fault ?? "clock_disc_persist_failed",
@@ -932,6 +1162,22 @@ priv fn reconcile_restriction_marker_on_valid_clock(
     st.restriction_reason = clean_reason
 }
 
+priv fn clock_discontinuity_ref_unix(st: DaemonState) -> i64 {
+    let m1: i64 = if st.last_valid_wall_unix >= st.clock_anchor_unix { st.last_valid_wall_unix } else { st.clock_anchor_unix }
+    if m1 >= st.clock_high_water_unix { m1 } else { st.clock_high_water_unix }
+}
+
+priv fn runtime_backward_clock_discontinuity(prev_ref: i64, now_unix: i64) -> Option<str> {
+    if now_unix <= 0i64 {
+        return .Some("non_positive_wall_clock")
+    }
+    if bspent.core.policy.detect_backward_clock_step_core(prev_ref, now_unix) {
+        let step_s: i64 = prev_ref - now_unix
+        return .Some("wall_clock_backward_${step_s}s")
+    }
+    .None
+}
+
 /// Observes host wall clock under `d.state` lock and durably persists `clock_discontinuity` (or a
 /// reconciled `:mono=` restriction marker) ONLY when persisted fields change
 /// (zero SQLite ops on steady forward wall clocks; returns `.StorageFault` immediately
@@ -941,13 +1187,16 @@ priv fn observe_and_persist_clock_locked(
     mut st: DaemonState,
     now_unix: i64,
     now_mono_ms: u64,
-) -> ClockGate needs { std.sys.Fs, std.sys.Net } {
+) -> ClockGate needs { std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let old_nbf: i64 = st.server_not_before_unix
     let old_reason: Option<str> = st.restriction_reason.clone()
+    let prev_ref: i64 = clock_discontinuity_ref_unix(st)
     let obs = bspent.core.traffic.observe_wall_clock(st.last_valid_wall_unix, now_unix)
     st.last_valid_wall_unix = obs.last_valid_unix
-    if obs.discontinuity is .Some(cd) {
-        st.clock_discontinuity = .Some(cd)
+    if runtime_backward_clock_discontinuity(prev_ref, now_unix) is .Some(cd) {
+        if st.clock_discontinuity is .None {
+            st.clock_discontinuity = .Some(cd)
+        }
     }
     if obs.valid_for_dispatch {
         reconcile_restriction_marker_on_valid_clock(mut st, now_unix, now_mono_ms)
@@ -956,13 +1205,21 @@ priv fn observe_and_persist_clock_locked(
         || st.server_not_before_unix != old_nbf
         || st.restriction_reason != old_reason
     if dirty {
-        match try st.store.save_authority_traffic(
+        let eff_hw: i64 = current_effective_now_locked(d, st, st.clock_high_water_unix, now_unix, now_mono_ms)
+        let hw_opt: Option<i64> = if eff_hw > 0i64 { .Some(eff_hw) } else { .None }
+        match try st.store.save_authority_traffic_with_clock(
             st.server_not_before_unix,
             st.restriction_reason,
             bspent.runtime.store.serialize_breaker_json(st.breaker),
             st.clock_discontinuity,
+            hw_opt,
         ) {
-            .Ok(_) => st.persisted_clock_discontinuity = st.clock_discontinuity.clone(),
+            .Ok(_) => {
+                st.persisted_clock_discontinuity = st.clock_discontinuity.clone()
+                if eff_hw > st.clock_high_water_unix {
+                    st.clock_high_water_unix = eff_hw
+                }
+            },
             .Err(e) => {
                 latch_fault_locked(d, mut st, "clock_disc_persist_failed:${e.msg}")
                 return .StorageFault
@@ -1043,15 +1300,18 @@ priv fn apply_wire_traffic_and_breaker(
     probe_owner: Option<u64>,
     now_unix: i64,
     now_mono_ms: u64,
-) needs { std.sys.Fs, std.sys.Net } {
+) needs { std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let old_breaker: bspent.core.traffic.Breaker = st.breaker
     let old_nbf: i64 = st.server_not_before_unix
     let old_reason: Option<str> = st.restriction_reason.clone()
 
+    let prev_ref: i64 = clock_discontinuity_ref_unix(st)
     let clock_obs = bspent.core.traffic.observe_wall_clock(st.last_valid_wall_unix, now_unix)
     st.last_valid_wall_unix = clock_obs.last_valid_unix
-    if clock_obs.discontinuity is .Some(cd) {
-        st.clock_discontinuity = .Some(cd)
+    if runtime_backward_clock_discontinuity(prev_ref, now_unix) is .Some(cd) {
+        if st.clock_discontinuity is .None {
+            st.clock_discontinuity = .Some(cd)
+        }
     }
     if clock_obs.valid_for_dispatch {
         reconcile_restriction_marker_on_valid_clock(mut st, now_unix, now_mono_ms)
@@ -1131,7 +1391,7 @@ priv fn apply_wire_traffic_and_breaker(
     }
 
     // Oversized response and unsupported Content-Encoding are neutral for breaker (rearms probe
-    // if owned, never trips a Closed breaker — matches spent v0.2.1).
+    // if owned, never trips a Closed breaker).
     let is_neutral_fault: bool = match obs.kind {
         .OversizedResponse { .. } => true,
         .PartialResponse { unsupported_encoding, .. } => unsupported_encoding,
@@ -1186,13 +1446,21 @@ priv fn apply_wire_traffic_and_breaker(
         || st.restriction_reason != old_reason
         || clock_disc_changed
     if dirty {
-        match try st.store.save_authority_traffic(
+        let eff_hw: i64 = current_effective_now_locked(d, st, st.clock_high_water_unix, now_unix, now_mono_ms)
+        let hw_opt: Option<i64> = if eff_hw > 0i64 { .Some(eff_hw) } else { .None }
+        match try st.store.save_authority_traffic_with_clock(
             st.server_not_before_unix,
             st.restriction_reason.clone(),
             bspent.runtime.store.serialize_breaker_json(st.breaker),
             st.clock_discontinuity.clone(),
+            hw_opt,
         ) {
-            .Ok(_) => st.persisted_clock_discontinuity = st.clock_discontinuity.clone(),
+            .Ok(_) => {
+                st.persisted_clock_discontinuity = st.clock_discontinuity.clone()
+                if eff_hw > st.clock_high_water_unix {
+                    st.clock_high_water_unix = eff_hw
+                }
+            },
             .Err(e) => latch_fault_locked(d, mut st, "traffic_persist_failed:${e.msg}"),
         }
     }
@@ -1298,13 +1566,31 @@ pub fn TargetDaemon.op_capabilities(d: TargetDaemon) -> bspent.runtime.ipc.IpcRe
     } else {
         bspent.runtime.ipc.MAX_IPC_REQUEST_BYTES
     }
-    let data: str = "{\"protocol_schema\":${bspent.runtime.version.PROTOCOL_SCHEMA_VERSION},\"version\":${bspent.runtime.ipc.json_str(bspent.runtime.version.VERSION)},\"origin\":${bspent.runtime.ipc.json_str(d.config.origin.raw)},\"lifecycle\":${bspent.runtime.ipc.json_str(lifecycle)},\"ready\":${ready},\"binding_verified_this_boot\":${verified},\"cli\":{\"default_wait_secs\":${bspent.runtime.ipc.DEFAULT_WAIT_SECS},\"max_wait_secs\":${bspent.runtime.ipc.MAX_WAIT_SECS},\"max_frame_bytes\":${max_frame},\"max_reply_bytes\":${bspent.runtime.ipc.MAX_IPC_REPLY_BYTES},\"list_limit_min\":${bspent.runtime.ipc.MIN_LIST_LIMIT},\"list_limit_max\":${bspent.runtime.ipc.MAX_LIST_LIMIT},\"list_unresolved\":true,\"input_modes\":[\"--json <object>\",\"--stdin\"]},\"work_key_rules\":{\"min_bytes\":1,\"max_bytes\":256,\"non_blank_utf8\":true,\"reuse_on_retry\":true},\"exit_codes\":{\"0\":\"done_or_replayed\",\"1\":\"local_or_input_error\",\"2\":\"pending_or_deferred\",\"3\":\"refused\",\"4\":\"uncertain_do_not_retry\"},\"next_actions\":[\"done\",\"inspect\",\"retry_same_request\",\"fix_input\",\"operator_required\"],\"routes\":${routes_j}}"
+    let allowance_j: str = bspent.runtime.custody.format_allowance_capabilities_json(d.config)
+    let data: str = "{\"version\":${bspent.runtime.ipc.json_str(bspent.runtime.version.VERSION)},\"origin\":${bspent.runtime.ipc.json_str(d.config.origin.raw)},\"lifecycle\":${bspent.runtime.ipc.json_str(lifecycle)},\"ready\":${ready},\"binding_verified_this_boot\":${verified},\"allowance\":${allowance_j},\"cli\":{\"default_wait_secs\":${bspent.runtime.ipc.DEFAULT_WAIT_SECS},\"max_wait_secs\":${bspent.runtime.ipc.MAX_WAIT_SECS},\"max_frame_bytes\":${max_frame},\"max_reply_bytes\":${bspent.runtime.ipc.MAX_IPC_REPLY_BYTES},\"list_limit_min\":${bspent.runtime.ipc.MIN_LIST_LIMIT},\"list_limit_max\":${bspent.runtime.ipc.MAX_LIST_LIMIT},\"list_unresolved\":true,\"input_modes\":[\"--json <object>\",\"--stdin\"]},\"work_key_rules\":{\"min_bytes\":1,\"max_bytes\":256,\"non_blank_utf8\":true,\"reuse_on_retry\":true},\"exit_codes\":{\"0\":\"done_or_replayed\",\"1\":\"local_or_input_error\",\"2\":\"pending_or_deferred\",\"3\":\"refused\",\"4\":\"uncertain_do_not_retry\"},\"next_actions\":[\"done\",\"inspect\",\"retry_same_request\",\"fix_input\",\"operator_required\"],\"routes\":${routes_j}}"
     bspent.runtime.ipc.IpcResponse.ok("ok", data)
 }
 
+priv struct HealthSnapshot {
+    pub auth: bspent.runtime.store.AuthorityRow,
+    pub cont_ok: bool,
+    pub cont_err: Option<str>,
+    pub unknowns: u32,
+    pub has_failed_ev: bool,
+    pub work_keys: u64,
+    pub allowance: bspent.runtime.store.AllowanceRow,
+    pub approval_stats: bspent.runtime.approval.ApprovalHealthStats,
+    pub active_clock_disc: Option<str>,
+    pub rest_rem: u64,
+    pub act_j: str,
+    pub breaker: bspent.core.traffic.Breaker,
+    pub storage_fault: Option<str>,
+    pub binding_verified: bool,
+    pub active_senders_len: u64,
+    pub now_mono: u64,
+}
+
 pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, bspent.runtime.os.PosixHost } {
-    let now_unix: i64 = current_wall_unix(d)
-    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
     let cred_file_opt: Option<str> = match d.config.auth.source { .File(f) => .Some(f.clone()), _ => .None }
     let custody = bspent.runtime.custody.inspect_custody_mode(d.canonical.path, d.config.operator_uid, cred_file_opt)
     let free_disk_opt: Option<u64> = match try bspent.runtime.os.available_bytes(d.canonical.path) {
@@ -1319,32 +1605,27 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
     let active_ad: u64 = atomic_load_u64(d.active_admin_conns)
     let max_admin: u64 = if d.config.limits.max_connections > 8 { d.config.limits.max_connections } else { 8 }
 
-    let snap_res: Result<(
-        bspent.runtime.store.AuthorityRow,
-        bool,
-        Option<str>,
-        u32,
-        bool,
-        u64,
-        u64,
-        str,
-        bspent.core.traffic.Breaker,
-        Option<str>,
-        bool,
-        u64,
-    ), bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+    let snap_res: Result<HealthSnapshot, bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
             .Some(s) => move s,
             .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
         }
         defer { slot = .Some(move st) }
-        let (auth, cont_ok, cont_err): (bspent.runtime.store.AuthorityRow, bool, Option<str>) = match try st.store.verify_continuity() {
-            .Ok(a) => (a, true, .None),
-            .Err(ce) => match try st.store.load_authority() {
-                .Ok(a) => (a, false, .Some(ce.msg)),
-                .Err(le) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", "${ce.msg}; authority load failed: ${le.msg}", .None)),
-            },
+        // Sample clocks AFTER acquiring authority state lock for consistent post-lock reporting,
+        // and verify continuity + allowance + approval stats in one prepared StmtBank pass!
+        let now_unix: i64 = current_wall_unix(d)
+        let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+        let mono_s: u64 = now_mono / 1_000u64
+        let elapsed_s: u64 = if mono_s > st.clock_anchor_mono_secs { mono_s - st.clock_anchor_mono_secs } else { 0u64 }
+        let hc = match try st.store.verify_continuity_for_health(now_unix, st.clock_anchor_unix, elapsed_s) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
         }
+        let auth = hc.auth
+        let cont_ok: bool = hc.continuity_ok
+        let cont_err: Option<str> = hc.continuity_error
+        let allowance = hc.allowance
+        let approval_stats = hc.approval_stats
         let persisted_unknowns: u32 = match try st.store.count_unresolved_unknowns() {
             .Ok(n) => n,
             .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
@@ -1359,6 +1640,18 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
             .Ok(n) => n,
             .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
         }
+        let prev_ref: i64 = {
+            let m0: i64 = clock_discontinuity_ref_unix(st)
+            if m0 >= auth.clock_high_water_unix { m0 } else { auth.clock_high_water_unix }
+        }
+        if auth.clock_high_water_unix > st.clock_high_water_unix {
+            st.clock_high_water_unix = auth.clock_high_water_unix
+        }
+        let runtime_clock_disc: Option<str> = runtime_backward_clock_discontinuity(prev_ref, now_unix)
+        let active_clock_disc: Option<str> = match active_clock_discontinuity(auth, st) {
+            .Some(cd) => .Some(cd),
+            .None => runtime_clock_disc,
+        }
         let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
             st.server_not_before_unix,
             now_unix,
@@ -1366,39 +1659,70 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
             now_mono / 1_000,
         )
         let act_j: str = st.activity.to_json_str(now_unix, st.breaker, st.server_not_before_unix, st.clock_discontinuity)
-        Result.Ok((
+        Result.Ok(HealthSnapshot {
             auth,
             cont_ok,
             cont_err,
             unknowns,
             has_failed_ev,
             work_keys,
+            allowance,
+            approval_stats,
+            active_clock_disc,
             rest_rem,
             act_j,
-            st.breaker,
-            st.storage_fault.clone(),
-            st.binding_verified_this_boot,
-            st.active_senders.len(),
-        ))
+            breaker: st.breaker,
+            storage_fault: st.storage_fault.clone(),
+            binding_verified: st.binding_verified_this_boot,
+            active_senders_len: st.active_senders.len(),
+            now_mono,
+        })
     }
-    let (auth, cont_ok, cont_err, unknowns, has_failed_ev, work_keys, rest_rem, act_j, breaker, storage_fault, binding_verified, active_senders_len) = match snap_res {
-        .Ok(t) => t,
+    let snap = match snap_res {
+        .Ok(s) => s,
         .Err(r) => return r,
     }
+    let auth = snap.auth
+    let adm_used: i64 = if auth.admission_seq > std.i64.MAX.to_u64() { std.i64.MAX } else { auth.admission_seq.to_i64() }
+    let adm_limit: Option<i64> = d.config.admissions_limit()
+    let adm_rem: Option<i64> = match adm_limit {
+        .Some(lim) => .Some(bspent.core.policy.allowance_remaining_core(adm_used, lim)),
+        .None => .None,
+    }
+    let admissions_exhausted: bool = match adm_limit {
+        .Some(lim) => adm_used >= lim,
+        .None => false,
+    }
+    let min_sum_debit: i64 = d.config.min_possible_sum_debit()
+    let (sum_exhausted, sum_health_j): (bool, str) = match d.config.allowance {
+        .Some(al) => match al.sum {
+            .Some(sc) => {
+                let rem: i64 = bspent.core.policy.allowance_remaining_core(snap.allowance.sum_used, sc.limit)
+                let exh: bool = snap.allowance.sum_used > sc.limit || (min_sum_debit > 0i64 && rem < min_sum_debit)
+                let j: str = "{\"field\":${bspent.runtime.ipc.json_str(sc.field)},\"unit_field\":${bspent.runtime.ipc.json_str(sc.unit_field)},\"unit_value\":${bspent.runtime.ipc.json_str(sc.unit_value)},\"limit\":${sc.limit},\"used\":${snap.allowance.sum_used},\"remaining\":${rem}}"
+                (exh, j)
+            },
+            .None => (false, "null"),
+        },
+        .None => (false, "null"),
+    }
+    let approvals_saturated: bool = snap.approval_stats.pending_count >= bspent.runtime.approval.MAX_PENDING_APPROVALS
+        || snap.approval_stats.non_evictable_count >= bspent.runtime.approval.MAX_RETAINED_APPROVALS
+        || snap.approval_stats.non_evictable_bytes >= bspent.runtime.approval.MAX_APPROVAL_FROZEN_BYTES
 
-    let (status, next, directive, retry_after): (str, bspent.core.work.NextAction, Option<str>, Option<u64>) = if !cont_ok {
+    let (status, next, directive, retry_after): (str, bspent.core.work.NextAction, Option<str>, Option<u64>) = if !snap.cont_ok {
         ("needs_operator", .OperatorRequired, .Some("Authority continuity check failed; inspect continuity_error and do not bypass the external witness."), .None)
-    } else if storage_fault is .Some(_) {
+    } else if snap.storage_fault is .Some(_) {
         ("needs_operator", .OperatorRequired, .Some("Storage fault latched; inspect storage_fault and restart the daemon for durable recovery."), .None)
     } else if !custody.duplicate_fence {
         ("needs_operator", .OperatorRequired, .Some("Target root fails custody checks; tighten root ownership/permissions to 0700 or 0710."), .None)
     } else if !disk_reserve_ok {
         ("needs_operator", .OperatorRequired, .Some("Free disk reserve is below min_free_disk_bytes or unmeasurable; free disk space before admitting new work."), .None)
-    } else if unknowns > 0u32 || has_failed_ev {
-        let msg: str = if unknowns == 1u32 {
+    } else if snap.unknowns > 0u32 || snap.has_failed_ev {
+        let msg: str = if snap.unknowns == 1u32 {
             "1 unresolved attempt; run `bspent list --admin --unresolved`."
-        } else if unknowns > 1u32 {
-            "${unknowns} unresolved attempts; run `bspent list --admin --unresolved`."
+        } else if snap.unknowns > 1u32 {
+            "${snap.unknowns} unresolved attempts; run `bspent list --admin --unresolved`."
         } else {
             "Failed evidence persistence detected; run `bspent list --admin --unresolved`."
         }
@@ -1407,15 +1731,23 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
         ("needs_operator", .OperatorRequired, .Some("Target is unbound; run `bspent resume`."), .None)
     } else if auth.lifecycle is .Paused {
         ("needs_operator", .OperatorRequired, .Some("Target is paused; review pause_reason before running `bspent resume`."), .None)
-    } else if rest_rem > 0 {
-        ("waiting", .RetrySameRequest, .Some("Upstream traffic restriction is active."), .Some(rest_rem))
-    } else if !(breaker.state is .Closed) {
-        match breaker.state {
+    } else if snap.active_clock_disc is .Some(_) {
+        ("needs_operator", .OperatorRequired, .Some("Clock discontinuity latched; verify host clock and run `bspent resume`."), .None)
+    } else if admissions_exhausted {
+        ("needs_operator", .OperatorRequired, .Some("Admission allowance exhausted; reads and settled replays remain available. Adjust [allowance.admissions] in target.toml and restart."), .None)
+    } else if sum_exhausted {
+        ("needs_operator", .OperatorRequired, .Some("Sum allowance ceiling reached; reads and settled replays remain available. Adjust [allowance.sum] in target.toml and restart."), .None)
+    } else if approvals_saturated {
+        ("needs_operator", .OperatorRequired, .Some("Pending approval capacity saturated; review `bspent list --pending-approvals` and approve or deny requests."), .None)
+    } else if snap.rest_rem > 0 {
+        ("waiting", .RetrySameRequest, .Some("Upstream traffic restriction is active."), .Some(snap.rest_rem))
+    } else if !(snap.breaker.state is .Closed) {
+        match snap.breaker.state {
             .Open => {
                 if !d.config.has_safe_probe_route() {
                     ("needs_operator", .OperatorRequired, .Some("Upstream circuit breaker is open on a mutation-only target; run `bspent resume` to reset it."), .None)
-                } else if now_mono < breaker.until_ms {
-                    let rem: u64 = ((breaker.until_ms - now_mono) + 999) / 1_000
+                } else if snap.now_mono < snap.breaker.until_ms {
+                    let rem: u64 = ((snap.breaker.until_ms - snap.now_mono) + 999) / 1_000
                     ("waiting", .RetrySameRequest, .Some("Upstream circuit breaker is open; admission deferred until cooldown expires."), .Some(if rem == 0 { 1 } else { rem }))
                 } else {
                     ("waiting", .RetrySameRequest, .Some("Upstream circuit breaker cooldown elapsed; send a safe read or run `bspent resume` to probe recovery."), .None)
@@ -1425,18 +1757,26 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
             .Suspect => ("waiting", .RetrySameRequest, .Some("Upstream circuit breaker is degraded (suspect); recent transport failures observed."), .None),
             .Closed => ("ok", .Done, .None, .None),
         }
-    } else if !binding_verified {
-        ("needs_operator", .OperatorRequired, .Some("Binding verification for this boot is pending; run `bspent resume` to verify."), .None)
+    } else if !snap.binding_verified {
+        let bdir: str = if d.config.has_approval_routes() {
+            "Binding verification for this boot is pending; run `bspent resume` to verify binding before approval creation."
+        } else {
+            "Binding verification for this boot is pending; run `bspent resume` to verify."
+        }
+        ("needs_operator", .OperatorRequired, .Some(bdir), .None)
     } else {
         ("ok", .Done, .None, .None)
     }
 
     let proj = d.config.credential_transport_projection()
-    let unres_headroom: u32 = if unknowns >= d.config.limits.max_unresolved_attempts { 0u32 } else { d.config.limits.max_unresolved_attempts - unknowns }
-    let wk_rem: u64 = if work_keys >= d.config.limits.max_work_keys { 0u64 } else { d.config.limits.max_work_keys - work_keys }
+    let unres_headroom: u32 = if snap.unknowns >= d.config.limits.max_unresolved_attempts { 0u32 } else { d.config.limits.max_unresolved_attempts - snap.unknowns }
+    let wk_rem: u64 = if snap.work_keys >= d.config.limits.max_work_keys { 0u64 } else { d.config.limits.max_work_keys - snap.work_keys }
     let fd_s: str = match free_disk_opt { .Some(b) => "${b}", .None => "null" }
-    let data: str = "{\"health\":${bspent.runtime.ipc.json_str(status)},\"authority_uuid\":${bspent.runtime.ipc.json_str(auth.authority_uuid)},\"lifecycle\":${bspent.runtime.ipc.json_str(bspent.runtime.store.lifecycle_as_str(auth.lifecycle))},\"binding_verified_this_boot\":${binding_verified},\"continuity_verified\":${cont_ok},\"pause_reason\":${bspent.runtime.ipc.json_opt_str(auth.pause_reason)},\"storage_fault\":${bspent.runtime.ipc.json_opt_str(storage_fault)},\"dispatch_seq\":${auth.dispatch_seq},\"unresolved_attempts\":${unknowns},\"active_senders\":${active_senders_len},\"active_agent_connections\":${active_ag},\"active_admin_connections\":${active_ad},\"capacity\":{\"max_connections\":${d.config.limits.max_connections},\"max_admin_connections\":${max_admin},\"max_unresolved_attempts\":${d.config.limits.max_unresolved_attempts},\"unresolved_headroom\":${unres_headroom},\"work_keys\":${work_keys},\"max_work_keys\":${d.config.limits.max_work_keys},\"work_keys_remaining\":${wk_rem},\"free_disk_bytes\":${fd_s},\"min_free_disk_bytes\":${d.config.limits.min_free_disk_bytes},\"disk_reserve_ok\":${disk_reserve_ok}},\"credential_source\":${bspent.runtime.ipc.json_str(proj.credential_source)},\"credential_transport\":${bspent.runtime.ipc.json_str(proj.credential_transport)},\"rotation_mode\":${bspent.runtime.ipc.json_str(proj.rotation_mode)},\"custody\":${custody.to_json_str()},\"request_activity\":${act_j}"
-    if cont_err is .Some(ce) {
+    let adm_lim_s: str = match adm_limit { .Some(l) => "${l}", .None => "null" }
+    let adm_rem_s: str = match adm_rem { .Some(r) => "${r}", .None => "null" }
+    let oldest_age_s: str = match snap.approval_stats.oldest_pending_age_secs { .Some(a) => "${a}", .None => "null" }
+    let data: str = "{\"health\":${bspent.runtime.ipc.json_str(status)},\"authority_uuid\":${bspent.runtime.ipc.json_str(auth.authority_uuid)},\"lifecycle\":${bspent.runtime.ipc.json_str(bspent.runtime.store.lifecycle_as_str(auth.lifecycle))},\"binding_verified_this_boot\":${snap.binding_verified},\"continuity_verified\":${snap.cont_ok},\"pause_reason\":${bspent.runtime.ipc.json_opt_str(auth.pause_reason)},\"storage_fault\":${bspent.runtime.ipc.json_opt_str(snap.storage_fault)},\"clock_discontinuity\":${bspent.runtime.ipc.json_opt_str(snap.active_clock_disc)},\"admission_seq\":${auth.admission_seq},\"allowance\":{\"admissions\":{\"limit\":${adm_lim_s},\"used\":${adm_used},\"remaining\":${adm_rem_s}},\"sum\":${sum_health_j}},\"approvals\":{\"configured\":${d.config.has_approval_routes()},\"pending\":{\"count\":${snap.approval_stats.pending_count},\"limit\":${bspent.runtime.approval.MAX_PENDING_APPROVALS},\"oldest_age_secs\":${oldest_age_s}},\"retained\":{\"count\":${snap.approval_stats.retained_count},\"limit\":${bspent.runtime.approval.MAX_RETAINED_APPROVALS}},\"frozen_bytes\":{\"used\":${snap.approval_stats.frozen_bytes_used},\"limit\":${bspent.runtime.approval.MAX_APPROVAL_FROZEN_BYTES}}},\"unresolved_attempts\":${snap.unknowns},\"active_senders\":${snap.active_senders_len},\"active_agent_connections\":${active_ag},\"active_admin_connections\":${active_ad},\"capacity\":{\"max_connections\":${d.config.limits.max_connections},\"max_admin_connections\":${max_admin},\"max_unresolved_attempts\":${d.config.limits.max_unresolved_attempts},\"unresolved_headroom\":${unres_headroom},\"work_keys\":${snap.work_keys},\"max_work_keys\":${d.config.limits.max_work_keys},\"work_keys_remaining\":${wk_rem},\"free_disk_bytes\":${fd_s},\"min_free_disk_bytes\":${d.config.limits.min_free_disk_bytes},\"disk_reserve_ok\":${disk_reserve_ok}},\"credential_source\":${bspent.runtime.ipc.json_str(proj.credential_source)},\"credential_transport\":${bspent.runtime.ipc.json_str(proj.credential_transport)},\"rotation_mode\":${bspent.runtime.ipc.json_str(proj.rotation_mode)},\"custody\":${custody.to_json_str()},\"request_activity\":${snap.act_j}"
+    if snap.cont_err is .Some(ce) {
         data.push(",\"continuity_error\":")
         data.push(bspent.runtime.ipc.json_str(ce))
     }
@@ -1458,7 +1798,6 @@ pub fn TargetDaemon.op_health(d: TargetDaemon) -> bspent.runtime.ipc.IpcResponse
 
 pub fn TargetDaemon.op_inspect(d: TargetDaemon, peer_uid: u32, work_key: str, role: SocketRole) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs } {
     let admin_view: bool = role is .Admin
-    let now_unix: i64 = bspent.runtime.os.now_unix_secs()
     let is_admin: bool = admin_view || d.peer_is_authorized_admin(peer_uid)
     Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
@@ -1466,109 +1805,234 @@ pub fn TargetDaemon.op_inspect(d: TargetDaemon, peer_uid: u32, work_key: str, ro
             .None => { slot = .None; return closed_ipc_resp() },
         }
         defer { slot = .Some(move st) }
+        let now_unix: i64 = current_wall_unix(d)
+        let now_mono: u64 = bspent.runtime.os.now_mono_ms()
         let act_j: str = st.activity.to_json_str(now_unix, st.breaker, st.server_not_before_unix, st.clock_discontinuity)
-        if !admin_view {
-            let insp_opt = match try st.store.inspect_work_agent_narrow(
+        let auth = match try st.store.load_authority() {
+            .Ok(a) => a,
+            .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+        }
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+
+        let (work_j, work_next): (str, Option<bspent.core.work.NextAction>) = if !admin_view {
+            match try st.store.inspect_work_agent_narrow(
                 work_key,
                 peer_uid,
                 is_admin,
                 d.config.limits,
                 st.failed_evidence_attempts.view_of(),
             ) {
-                .Ok(opt) => opt,
                 .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+                .Ok(.None) => ("null", .None),
+                .Ok(.Some(insp)) => {
+                    let w = insp.work
+                    let disp = insp.disposition
+                    let wn = bspent.core.work.next_action_for_disposition(disp)
+                    let wb = std.bytes.Bytes.with_capacity(256u64 + insp.attempts.len() * 240u64)
+                    wb.push_str("{\"work_key\":")
+                    bspent.runtime.ipc.push_json_str(mut wb, w.work_key)
+                    wb.push_str(",\"route\":")
+                    bspent.runtime.ipc.push_json_str(mut wb, w.route)
+                    wb.push_str(",\"revision\":")
+                    wb.push_u64(w.current_revision.to_u64())
+                    wb.push_str(",\"disposition\":")
+                    bspent.runtime.ipc.push_json_str(mut wb, disp.as_str())
+                    wb.push_str(",\"next\":")
+                    bspent.runtime.ipc.push_json_str(mut wb, wn.as_str())
+                    wb.push_str(",\"attempts\":[")
+                    for i in 0..insp.attempts.len() {
+                        if i > 0 { wb.push_byte(',') }
+                        bspent.runtime.custody.write_agent_attempt_row_json(insp.attempts[i], mut wb)
+                    }
+                    wb.push_str("]}")
+                    let ws: str = try { std.bytes.Bytes.into_str(move wb)? } catch { std.Malformed { .. } => "null" }
+                    (ws, .Some(wn))
+                },
             }
-            let .Some(insp) = insp_opt else {
-                return bspent.runtime.ipc.IpcResponse.refused("not_found", "unknown work_key '${work_key}'", .None)
+        } else {
+            match try st.store.find_work_by_key(work_key) {
+                .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+                .Ok(.None) => ("null", .None),
+                .Ok(.Some((w, atts))) => {
+                    if !is_admin && w.caller_uid != peer_uid {
+                        ("null", .None)
+                    } else {
+                        let disp = bspent.runtime.store.summarize_work_attempts_effective(
+                            w,
+                            atts.view_of(),
+                            d.config.limits,
+                            st.failed_evidence_attempts.view_of(),
+                        )
+                        let wn = bspent.core.work.next_action_for_disposition(disp)
+                        let all_evs: Vec<bspent.runtime.store.EvidenceRow> = []
+                        let wb = std.bytes.Bytes.with_capacity(256u64 + atts.len() * 240u64)
+                        wb.push_str("{\"work_key\":")
+                        bspent.runtime.ipc.push_json_str(mut wb, w.work_key)
+                        wb.push_str(",\"route\":")
+                        bspent.runtime.ipc.push_json_str(mut wb, w.route)
+                        wb.push_str(",\"revision\":")
+                        wb.push_u64(w.current_revision.to_u64())
+                        wb.push_str(",\"caller_uid\":")
+                        wb.push_u64(w.caller_uid.to_u64())
+                        wb.push_str(",\"disposition\":")
+                        bspent.runtime.ipc.push_json_str(mut wb, disp.as_str())
+                        wb.push_str(",\"next\":")
+                        bspent.runtime.ipc.push_json_str(mut wb, wn.as_str())
+                        wb.push_str(",\"attempts\":[")
+                        for i in 0..atts.len() {
+                            if i > 0 { wb.push_byte(',') }
+                            let evs = match try st.store.load_evidence(atts[i].attempt_ref) {
+                                .Ok(list) => list,
+                                .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+                            }
+                            for ei in 0..evs.len() {
+                                all_evs.push(evs[ei].clone())
+                            }
+                            let lk_rem: Option<u32> = match bspent.config.route.decode_historical_route_contract(atts[i].route_snapshot_json) {
+                                .Configured(lk) => .Some(if atts[i].lookup_count >= lk.max_lookups { 0u32 } else { lk.max_lookups - atts[i].lookup_count }),
+                                .NoneAuthorized | .LegacyUnavailable | .Malformed(_) => .None,
+                            }
+                            let eff_state = bspent.runtime.store.effective_attempt_state(
+                                atts[i].attempt_ref,
+                                atts[i].state,
+                                st.failed_evidence_attempts.view_of(),
+                            )
+                            let eff_att = bspent.runtime.store.AttemptRow { state: eff_state, ..atts[i] }
+                            bspent.runtime.custody.write_attempt_view_json(eff_att, lk_rem, mut wb)
+                        }
+                        wb.push_str("],\"evidence\":[")
+                        for i in 0..all_evs.len() {
+                            if i > 0 { wb.push_byte(',') }
+                            bspent.runtime.custody.write_evidence_json(all_evs[i], mut wb)
+                        }
+                        wb.push_str("]}")
+                        let ws: str = try { std.bytes.Bytes.into_str(move wb)? } catch { std.Malformed { .. } => "null" }
+                        (ws, .Some(wn))
+                    }
+                },
             }
-            let w = insp.work
-            let disp = insp.disposition
-            let next = bspent.core.work.next_action_for_disposition(disp)
-            let out = std.bytes.Bytes.with_capacity(384u64 + insp.attempts.len() * 240u64)
-            out.push_str("{\"work\":{\"work_key\":")
-            bspent.runtime.ipc.push_json_str(mut out, w.work_key)
-            out.push_str(",\"route\":")
-            bspent.runtime.ipc.push_json_str(mut out, w.route_name)
-            out.push_str(",\"revision\":")
-            out.push_u64(w.current_revision.to_u64())
-            out.push_str(",\"disposition\":")
-            bspent.runtime.ipc.push_json_str(mut out, disp.as_str())
-            out.push_str(",\"next\":")
-            bspent.runtime.ipc.push_json_str(mut out, next.as_str())
-            out.push_str(",\"attempts\":[")
-            for i in 0..insp.attempts.len() {
-                if i > 0 { out.push_byte(',') }
-                bspent.runtime.custody.write_agent_attempt_row_json(insp.attempts[i], mut out)
-            }
-            out.push_str("]},\"request_activity\":")
-            out.push_str(act_j)
-            out.push_byte('}')
-            let data_s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
-            return bspent.runtime.ipc.IpcResponse.ok_with_next("ok", next, data_s)
         }
-        let found = match try st.store.find_work_by_key(work_key) {
+
+        let app_opt = match try st.store.load_active_approval_summary(bspent.runtime.store.ActiveApprovalSummaryQuery {
+            work_key: work_key.clone(),
+            viewer_uid: peer_uid,
+            can_view_any_caller: is_admin,
+            include_private_denial: admin_view,
+            effective_now,
+        }) {
             .Ok(opt) => opt,
             .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
         }
-        let .Some((w, atts)) = found else {
+
+        if (work_next is .None) && (app_opt is .None) {
             return bspent.runtime.ipc.IpcResponse.refused("not_found", "unknown work_key '${work_key}'", .None)
         }
-        if !is_admin && w.caller_uid != peer_uid {
-            return bspent.runtime.ipc.IpcResponse.refused("not_found", "unknown work_key '${work_key}'", .None)
+        let next: bspent.core.work.NextAction = match app_opt {
+            .Some(app) => app.next_action(),
+            .None => match work_next {
+                .Some(wn) => wn,
+                .None => .Done,
+            },
         }
-        let disp = bspent.runtime.store.summarize_work_attempts_effective(
-            w,
-            atts.view_of(),
-            d.config.limits,
-            st.failed_evidence_attempts.view_of(),
-        )
-        let next = bspent.core.work.next_action_for_disposition(disp)
-        let all_evs: Vec<bspent.runtime.store.EvidenceRow> = []
-        let out = std.bytes.Bytes.with_capacity(384u64 + atts.len() * 240u64)
-        out.push_str("{\"work\":{\"work_key\":")
-        bspent.runtime.ipc.push_json_str(mut out, w.work_key)
-        out.push_str(",\"route\":")
-        bspent.runtime.ipc.push_json_str(mut out, w.route_name)
-        out.push_str(",\"revision\":")
-        out.push_u64(w.current_revision.to_u64())
-        out.push_str(",\"caller_uid\":")
-        out.push_u64(w.caller_uid.to_u64())
-        out.push_str(",\"disposition\":")
-        bspent.runtime.ipc.push_json_str(mut out, disp.as_str())
-        out.push_str(",\"next\":")
-        bspent.runtime.ipc.push_json_str(mut out, next.as_str())
-        out.push_str(",\"attempts\":[")
-        for i in 0..atts.len() {
-            if i > 0 { out.push_byte(',') }
-            let evs = match try st.store.load_evidence(atts[i].attempt_ref) {
-                .Ok(list) => list,
-                .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
-            }
-            for ei in 0..evs.len() {
-                all_evs.push(evs[ei].clone())
-            }
-            let lk_rem: Option<u32> = match bspent.config.route.decode_historical_route_contract(atts[i].route_snapshot_json) {
-                .Configured(lk) => .Some(if atts[i].lookup_count >= lk.max_lookups { 0u32 } else { lk.max_lookups - atts[i].lookup_count }),
-                .NoneAuthorized | .LegacyUnavailable | .Malformed(_) => .None,
-            }
-            let eff_state = bspent.runtime.store.effective_attempt_state(
-                atts[i].attempt_ref,
-                atts[i].state,
-                st.failed_evidence_attempts.view_of(),
-            )
-            let eff_att = bspent.runtime.store.AttemptRow { state: eff_state, ..atts[i] }
-            bspent.runtime.custody.write_attempt_view_json(eff_att, lk_rem, mut out)
+        let app_j: str = match app_opt {
+            .Some(app) => bspent.runtime.approval.format_approval_summary_json(app),
+            .None => "null",
         }
-        out.push_str("],\"evidence\":[")
-        for i in 0..all_evs.len() {
-            if i > 0 { out.push_byte(',') }
-            bspent.runtime.custody.write_evidence_json(all_evs[i], mut out)
-        }
-        out.push_str("]},\"request_activity\":")
+        let out = std.bytes.Bytes.with_capacity(128u64 + work_j.len() + app_j.len() + act_j.len())
+        out.push_str("{\"work_key\":")
+        bspent.runtime.ipc.push_json_str(mut out, work_key)
+        out.push_str(",\"work\":")
+        out.push_str(work_j)
+        out.push_str(",\"approval\":")
+        out.push_str(app_j)
+        out.push_str(",\"request_activity\":")
         out.push_str(act_j)
         out.push_byte('}')
         let data_s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
         bspent.runtime.ipc.IpcResponse.ok_with_next("ok", next, data_s)
+    }
+}
+
+pub fn TargetDaemon.op_admin_inspect_approval(d: TargetDaemon, approval_ref: str) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs } {
+    let limits = d.config.limits
+    let sum_unit: Option<str> = match d.config.allowance {
+        .Some(al) => match al.sum {
+            .Some(s) => .Some(s.unit_value.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return closed_ipc_resp() },
+        }
+        defer { slot = .Some(move st) }
+        let auth = match try st.store.load_authority() {
+            .Ok(a) => a,
+            .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+        }
+        let now_unix: i64 = current_wall_unix(d)
+        let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        match try st.store.inspect_approval_admin(bspent.runtime.store.InspectApprovalQuery {
+            approval_ref: approval_ref.clone(),
+            effective_now,
+            sum_unit_value: sum_unit.clone(),
+            limits,
+            failed_evidence_attempts: st.failed_evidence_attempts.clone(),
+        }) {
+            .Ok(.Some(val_json)) => bspent.runtime.ipc.IpcResponse.ok("ok", val_json),
+            .Ok(.None) => bspent.runtime.ipc.IpcResponse.refused(
+                "approval_not_found",
+                "unknown approval_ref '${approval_ref}'",
+                .None,
+            ),
+            .Err(e) => bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+        }
+    }
+}
+
+pub fn TargetDaemon.op_admin_list_pending_approvals(
+    d: TargetDaemon,
+    route_filter: Option<str>,
+    since_unix: Option<i64>,
+    limit: u64,
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs } {
+    if limit < bspent.runtime.ipc.MIN_LIST_LIMIT || limit > bspent.runtime.ipc.MAX_LIST_LIMIT {
+        return bspent.runtime.ipc.IpcResponse.refused("invalid_request", "limit must be in 1..=200, got ${limit}", .None)
+    }
+    Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return closed_ipc_resp() },
+        }
+        defer { slot = .Some(move st) }
+        let auth = match try st.store.load_authority() {
+            .Ok(a) => a,
+            .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+        }
+        let now_unix: i64 = current_wall_unix(d)
+        let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        let items = match try st.store.list_pending_approvals_admin(bspent.runtime.store.ListApprovalsQuery {
+            route_filter: route_filter.clone(),
+            since_unix,
+            limit,
+            effective_now,
+        }) {
+            .Ok(list) => list,
+            .Err(e) => return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None),
+        }
+        let out = std.bytes.Bytes.with_capacity(24u64 + items.len() * 192u64)
+        out.push_str("{\"approvals\":[")
+        for i in 0u64..items.len() {
+            if i > 0u64 { out.push_byte(',') }
+            bspent.runtime.approval.write_approval_list_item_json(items[i], mut out)
+        }
+        out.push_str("]}")
+        let data_s: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{\"approvals\":[]}" }
+        bspent.runtime.ipc.IpcResponse.ok("ok", data_s)
     }
 }
 
@@ -1615,17 +2079,21 @@ pub fn TargetDaemon.op_list(
     }
 }
 
-pub fn TargetDaemon.op_pause(d: TargetDaemon, reason: Option<str>) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Fs, std.sys.Net } {
+pub fn TargetDaemon.op_pause(d: TargetDaemon, reason: Option<str>) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
+    let custom_reason: bool = reason is .Some(_)
     let why: str = match reason { .Some(r) => r.clone(), .None => "operator_paused" }
+    let now_unix: i64 = current_wall_unix(d)
+    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
     Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
             .Some(s) => move s,
             .None => { slot = .None; return closed_ipc_resp() },
         }
         defer { slot = .Some(move st) }
-        if check_secret_echo_1(st, why) is .Some(err_resp) {
+        if check_secret_echo_fail_closed(d, st, [why.clone()], custom_reason, "pause reason") is .Some(err_resp) {
             return err_resp
         }
+        st.binding_verified_this_boot = false
         bump_binding_epoch_and_invalidate_pool(d, mut st)
         let auth = match try st.store.load_authority() {
             .Ok(a) => a,
@@ -1634,14 +2102,20 @@ pub fn TargetDaemon.op_pause(d: TargetDaemon, reason: Option<str>) -> bspent.run
                 return bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)
             },
         }
+        let eff_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        let next_hw: i64 = if eff_now > auth.clock_high_water_unix { eff_now } else { auth.clock_high_water_unix }
         let updated = bspent.runtime.store.AuthorityRow {
             lifecycle: .Paused,
             pause_reason: .Some(why.clone()),
+            clock_high_water_unix: next_hw,
             ..auth
         }
-        match try st.store.save_authority(updated) {
+        let reply = match try st.store.save_authority(updated) {
             .Ok(_) => {
                 st.cached_lifecycle = .Paused
+                if next_hw > st.clock_high_water_unix {
+                    st.clock_high_water_unix = next_hw
+                }
                 bspent.runtime.ipc.IpcResponse.ok("paused", "{\"lifecycle\":\"paused\",\"reason\":${bspent.runtime.ipc.json_str(why)}}")
             },
             .Err(e) => {
@@ -1649,6 +2123,8 @@ pub fn TargetDaemon.op_pause(d: TargetDaemon, reason: Option<str>) -> bspent.run
                 bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)
             },
         }
+        notify_settlement_waiters(mut st)
+        reply
     }
 }
 
@@ -1776,6 +2252,7 @@ priv fn finish_resume(
     move pr: PreparedResume,
     wire_opt: Option<bspent.runtime.wire.WireOutcome>,
 ) -> bspent.runtime.ipc.IpcResponse needs {
+    std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
     bspent.runtime.os.PosixHost,
@@ -1920,48 +2397,80 @@ priv fn finish_resume(
                                         match move fresh_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
                                         bspent.runtime.ipc.IpcResponse.refused("binding_verification_failed", "resume preconditions changed before commit", .None)
                                     } else {
-                                        if !(st.breaker.state is .Closed) {
-                                            st.breaker = bspent.core.traffic.Breaker.new()
-                                        }
-                                        let final_principal: Option<str> = match verified_principal {
-                                            .Some(p) => .Some(p),
-                                            .None => auth.principal_id,
-                                        }
-                                        let final_binding: Option<str> = match new_binding_opt {
-                                            .Some(b) => .Some(b),
-                                            .None => auth.binding_fp,
-                                        }
-                                        let updated = bspent.runtime.store.AuthorityRow {
-                                            principal_id: final_principal.clone(),
-                                            credential_fp: fresh_gen.clone(),
-                                            binding_fp: final_binding.clone(),
-                                            lifecycle: .Running,
-                                            pause_reason: .None,
-                                            breaker_json: bspent.runtime.store.serialize_breaker_json(st.breaker),
-                                            ..auth
-                                        }
-                                        match try st.store.save_authority(updated) {
-                                            .Ok(_) => {
-                                                let old = std.mem.replace(mut st.credential, move fresh_cred)
-                                                match move old { .Some(oc) => bspent.runtime.binding.LoadedCredential.wipe(move oc), .None => () }
-                                                st.cached_lifecycle = .Running
-                                                st.cached_origin_matches = true
-                                                st.cached_credential_fp = fresh_gen
-                                                bump_binding_epoch_and_invalidate_pool(d, mut st)
-                                                st.binding_verified_this_boot = true
-                                                if d.config.identity_path is .Some(_) {
-                                                    st.activity.record_usable(.Identity)
-                                                }
-                                                bspent.runtime.ipc.IpcResponse.ok(
-                                                    "running",
-                                                    "{\"lifecycle\":\"running\"}",
-                                                )
-                                            },
-                                            .Err(e) => {
-                                                match move fresh_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
-                                                latch_fault_locked(d, mut st, "resume_persist_failed:${e.msg}")
-                                                bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)
-                                            },
+                                        let resume_now: i64 = current_wall_unix(d)
+                                        let has_clock_disc: bool = (st.clock_discontinuity is .Some(_)) || (auth.clock_discontinuity is .Some(_))
+                                        if has_clock_disc && resume_now <= 0i64 {
+                                            match move fresh_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
+                                            bspent.runtime.ipc.IpcResponse.refused("clock_invalid", "cannot clear clock_discontinuity while wall clock is non-positive", .None)
+                                        } else {
+                                            let clear_disc_to: Option<i64> = if has_clock_disc { .Some(resume_now) } else { .None }
+                                            let reset_bj: Option<str> = if !(st.breaker.state is .Closed) {
+                                                st.breaker = bspent.core.traffic.Breaker.new()
+                                                .Some(bspent.runtime.store.serialize_breaker_json(st.breaker))
+                                            } else {
+                                                .None
+                                            }
+                                            let final_principal: Option<str> = match verified_principal {
+                                                .Some(p) => .Some(p),
+                                                .None => auth.principal_id.clone(),
+                                            }
+                                            let final_binding: Option<str> = match new_binding_opt {
+                                                .Some(b) => .Some(b),
+                                                .None => auth.binding_fp.clone(),
+                                            }
+                                            match try st.store.commit_guarded_binding(bspent.runtime.store.GuardedBindingUpdate {
+                                                authority_uuid: auth.authority_uuid.clone(),
+                                                target_origin: d.config.origin.raw.clone(),
+                                                prior_lifecycle: auth.lifecycle,
+                                                prior_principal_id: auth.principal_id.clone(),
+                                                prior_binding_fp: auth.binding_fp.clone(),
+                                                prior_credential_fp: auth.credential_fp.clone(),
+                                                new_principal_id: final_principal.clone(),
+                                                new_binding_fp: final_binding.clone(),
+                                                new_credential_fp: fresh_gen.clone(),
+                                                next_lifecycle: .Running,
+                                                clear_pause_reason: true,
+                                                reset_breaker_json: reset_bj,
+                                                clear_clock_discontinuity_to: clear_disc_to,
+                                                now_unix: if resume_now > 0i64 { resume_now } else { auth.clock_high_water_unix },
+                                            }) {
+                                                .Ok(true) => {
+                                                    let old = std.mem.replace(mut st.credential, move fresh_cred)
+                                                    match move old { .Some(oc) => bspent.runtime.binding.LoadedCredential.wipe(move oc), .None => () }
+                                                    st.cached_lifecycle = .Running
+                                                    st.cached_origin_matches = true
+                                                    st.cached_credential_fp = fresh_gen
+                                                    st.cached_binding_fp = final_binding ?? "unbound"
+                                                    if clear_disc_to is .Some(w) {
+                                                        st.clock_discontinuity = .None
+                                                        st.persisted_clock_discontinuity = .None
+                                                        st.last_valid_wall_unix = w
+                                                        st.clock_high_water_unix = w
+                                                        st.clock_anchor_unix = w
+                                                        st.clock_anchor_mono_secs = bspent.runtime.os.now_mono_ms() / 1_000u64
+                                                    } else if resume_now > st.clock_high_water_unix {
+                                                        st.clock_high_water_unix = resume_now
+                                                    }
+                                                    bump_binding_epoch_and_invalidate_pool(d, mut st)
+                                                    st.binding_verified_this_boot = true
+                                                    if d.config.identity_path is .Some(_) {
+                                                        st.activity.record_usable(.Identity)
+                                                    }
+                                                    bspent.runtime.ipc.IpcResponse.ok(
+                                                        "running",
+                                                        "{\"lifecycle\":\"running\"}",
+                                                    )
+                                                },
+                                                .Ok(false) => {
+                                                    match move fresh_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
+                                                    bspent.runtime.ipc.IpcResponse.refused("binding_verification_failed", "resume preconditions changed before commit", .None)
+                                                },
+                                                .Err(e) => {
+                                                    match move fresh_cred { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
+                                                    latch_fault_locked(d, mut st, "resume_persist_failed:${e.msg}")
+                                                    bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)
+                                                },
+                                            }
                                         }
                                     }
                                 }
@@ -2073,8 +2582,16 @@ pub fn TargetDaemon.verify_binding_on_boot(d: TargetDaemon) needs {
     let (has_fresh, fresh_gen): (bool, str) = if fresh_cred is .Some(c) { (true, c.generation.clone()) } else { (false, "none") }
     let origin_matches: bool = auth0.target_origin == d.config.origin.raw
     let cred_matches: bool = (d.config.auth.source is .None) || (has_fresh && fresh_gen == auth0.credential_fp)
+    let allow_boot_rotation: bool = !cred_matches
+        && has_fresh
+        && origin_matches
+        && (d.config.auth.rotation_mode is .VerifyOnChange)
+        && (d.config.identity_path is .Some(_))
+        && (d.config.identity_pointer is .Some(_))
+        && (auth0.principal_id is .Some(_))
+        && (auth0.binding_fp is .Some(_))
 
-    let (probe_ok, verified_principal): (bool, Option<str>) = if !origin_matches || !cred_matches {
+    let (probe_ok, verified_principal): (bool, Option<str>) = if !origin_matches || (!cred_matches && !allow_boot_rotation) {
         (false, .None)
     } else {
         match (d.config.identity_path, d.config.identity_pointer) {
@@ -2116,7 +2633,7 @@ pub fn TargetDaemon.verify_binding_on_boot(d: TargetDaemon) needs {
         _ => false,
     }
     let act = bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput {
-        purpose: .Boot,
+        purpose: if allow_boot_rotation { .Rotation } else { .Boot },
         ticket_matches: true,
         epoch_matches: true,
         draining: d.is_draining(),
@@ -2125,7 +2642,7 @@ pub fn TargetDaemon.verify_binding_on_boot(d: TargetDaemon) needs {
         origin_matches,
         principal_matches: probe_ok && principal_matches,
         prior_binding_matches: binding_matches,
-        prior_credential_matches: cred_matches,
+        prior_credential_matches: cred_matches || allow_boot_rotation,
         candidate_generation_matches: (d.config.auth.source is .None) || has_fresh,
         file_stamp_matches: true,
         current_lifecycle: auth0.lifecycle,
@@ -2139,29 +2656,77 @@ pub fn TargetDaemon.verify_binding_on_boot(d: TargetDaemon) needs {
             },
             .Some(st) => {
                 if st.binding_epoch == epoch0 && (act is .ActivateKeepRunning) {
-                    let old = std.mem.replace(mut st.credential, move fresh_cred)
-                    match move old { .Some(oc) => bspent.runtime.binding.LoadedCredential.wipe(move oc), .None => () }
-                    st.cached_lifecycle = .Running
-                    st.cached_origin_matches = true
-                    st.cached_credential_fp = fresh_gen
-                    st.binding_verified_this_boot = true
-                    if d.config.identity_path is .Some(_) {
-                        st.activity.record_usable(.Identity)
+                    let rot_committed: bool = if allow_boot_rotation {
+                        match (auth0.principal_id, auth0.binding_fp) {
+                            (.Some(pid), .Some(bfp)) => {
+                                let rot_now: i64 = current_effective_now_locked(d, st, auth0.clock_high_water_unix, current_wall_unix(d), bspent.runtime.os.now_mono_ms())
+                                match try st.store.activate_rotated_credential(bspent.runtime.store.RotateCredentialInput {
+                                    authority_uuid: auth0.authority_uuid.clone(),
+                                    target_origin: d.config.origin.raw.clone(),
+                                    principal_id: pid,
+                                    binding_fp: bfp,
+                                    prior_credential_fp: auth0.credential_fp.clone(),
+                                    new_credential_fp: fresh_gen.clone(),
+                                    now_unix: rot_now,
+                                }) {
+                                    .Ok(true) => {
+                                        if rot_now > st.clock_high_water_unix { st.clock_high_water_unix = rot_now }
+                                        true
+                                    },
+                                    .Ok(false) => false,
+                                    .Err(re) => {
+                                        latch_fault_locked(d, mut st, "boot_rotation_persist_failed:${re.msg}")
+                                        false
+                                    },
+                                }
+                            },
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    }
+                    if rot_committed {
+                        let old = std.mem.replace(mut st.credential, move fresh_cred)
+                        match move old { .Some(oc) => bspent.runtime.binding.LoadedCredential.wipe(move oc), .None => () }
+                        st.cached_lifecycle = .Running
+                        st.cached_origin_matches = true
+                        st.cached_credential_fp = fresh_gen
+                        st.cached_binding_fp = new_binding_opt ?? "unbound"
+                        st.binding_verified_this_boot = true
+                        if allow_boot_rotation {
+                            bump_binding_epoch_and_invalidate_pool(d, mut st)
+                        }
+                        if d.config.identity_path is .Some(_) {
+                            st.activity.record_usable(.Identity)
+                        }
+                    } else {
+                        match move fresh_cred { .Some(fc) => bspent.runtime.binding.LoadedCredential.wipe(move fc), .None => () }
+                        st.binding_verified_this_boot = false
                     }
                 } else {
                     match move fresh_cred { .Some(fc) => bspent.runtime.binding.LoadedCredential.wipe(move fc), .None => () }
                     if !origin_matches || !cred_matches || !principal_matches || !binding_matches {
                         bump_binding_epoch_and_invalidate_pool(d, mut st)
                         st.cached_lifecycle = .Paused
+                        let pause_why: str = if allow_boot_rotation && probe_ok && !principal_matches {
+                            "principal_drift_detected"
+                        } else {
+                            "boot_binding_verification_failed"
+                        }
                         match try st.store.load_authority() {
                             .Ok(cur_auth) => {
+                                let eff_p: i64 = current_effective_now_locked(d, st, cur_auth.clock_high_water_unix, current_wall_unix(d), bspent.runtime.os.now_mono_ms())
+                                let next_hw: i64 = if eff_p > cur_auth.clock_high_water_unix { eff_p } else { cur_auth.clock_high_water_unix }
                                 let paused = bspent.runtime.store.AuthorityRow {
                                     lifecycle: .Paused,
-                                    pause_reason: .Some("boot_binding_verification_failed"),
+                                    pause_reason: .Some(pause_why),
+                                    clock_high_water_unix: next_hw,
                                     ..cur_auth
                                 }
                                 if (try st.store.save_authority(paused)) is .Err(pe) {
                                     latch_fault_locked(d, mut st, "boot_pause_persist_failed:${pe.msg}")
+                                } else if next_hw > st.clock_high_water_unix {
+                                    st.clock_high_water_unix = next_hw
                                 }
                             },
                             .Err(le) => latch_fault_locked(d, mut st, "boot_pause_load_failed:${le.msg}"),
@@ -2330,6 +2895,7 @@ priv struct PreparedMutation {
     pub work_key: str,
     pub req_seq: u64,
     pub req_epoch: u64,
+    pub expected_cred_gen: str,
     pub pace_wait_ms: u64,
     pub req_head: std.bytes.Bytes,
     pub req_body: Vec<u8>,
@@ -2360,7 +2926,7 @@ priv fn finish_read_call(
     req_epoch: u64,
     probe_owner: Option<u64>,
     wire_out: bspent.runtime.wire.WireOutcome,
-) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let end_unix: i64 = current_wall_unix(d)
     let end_mono: u64 = bspent.runtime.os.now_mono_ms()
     let wire_obs = extract_wire_traffic_obs(d.config.traffic is .Github, wire_out)
@@ -2438,10 +3004,14 @@ priv fn finish_read_call(
     }
 }
 
-@derive(Eq, Copy)
+@derive(Eq)
 priv enum PreWireAbortReason {
     Drain,
     ClockInvalid(i64),
+    AuthorizationRevoked {
+        status: str,
+        reason: str,
+    },
 }
 
 priv struct PreWireAbortInfo {
@@ -2457,7 +3027,7 @@ priv fn abort_admitted_before_wire(
     d: TargetDaemon,
     move ad: bspent.runtime.store.AuthorizedDispatch,
     info: PreWireAbortInfo,
-) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let attempt_ref: str = ad.attempt_ref.clone()
     let revision: u32 = ad.revision
     let settled = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
@@ -2530,7 +3100,7 @@ priv fn abort_mutation_for_pre_wire_reason(
     move ad: bspent.runtime.store.AuthorizedDispatch,
     work_key: str,
     abort_reason: PreWireAbortReason,
-) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     match abort_reason {
         .Drain => abort_admitted_before_wire(d, move ad, PreWireAbortInfo {
             work_key: work_key.clone(),
@@ -2547,6 +3117,13 @@ priv fn abort_mutation_for_pre_wire_reason(
             dec_outbound: true,
             clock_obs_unix: .Some(bad_unix),
         }),
+        .AuthorizationRevoked { status, reason } => abort_admitted_before_wire(d, move ad, PreWireAbortInfo {
+            work_key: work_key.clone(),
+            source_lbl: "authorization_revoked_before_wire",
+            reason: reason.clone(),
+            status_on_ok: status.clone(),
+            dec_outbound: true,
+        }),
     }
 }
 
@@ -2560,7 +3137,7 @@ priv fn finish_mutation_call(
     req_seq: u64,
     req_epoch: u64,
     wire_out: bspent.runtime.wire.WireOutcome,
-) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let now_unix: i64 = current_wall_unix(d)
     let now_mono: u64 = bspent.runtime.os.now_mono_ms()
     let is_github: bool = d.config.traffic is .Github
@@ -2775,13 +3352,580 @@ priv fn finish_mutation_call(
     }
 }
 
-priv fn prepare_call_projected(
+priv fn replayed_work_response(
+    work_key: str,
+    disposition: bspent.core.work.WorkDisposition,
+    attempt_ref: str,
+    revision: u32,
+    receipt_json: Option<str>,
+    acceptance_id: Option<str>,
+) -> bspent.runtime.ipc.IpcResponse {
+    let rec_s: str = match receipt_json { .Some(r) => r, .None => "null" }
+    let pub_aid: Option<str> = public_acceptance_id(acceptance_id)
+    bspent.runtime.ipc.IpcResponse.replayed_ok(
+        disposition.as_str(),
+        "{\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":${bspent.runtime.ipc.json_str(disposition.as_str())},\"receipt\":${rec_s},\"acceptance_id\":${bspent.runtime.ipc.json_opt_str(pub_aid)}}",
+    )
+}
+
+priv struct ApprovalPendingReply {
+    pub directive: str,
+    pub approval_ref: str,
+    pub work_key: str,
+    pub route_name: str,
+    pub expires_at_unix: i64,
+}
+
+priv fn approval_pending_response(r: ApprovalPendingReply) -> bspent.runtime.ipc.IpcResponse {
+    bspent.runtime.ipc.IpcResponse.deferred(
+        "approval_pending",
+        .Inspect,
+        .None,
+        r.directive,
+        .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(r.approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(r.work_key)},\"route\":${bspent.runtime.ipc.json_str(r.route_name)},\"expires_at_unix\":${r.expires_at_unix}}"),
+    )
+}
+
+priv fn approval_denied_response(
+    approval_ref: str,
+    work_key: str,
+    expires_at_unix: i64,
+) -> bspent.runtime.ipc.IpcResponse {
+    bspent.runtime.ipc.IpcResponse.refused(
+        "approval_denied",
+        "request for work_key '${work_key}' was denied by operator",
+        .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"expires_at_unix\":${expires_at_unix}}"),
+    )
+}
+
+priv fn response_for_target_gated(
+    status: str,
+    detail: Option<str>,
+    retry_after_secs: u64,
+    work_key: Option<str>,
+    has_safe_probe_route: bool,
+) -> bspent.runtime.ipc.IpcResponse {
+    let data_opt: Option<str> = match (work_key, detail) {
+        (.Some(wk), .Some(dt)) => .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"detail\":${bspent.runtime.ipc.json_str(dt)}}"),
+        (.Some(wk), .None) => .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)}}"),
+        (.None, .Some(dt)) => .Some("{\"detail\":${bspent.runtime.ipc.json_str(dt)}}"),
+        (.None, .None) => .None,
+    }
+    if status == "unbound" {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Target is unbound; run `bspent resume` to verify binding and activate.", data_opt)
+    }
+    if status == "paused" {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Target is paused; review `bspent health` and run `bspent resume` when ready.", data_opt)
+    }
+    if status == "circuit_breaker_open" && !has_safe_probe_route {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Upstream circuit breaker is open on a mutation-only target; run `bspent resume` to reset it.", data_opt)
+    }
+    if status == "max_unresolved_attempts_reached" {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Unresolved attempt limit reached; inspect `bspent list --admin --unresolved` and reconcile before admitting new work.", data_opt)
+    }
+    if status == "max_work_keys_reached" {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Work key capacity limit reached; operator action required.", data_opt)
+    }
+    if status == "insufficient_free_disk_reserve" {
+        return bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, "Insufficient free disk reserve; free disk space before admitting new work.", data_opt)
+    }
+    let dir: str = match work_key {
+        .Some(wk) => "Temporarily restricted; retry after ${retry_after_secs}s reusing work_key '${wk}'.",
+        .None => "Replacement deferred (${retry_after_secs}s); target temporarily restricted.",
+    }
+    bspent.runtime.ipc.IpcResponse.pending(status, retry_after_secs, dir, data_opt)
+}
+
+priv fn response_for_blocked_disposition(
+    work_key: str,
+    status: str,
+    disposition: bspent.core.work.WorkDisposition,
+    attempt_ref: Option<str>,
+    revision: Option<u32>,
+    reason: str,
+) -> bspent.runtime.ipc.IpcResponse {
+    let rev_s: str = match revision { .Some(r) => "${r}", .None => "null" }
+    let data: str = "{\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"disposition\":${bspent.runtime.ipc.json_str(disposition.as_str())},\"attempt_ref\":${bspent.runtime.ipc.json_opt_str(attempt_ref)},\"revision\":${rev_s}}"
+    if status == "max_work_keys_reached" || status == "max_unresolved_attempts_reached" {
+        bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, reason, .Some(data))
+    } else if disposition is .Unknown | .Disputed {
+        bspent.runtime.ipc.IpcResponse.uncertain(status, reason, .Some(data))
+    } else {
+        bspent.runtime.ipc.IpcResponse.refused(status, reason, .Some(data))
+    }
+}
+
+/// Shared request-head encoding, pacing, and pre-wire abort fallback for ordinary mutations,
+/// approved C4 mutations, and operator replacements.
+priv fn encode_admitted_mutation_job(
+    d: TargetDaemon,
+    move ad: bspent.runtime.store.AuthorizedDispatch,
+    move route: bspent.config.target.RouteConfig,
+    work_key: str,
+    move proj: bspent.config.route.ProjectedRequest,
+    req_seq: u64,
+    req_epoch: u64,
+) -> Result<PreparedMutation, bspent.runtime.ipc.IpcResponse> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    bspent.runtime.os.PosixHost,
+} {
+    let attempt_ref: str = ad.attempt_ref.clone()
+    let extra_hdrs: Vec<(str, str)> = []
+    if proj.content_type is .Some(ct) {
+        extra_hdrs.push(("Content-Type", ct.clone()))
+    }
+    match (route.idempotency_key_header, ad.idempotency_key) {
+        (.Some(hname), .Some(iv)) => extra_hdrs.push((hname.clone(), iv.clone())),
+        _ => (),
+    }
+    if route.lookup is .Some(lk) {
+        extra_hdrs.push((lk.correlation_header.clone(), attempt_ref))
+    }
+
+    let encoded_res: Result<(std.bytes.Bytes, u64, str), bspent.core.http1.Http1Error> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(bspent.core.http1.Http1Error.InvalidHeader("daemon storage closed")) },
+        }
+        defer { slot = .Some(move st) }
+        match try build_outbound_request_head(d, proj.method, proj.path_and_query, extra_hdrs.view_of(), proj.body_bytes.len(), false, st.credential) {
+            .Ok(b) => {
+                let cred_gen_snap: str = credential_generation_opt(st.credential)
+                st.active_outbound += 1
+                st.activity.record_wire_attempt(.Mutation)
+                let pace_ms: u64 = if d.config.limits.min_spacing_ms > 0 {
+                    let now_m: u64 = bspent.runtime.os.now_mono_ms()
+                    let target_m: u64 = st.last_send_mono_ms + d.config.limits.min_spacing_ms
+                    if now_m < target_m {
+                        st.last_send_mono_ms = target_m
+                        target_m - now_m
+                    } else {
+                        st.last_send_mono_ms = now_m
+                        0u64
+                    }
+                } else {
+                    0u64
+                }
+                Result.Ok((b, pace_ms, cred_gen_snap))
+            },
+            .Err(e) => Result.Err(e),
+        }
+    }
+    match encoded_res {
+        .Ok((req_head, pace_wait_ms, expected_cred_gen)) => Result.Ok(PreparedMutation {
+            ad: move ad,
+            route: move route,
+            work_key: work_key.clone(),
+            req_seq,
+            req_epoch,
+            expected_cred_gen,
+            pace_wait_ms,
+            req_head,
+            req_body: move proj.body_bytes,
+        }),
+        .Err(e) => Result.Err(abort_admitted_before_wire(
+            d,
+            move ad,
+            PreWireAbortInfo {
+                work_key: work_key.clone(),
+                source_lbl: "request_encode_failed",
+                reason: "${e}",
+                status_on_ok: "invalid_request",
+                dec_outbound: false,
+            },
+        )),
+    }
+}
+
+priv struct EligibleExistingWork {
+    pub work_id: str,
+    pub current_revision: u32,
+    pub latest_attempt_ref: Option<str>,
+    pub binding_fp: str,
+    pub intent_digest: str,
+}
+
+priv fn prepare_read_call(
+    d: TargetDaemon,
+    move route: bspent.config.target.RouteConfig,
+    params_json: str,
+    lane_policy: AdmitLanePolicy,
+) -> CallPrepOutcome needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    bspent.runtime.os.PosixHost,
+} {
+    let bfp: str = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return "unbound" },
+        }
+        defer { slot = .Some(move st) }
+        st.cached_binding_fp.clone()
+    }
+    let proj = match try bspent.config.route.project_request_for_route(d.config, route, bfp, .None, params_json) {
+        .Ok(p) => p,
+        .Err(e) => return .Immediate(ipc_response_for_route_error(e)),
+    }
+    let echo_err: Option<bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Option.Some(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if check_secret_echo_json_1(st, params_json) is .Some(er) { return Option.Some(er) }
+        if check_secret_echo_json_1(st, proj.path_and_query) is .Some(er) { return Option.Some(er) }
+        Option.None
+    }
+    if echo_err is .Some(r) { return .Immediate(r) }
+
+    if lane_policy is .DeferNew {
+        if d.is_draining() {
+            return .Immediate(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining.", .None))
+        }
+        return .NeedsOutboundLane
+    }
+    let now_unix: i64 = current_wall_unix(d)
+    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+    let pre_read: Result<(u64, u64, Option<u64>, std.bytes.Bytes), bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining.", .None))
+        }
+        if st.storage_fault is .Some(sf) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("storage_fault", sf, .None))
+        }
+        if !st.cached_origin_matches {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("origin_mismatch", "origin mismatch blocks outbound traffic", .None))
+        }
+        if !(st.cached_lifecycle is .Running) {
+            let lc_s: str = bspent.runtime.store.lifecycle_as_str(st.cached_lifecycle)
+            let dir: str = if st.cached_lifecycle is .Unbound {
+                "Target is unbound; run `bspent resume` to verify binding and activate."
+            } else {
+                "Target is paused; operator action required via `bspent health` or `bspent resume`."
+            }
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(lc_s, .OperatorRequired, .None, dir, .None))
+        }
+        if !st.binding_verified_this_boot {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                "binding_unverified",
+                .OperatorRequired,
+                .None,
+                "Authority binding has not been verified this boot; run `bspent resume`.",
+                .None,
+            ))
+        }
+        if check_live_credential_drift(d, mut st) is .Some(drift_resp) {
+            return Result.Err(drift_resp)
+        }
+        if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "outbound dispatch") is .Some(cerr) {
+            return Result.Err(cerr)
+        }
+        st.activity.record_logical(.Read)
+        let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
+            st.server_not_before_unix,
+            now_unix,
+            st.restriction_until_mono_secs,
+            now_mono / 1_000,
+        )
+        if rest_rem > 0 {
+            st.activity.record_deferred(.Read)
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending("traffic_restricted", rest_rem, "Read deferred by traffic policy; retry after ${rest_rem}s.", .None))
+        }
+        let seq: u64 = st.next_req_seq
+        st.next_req_seq += 1
+        let req_epoch: u64 = st.binding_epoch
+        let pre_claim_breaker = st.breaker
+        let probe_owner: Option<u64> = .None
+        if st.breaker.state is .Open | .HalfOpen {
+            if !route.safe_read {
+                st.activity.record_deferred(.Read)
+                return Result.Err(response_for_breaker_deferral(d, st, now_mono, false))
+            }
+            let claim = bspent.core.traffic.claim_probe(st.breaker, now_mono, seq, true)
+            st.breaker = claim.breaker
+            if !claim.won {
+                st.activity.record_deferred(.Read)
+                return Result.Err(bspent.runtime.ipc.IpcResponse.pending("circuit_breaker_probe_busy", 1, "Read deferred by traffic policy; retry after 1s.", .None))
+            }
+            probe_owner = .Some(seq)
+        }
+        let bytes = match try build_outbound_request_head(d, proj.method, proj.path_and_query, [], 0u64, route.safe_read, st.credential) {
+            .Ok(b) => b,
+            .Err(e) => {
+                st.breaker = pre_claim_breaker
+                return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${e}", .None))
+            },
+        }
+        st.active_outbound += 1
+        st.activity.record_wire_attempt(.Read)
+        Result.Ok((seq, req_epoch, probe_owner, bytes))
+    }
+    match pre_read {
+        .Ok((seq, req_epoch, probe_owner, req_head)) => .DispatchRead(PreparedRead {
+            safe_read: route.safe_read,
+            route: move route,
+            seq,
+            req_epoch,
+            probe_owner,
+            req_head,
+        }),
+        .Err(r) => .Immediate(r),
+    }
+}
+
+priv fn prepare_call_create_approval(
+    d: TargetDaemon,
+    peer_uid: u32,
+    route: bspent.config.target.RouteConfig,
+    wk: str,
+    params_json: str,
+    proj: bspent.config.route.ProjectedRequest,
+    eligible_existing: Option<EligibleExistingWork>,
+    ttl_secs: u64,
+    threshold: Option<bspent.config.target.FieldThreshold>,
+    wait_secs: u64,
+) -> CallPrepOutcome needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    let now_unix: i64 = current_wall_unix(d)
+    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+    let free_bytes: u64 = match try bspent.runtime.os.available_bytes(d.canonical.path) {
+        .Ok(b) => b,
+        .Err(_) => 0u64,
+    }
+    let limits = d.config.limits
+    let outcome_res: Result<bspent.runtime.store.ApprovalCreateOutcome, bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending(
+                "shutting_down",
+                2,
+                "Daemon is draining; retry after restart reusing work_key '${wk}'.",
+                .None,
+            ))
+        }
+        if st.storage_fault is .Some(sf) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_fault", sf, .None))
+        }
+        let auth = match try st.store.verify_continuity() {
+            .Ok(a) => a,
+            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.refused("continuity_failed", e.msg, .None)),
+        }
+        if auth.target_origin != d.config.origin.raw {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                "paused",
+                .OperatorRequired,
+                .None,
+                "Configured target.origin does not match pinned authority origin; target paused.",
+                .None,
+            ))
+        }
+        if check_live_credential_drift(d, mut st) is .Some(drift_resp) {
+            return Result.Err(drift_resp)
+        }
+        if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "approval creation") is .Some(cerr) {
+            return Result.Err(cerr)
+        }
+        if active_clock_discontinuity(auth, st) is .Some(disc) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None))
+        }
+        if !(auth.lifecycle is .Running) {
+            let lc_s: str = bspent.runtime.store.lifecycle_as_str(auth.lifecycle)
+            let dir: str = if auth.lifecycle is .Unbound {
+                "Target is unbound; run `bspent resume` to verify binding and activate."
+            } else {
+                "Target is paused; review `bspent health` and run `bspent resume` when ready."
+            }
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(lc_s, .OperatorRequired, .None, dir, .None))
+        }
+        let .Some(live_bfp) = auth.binding_fp else {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                "binding_unverified",
+                .OperatorRequired,
+                .None,
+                "Target binding is not verified for this boot; run `bspent resume` to verify binding.",
+                .None,
+            ))
+        }
+        if !st.binding_verified_this_boot || credential_generation_opt(st.credential) != auth.credential_fp {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                "binding_unverified",
+                .OperatorRequired,
+                .None,
+                "Target binding is not verified for this boot; run `bspent resume` to verify binding.",
+                .None,
+            ))
+        }
+        if check_secret_echo_json_1(st, params_json) is .Some(er) { return Result.Err(er) }
+        if check_secret_echo_1(st, wk) is .Some(er) { return Result.Err(er) }
+
+        if eligible_existing is .Some(ex) {
+            if ex.binding_fp != live_bfp || ex.intent_digest != proj.intent_digest {
+                return Result.Err(bspent.runtime.ipc.IpcResponse.refused(
+                    "work_intent_mismatch",
+                    "current route projection for work_key '${wk}' no longer matches the prior revision's intent",
+                    .None,
+                ))
+            }
+        }
+        let (work_id, rev_u32, prior_att_ref): (str, u32, Option<str>) = match eligible_existing {
+            .Some(ex) => (ex.work_id.clone(), ex.current_revision, ex.latest_attempt_ref.clone()),
+            .None => {
+                let u = match try bspent.runtime.os.random_uuid_v4() {
+                    .Ok(s) => s,
+                    .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("authority_error", "entropy: ${e.msg}", .None)),
+                }
+                ("wrk-${u}", 0u32, .None)
+            },
+        }
+        let idem_key: Option<str> = if route.idempotency_key_header is .Some(_) {
+            .Some(bspent.config.route.derive_idempotency_key(auth.authority_uuid, work_id, rev_u32))
+        } else {
+            .None
+        }
+        let rproj = bspent.config.route.build_request_projection(d.config, route, proj, idem_key)
+        let frozen = bspent.runtime.approval.FrozenRequest {
+            work_id,
+            revision: rev_u32.to_i64(),
+            prior_attempt_ref: prior_att_ref,
+            binding_fp: live_bfp.clone(),
+            credential_fp: auth.credential_fp.clone(),
+            intent_digest: proj.intent_digest.clone(),
+            sum_debit: proj.sum_debit,
+            threshold: threshold.clone(),
+            canonical_params: proj.canonical_params.clone(),
+            projection: rproj,
+        }
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        match try st.store.create_or_reuse_pending_approval(bspent.runtime.store.PendingApprovalRequest {
+            work_key: wk.clone(),
+            route: route.name.clone(),
+            caller_uid: peer_uid,
+            params_digest: proj.params_digest.clone(),
+            policy_digest: d.policy_digest.clone(),
+            binding_fp: live_bfp,
+            credential_fp: auth.credential_fp.clone(),
+            admissions_limit: d.config.admissions_limit(),
+            sum_limit: d.config.sum_limit(),
+            ttl_secs,
+            effective_now,
+            frozen,
+            limits,
+            free_bytes,
+            failed_evidence_attempts: st.failed_evidence_attempts.clone(),
+        }) {
+            .Ok(out) => {
+                if effective_now > st.clock_high_water_unix {
+                    st.clock_high_water_unix = effective_now
+                }
+                Result.Ok(out)
+            },
+            .Err(e) => {
+                if e.ambiguous_commit || e.evidence_persist_failed {
+                    latch_fault_locked(d, mut st, "approval_create_authority_error:${e.msg}")
+                }
+                Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("authority_error", e.msg, .None))
+            },
+        }
+    }
+    let outcome = match outcome_res {
+        .Ok(o) => o,
+        .Err(r) => return .Immediate(r),
+    }
+    match outcome {
+        .Created { approval_ref, expires_at_unix } => {
+            let _ = bspent.runtime.os.write_stderr_event_nonblocking("bspent event=approval_pending approval_ref=${approval_ref} route=${route.name} expires_at_unix=${expires_at_unix}\n")
+            .Immediate(approval_pending_response(ApprovalPendingReply {
+                directive: "Operator approval required (${approval_ref}).",
+                approval_ref,
+                work_key: wk.clone(),
+                route_name: route.name.clone(),
+                expires_at_unix,
+            }))
+        },
+        .Reused { approval_ref, expires_at_unix } => .Immediate(approval_pending_response(ApprovalPendingReply {
+            directive: "Request is awaiting operator approval (${approval_ref}).",
+            approval_ref,
+            work_key: wk.clone(),
+            route_name: route.name.clone(),
+            expires_at_unix,
+        })),
+        .Unauthorized => .Immediate(bspent.runtime.ipc.IpcResponse.refused("unauthorized", "work_key belongs to a different caller", .None)),
+        .WorkBindingConflict(msg) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_binding_conflict", msg, .None)),
+        .WorkIntentMismatch(msg) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_intent_mismatch", msg, .None)),
+        .ActiveDenied { approval_ref, expires_at_unix } => .Immediate(approval_denied_response(approval_ref, wk, expires_at_unix)),
+        .ReplayedWork { disposition, attempt_ref, revision, receipt_json, acceptance_id } => .Immediate(replayed_work_response(
+            wk,
+            disposition,
+            attempt_ref,
+            revision,
+            receipt_json,
+            acceptance_id,
+        )),
+        .BlockedWork { disposition, attempt_ref, revision } => {
+            if disposition is .InFlight {
+                if attempt_ref is .Some(aref) {
+                    return .InFlight { work_key: wk.clone(), attempt_ref: aref.clone(), wait_secs }
+                }
+            }
+            .Immediate(response_for_blocked_disposition(
+                wk,
+                disposition.as_str(),
+                disposition,
+                attempt_ref,
+                revision,
+                "Operation disposition is ${disposition.as_str()}",
+            ))
+        },
+        .AllowanceExceeded { status, detail } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            status,
+            detail,
+            .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)}}"),
+        )),
+        .TargetGated { status, detail, retry_after_secs } => .Immediate(response_for_target_gated(
+            status,
+            detail,
+            retry_after_secs,
+            .Some(wk.clone()),
+            d.config.has_safe_probe_route(),
+        )),
+        .ClockDiscontinuity(disc) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None)),
+        .CapacityExceeded => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "approval_capacity_exceeded",
+            "pending or retained approval capacity exceeded; operator review required",
+            .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)}}"),
+        )),
+        .RequestTooLarge => .Immediate(bspent.runtime.ipc.IpcResponse.local_error(
+            "approval_request_too_large",
+            "frozen approval payload exceeds maximum ${bspent.runtime.approval.MAX_APPROVAL_ROW_BYTES} bytes",
+        )),
+    }
+}
+
+priv fn prepare_call_ordinary_mutation(
     d: TargetDaemon,
     peer_uid: u32,
     move route: bspent.config.target.RouteConfig,
-    work_key: Option<str>,
-    params_json: str,
+    wk: str,
     move proj: bspent.config.route.ProjectedRequest,
+    eligible_existing: Option<EligibleExistingWork>,
     wait_secs: u64,
     lane_policy: AdmitLanePolicy,
 ) -> CallPrepOutcome needs {
@@ -2791,127 +3935,6 @@ priv fn prepare_call_projected(
     std.sys.Random,
     bspent.runtime.os.PosixHost,
 } {
-    let echo_err: Option<bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
-        let st = match move slot {
-            .Some(s) => move s,
-            .None => { slot = .None; return Option.Some(closed_ipc_resp()) },
-        }
-        defer { slot = .Some(move st) }
-        if check_secret_echo_json_1(st, params_json) is .Some(er) { return Option.Some(er) }
-        if check_secret_echo_json_1(st, proj.canonical_body) is .Some(er) { return Option.Some(er) }
-        if check_secret_echo_json_1(st, proj.path_and_query) is .Some(er) { return Option.Some(er) }
-        if work_key is .Some(wk) {
-            if check_secret_echo_json_1(st, wk) is .Some(er) { return Option.Some(er) }
-        }
-        Option.None
-    }
-    if echo_err is .Some(r) { return .Immediate(r) }
-
-    if route.kind is .Read {
-        if lane_policy is .DeferNew {
-            if d.is_draining() {
-                return .Immediate(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining.", .None))
-            }
-            return .NeedsOutboundLane
-        }
-        let now_unix: i64 = current_wall_unix(d)
-        let now_mono: u64 = bspent.runtime.os.now_mono_ms()
-        let pre_read: Result<(u64, u64, Option<u64>, std.bytes.Bytes), bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
-            let st = match move slot {
-                .Some(s) => move s,
-                .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
-            }
-            defer { slot = .Some(move st) }
-            if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
-                return Result.Err(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining.", .None))
-            }
-            if st.storage_fault is .Some(sf) {
-                return Result.Err(bspent.runtime.ipc.IpcResponse.refused("storage_fault", sf, .None))
-            }
-            if !st.cached_origin_matches {
-                return Result.Err(bspent.runtime.ipc.IpcResponse.refused("origin_mismatch", "origin mismatch blocks outbound traffic", .None))
-            }
-            if !(st.cached_lifecycle is .Running) {
-                let lc_s: str = bspent.runtime.store.lifecycle_as_str(st.cached_lifecycle)
-                let dir: str = if st.cached_lifecycle is .Unbound {
-                    "Target is unbound; run `bspent resume` to verify binding and activate."
-                } else {
-                    "Target is paused; operator action required via `bspent health` or `bspent resume`."
-                }
-                return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(lc_s, .OperatorRequired, .None, dir, .None))
-            }
-            if !st.binding_verified_this_boot {
-                return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
-                    "binding_unverified",
-                    .OperatorRequired,
-                    .None,
-                    "Authority binding has not been verified this boot; run `bspent resume`.",
-                    .None,
-                ))
-            }
-            if check_live_credential_drift(d, mut st) is .Some(drift_resp) {
-                return Result.Err(drift_resp)
-            }
-            if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "outbound dispatch") is .Some(cerr) {
-                return Result.Err(cerr)
-            }
-            st.activity.record_logical(.Read)
-            let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
-                st.server_not_before_unix,
-                now_unix,
-                st.restriction_until_mono_secs,
-                now_mono / 1_000,
-            )
-            if rest_rem > 0 {
-                st.activity.record_deferred(.Read)
-                return Result.Err(bspent.runtime.ipc.IpcResponse.pending("traffic_restricted", rest_rem, "Read deferred by traffic policy; retry after ${rest_rem}s.", .None))
-            }
-            let seq: u64 = st.next_req_seq
-            st.next_req_seq += 1
-            let req_epoch: u64 = st.binding_epoch
-            let pre_claim_breaker = st.breaker
-            let probe_owner: Option<u64> = .None
-            if st.breaker.state is .Open | .HalfOpen {
-                if !route.safe_read {
-                    st.activity.record_deferred(.Read)
-                    return Result.Err(response_for_breaker_deferral(d, st, now_mono, false))
-                }
-                let claim = bspent.core.traffic.claim_probe(st.breaker, now_mono, seq, true)
-                st.breaker = claim.breaker
-                if !claim.won {
-                    st.activity.record_deferred(.Read)
-                    return Result.Err(bspent.runtime.ipc.IpcResponse.pending("circuit_breaker_probe_busy", 1, "Read deferred by traffic policy; retry after 1s.", .None))
-                }
-                probe_owner = .Some(seq)
-            }
-            let bytes = match try build_outbound_request_head(d, proj.method, proj.path_and_query, [], 0u64, route.safe_read, st.credential) {
-                .Ok(b) => b,
-                .Err(e) => {
-                    st.breaker = pre_claim_breaker
-                    return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${e}", .None))
-                },
-            }
-            st.active_outbound += 1
-            st.activity.record_wire_attempt(.Read)
-            Result.Ok((seq, req_epoch, probe_owner, bytes))
-        }
-        return match pre_read {
-            .Ok((seq, req_epoch, probe_owner, req_head)) => .DispatchRead(PreparedRead {
-                safe_read: route.safe_read,
-                route: move route,
-                seq,
-                req_epoch,
-                probe_owner,
-                req_head,
-            }),
-            .Err(r) => .Immediate(r),
-        }
-    }
-
-    let .Some(wk_ref) = work_key else {
-        return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "mutation route requires --work-key", .None))
-    }
-    let wk: str = wk_ref.clone()
     let free_ok: bool = if lane_policy is .AllowAdmit {
         match try bspent.runtime.os.available_bytes(d.canonical.path) {
             .Ok(b) => b >= d.config.limits.min_free_disk_bytes,
@@ -2972,6 +3995,19 @@ priv fn prepare_call_projected(
             st.activity.record_deferred(.Mutation)
             return Result.Err(cerr)
         }
+        if active_clock_discontinuity(auth, st) is .Some(disc) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None))
+        }
+        let binding_fp: str = auth.binding_fp ?? "unbound"
+        if eligible_existing is .Some(ex) {
+            if ex.binding_fp != binding_fp || ex.intent_digest != proj.intent_digest {
+                return Result.Err(bspent.runtime.ipc.IpcResponse.refused(
+                    "work_intent_mismatch",
+                    "current route projection for work_key '${wk}' no longer matches the prior revision's intent",
+                    .None,
+                ))
+            }
+        }
         if st.reconciling_works.len() > 0 {
             if (try st.store.find_work_by_key(wk)) is .Ok(.Some((ew, _))) {
                 if vec_contains_str(st.reconciling_works.view_of(), ew.work_id) {
@@ -3002,12 +4038,16 @@ priv fn prepare_call_projected(
             .None
         }
 
-        let binding_fp: str = auth.binding_fp ?? "unbound"
         let admit_req = bspent.runtime.store.AdmitRequest {
             work_key: wk.clone(),
-            route_name: route.name.clone(),
+            route: route.name.clone(),
             binding_fp,
             intent_digest: proj.intent_digest.clone(),
+            params_digest: proj.params_digest.clone(),
+            policy_digest: d.policy_digest.clone(),
+            sum_debit: proj.sum_debit,
+            admissions_limit: d.config.admissions_limit(),
+            sum_limit: d.config.sum_limit(),
             caller_uid: peer_uid,
             is_admin,
             route_snapshot_json: bspent.config.route.encode_historical_route_contract(route),
@@ -3025,9 +4065,6 @@ priv fn prepare_call_projected(
             failed_evidence_attempts: st.failed_evidence_attempts.clone(),
         }
 
-        // If new outbound dispatch would be gated (disk reserve, rate restriction, open breaker,
-        // or busy outbound lane), probe existing work FIRST so local replays (exit 0), conflicts
-        // (exit 3), and uncertain/disputed outcomes (exit 4) still return immediately without wire I/O.
         if (outbound_gate_resp is .Some(_)) || (lane_policy is .DeferNew) {
             let probe = match try st.store.probe_existing_admit(admit_req) {
                 .Ok(p) => p,
@@ -3052,9 +4089,17 @@ priv fn prepare_call_projected(
                     st.activity.record_logical(.Mutation)
                     Result.Ok(bspent.runtime.store.Admission.InFlight { work_id, attempt_ref, revision })
                 },
+                .Unauthorized => {
+                    st.activity.record_logical(.Mutation)
+                    Result.Ok(bspent.runtime.store.Admission.Unauthorized)
+                },
                 .Conflict { reason } => {
                     st.activity.record_logical(.Mutation)
                     Result.Ok(bspent.runtime.store.Admission.Conflict { reason })
+                },
+                .WorkIntentMismatch { reason } => {
+                    st.activity.record_logical(.Mutation)
+                    Result.Ok(bspent.runtime.store.Admission.WorkIntentMismatch { reason })
                 },
                 .Blocked { status, disposition, reason } => {
                     st.activity.record_logical(.Mutation)
@@ -3063,13 +4108,13 @@ priv fn prepare_call_projected(
             }
         }
 
-        // Recheck atomic drain right before durable admission (after continuity & drift I/O).
         if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
             return Result.Err(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None))
         }
 
         st.activity.record_logical(.Mutation)
-        let admit_res = try st.store.admit_for_wire_verified(auth.authority_uuid, auth.dispatch_seq, admit_req, now_unix)
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        let admit_res = try st.store.admit_for_wire_verified(auth.authority_uuid, auth.admission_seq, admit_req, effective_now)
         match move admit_res {
             .Err(e) => {
                 if e.ambiguous_commit || e.evidence_persist_failed {
@@ -3100,91 +4145,23 @@ priv fn prepare_call_projected(
 
     match move admission {
         .AlreadySettled { attempt_ref, revision, disposition, receipt_json, acceptance_id, .. } => {
-            let rec_s: str = match receipt_json { .Some(r) => r, .None => "null" }
-            let pub_aid: Option<str> = public_acceptance_id(acceptance_id)
-            .Immediate(bspent.runtime.ipc.IpcResponse.replayed_ok(
-                disposition.as_str(),
-                "{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"revision\":${revision},\"disposition\":${bspent.runtime.ipc.json_str(disposition.as_str())},\"receipt\":${rec_s},\"acceptance_id\":${bspent.runtime.ipc.json_opt_str(pub_aid)}}",
-            ))
+            .Immediate(replayed_work_response(wk, disposition, attempt_ref, revision, receipt_json, acceptance_id))
         },
-        .InFlight { attempt_ref, .. } => .InFlight { work_key: wk, attempt_ref, wait_secs },
-        .Conflict { reason } => {
-            .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_binding_conflict", reason, .None))
-        },
-        .Blocked { status, disposition, reason } => {
-            if status == "max_work_keys_reached" || status == "max_unresolved_attempts_reached" {
-                .Immediate(bspent.runtime.ipc.IpcResponse.deferred(status, .OperatorRequired, .None, reason, .None))
-            } else if disposition is .Unknown | .Disputed {
-                .Immediate(bspent.runtime.ipc.IpcResponse.uncertain(status, reason, .None))
-            } else {
-                .Immediate(bspent.runtime.ipc.IpcResponse.refused(status, reason, .None))
-            }
-        },
-        .Admitted(ad) => {
-            let attempt_ref: str = ad.attempt_ref.clone()
-            let extra_hdrs: Vec<(str, str)> = []
-            if proj.content_type is .Some(ct) {
-                extra_hdrs.push(("Content-Type", ct.clone()))
-            }
-            match (route.idempotency_key_header, ad.idempotency_key) {
-                (.Some(hname), .Some(iv)) => extra_hdrs.push((hname.clone(), iv.clone())),
-                _ => (),
-            }
-            if route.lookup is .Some(lk) {
-                extra_hdrs.push((lk.correlation_header.clone(), attempt_ref))
-            }
-
-            let encoded_res: Result<(std.bytes.Bytes, u64), bspent.core.http1.Http1Error> = Shared.with_mutex(d.state) { mut slot =>
-                let st = match move slot {
-                    .Some(s) => move s,
-                    .None => { slot = .None; return Result.Err(bspent.core.http1.Http1Error.InvalidHeader("daemon storage closed")) },
-                }
-                defer { slot = .Some(move st) }
-                match try build_outbound_request_head(d, proj.method, proj.path_and_query, extra_hdrs.view_of(), proj.body_bytes.len(), false, st.credential) {
-                    .Ok(b) => {
-                        st.active_outbound += 1
-                        st.activity.record_wire_attempt(.Mutation)
-                        let pace_ms: u64 = if d.config.limits.min_spacing_ms > 0 {
-                            let now_m: u64 = bspent.runtime.os.now_mono_ms()
-                            let target_m: u64 = st.last_send_mono_ms + d.config.limits.min_spacing_ms
-                            if now_m < target_m {
-                                st.last_send_mono_ms = target_m
-                                target_m - now_m
-                            } else {
-                                st.last_send_mono_ms = now_m
-                                0u64
-                            }
-                        } else {
-                            0u64
-                        }
-                        Result.Ok((b, pace_ms))
-                    },
-                    .Err(e) => Result.Err(e),
-                }
-            }
-            match encoded_res {
-                .Ok((req_head, pace_wait_ms)) => .DispatchMutation(PreparedMutation {
-                    ad: move ad,
-                    route: move route,
-                    work_key: wk,
-                    req_seq,
-                    req_epoch,
-                    pace_wait_ms,
-                    req_head,
-                    req_body: move proj.body_bytes,
-                }),
-                .Err(e) => .Immediate(abort_admitted_before_wire(
-                    d,
-                    move ad,
-                    PreWireAbortInfo {
-                        work_key: wk,
-                        source_lbl: "request_encode_failed",
-                        reason: "${e}",
-                        status_on_ok: "invalid_request",
-                        dec_outbound: false,
-                    },
-                )),
-            }
+        .InFlight { attempt_ref, .. } => .InFlight { work_key: wk.clone(), attempt_ref, wait_secs },
+        .Unauthorized => .Immediate(bspent.runtime.ipc.IpcResponse.refused("unauthorized", "work_key is bound to a different caller", .None)),
+        .Conflict { reason } => .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_binding_conflict", reason, .None)),
+        .WorkIntentMismatch { reason } => .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_intent_mismatch", reason, .None)),
+        .ApprovalDenied { approval_ref, expires_at_unix } => .Immediate(approval_denied_response(approval_ref, wk, expires_at_unix)),
+        .ClockDiscontinuity { reason } => .Immediate(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", reason, .None)),
+        .Blocked { status, disposition, reason } => .Immediate(response_for_blocked_disposition(wk, status, disposition, .None, .None, reason)),
+        .AllowanceExceeded { status, reason } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            status,
+            reason,
+            .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)}}"),
+        )),
+        .Admitted(ad) => match encode_admitted_mutation_job(d, move ad, move route, wk, move proj, req_seq, req_epoch) {
+            .Ok(pm) => .DispatchMutation(move pm),
+            .Err(resp) => .Immediate(resp),
         },
     }
 }
@@ -3206,10 +4183,15 @@ priv fn wait_pace_or_drain(d: TargetDaemon, pace_wait_ms: u64) -> bool needs { s
     d.is_draining()
 }
 
-/// Lock-free common pre-wire drain & non-positive wall-clock gate covering both zero-spacing and
-/// positive-spacing mutations. Called on BOTH sync `execute_prepared_call` and
-/// async reactor outbound workers BEFORE minting `WriteTicket`.
-priv fn check_pre_wire_mutation_abort(d: TargetDaemon, pace_wait_ms: u64) -> Option<PreWireAbortReason> needs { std.sys.Clock } {
+/// Final pre-wire authorization & drain gate covering zero-spacing and positive-spacing mutations
+/// (ordinary, approved, and replacement). Runs AFTER pacing and IMMEDIATELY BEFORE consuming
+/// `AuthorizedDispatch -> WriteTicket` on BOTH sync `execute_prepared_call` and async outbound lanes.
+priv fn check_pre_wire_mutation_abort(
+    d: TargetDaemon,
+    pace_wait_ms: u64,
+    expected_epoch: u64,
+    expected_cred_gen: str,
+) -> Option<PreWireAbortReason> needs { std.sys.Clock, std.sys.Fs, bspent.runtime.os.PosixHost } {
     if wait_pace_or_drain(d, pace_wait_ms) {
         return .Some(.Drain)
     }
@@ -3217,12 +4199,131 @@ priv fn check_pre_wire_mutation_abort(d: TargetDaemon, pace_wait_ms: u64) -> Opt
     if now_u <= 0i64 {
         return .Some(.ClockInvalid(now_u))
     }
+    // Re-check on-disk credential generation after pacing if a credential source is configured.
+    if !(d.config.auth.source is .None) {
+        let disk_gen_ok: bool = match try bspent.runtime.os.open_dir_nofollow(d.canonical.path) {
+            .Ok(rdir) => {
+                defer bspent.runtime.os.close_dir_quiet(move rdir)
+                match try bspent.runtime.binding.load_credential(rdir, d.config, d.systemd_cred_dir) {
+                    .Ok(c_opt) => {
+                        let g: str = credential_generation_opt(c_opt)
+                        match move c_opt { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
+                        g == expected_cred_gen
+                    },
+                    .Err(_) => false,
+                }
+            },
+            .Err(_) => false,
+        }
+        if !disk_gen_ok {
+            return .Some(.AuthorizationRevoked {
+                status: "paused",
+                reason: "on-disk credential changed or became unreadable before wire dispatch",
+            })
+        }
+    }
+    let now_m: u64 = bspent.runtime.os.now_mono_ms()
+    let gate_err: Option<PreWireAbortReason> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return .Some(.Drain) },
+        }
+        defer { slot = .Some(move st) }
+        if st.draining || d.is_draining() {
+            return .Some(.Drain)
+        }
+        if st.storage_fault is .Some(sf) {
+            return .Some(.AuthorizationRevoked { status: "storage_fault", reason: sf.clone() })
+        }
+        if !(st.cached_lifecycle is .Running) {
+            return .Some(.AuthorizationRevoked {
+                status: bspent.runtime.store.lifecycle_as_str(st.cached_lifecycle),
+                reason: "target is no longer running before wire dispatch",
+            })
+        }
+        if !st.cached_origin_matches {
+            return .Some(.AuthorizationRevoked {
+                status: "paused",
+                reason: "target origin mismatch detected before wire dispatch",
+            })
+        }
+        if st.binding_epoch != expected_epoch || !st.binding_verified_this_boot {
+            return .Some(.AuthorizationRevoked {
+                status: "binding_unverified",
+                reason: "authority binding epoch changed before wire dispatch",
+            })
+        }
+        if credential_generation_opt(st.credential) != expected_cred_gen {
+            return .Some(.AuthorizationRevoked {
+                status: "paused",
+                reason: "credential generation changed before wire dispatch",
+            })
+        }
+        if st.clock_discontinuity is .Some(cd) {
+            return .Some(.AuthorizationRevoked { status: "clock_discontinuity", reason: cd.clone() })
+        }
+        let prev_ref: i64 = clock_discontinuity_ref_unix(st)
+        if runtime_backward_clock_discontinuity(prev_ref, now_u) is .Some(cd) {
+            return .Some(.AuthorizationRevoked { status: "clock_discontinuity", reason: cd })
+        }
+        let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
+            st.server_not_before_unix,
+            now_u,
+            st.restriction_until_mono_secs,
+            now_m / 1_000,
+        )
+        if rest_rem > 0u64 {
+            return .Some(.AuthorizationRevoked {
+                status: "traffic_restricted",
+                reason: "traffic restriction became active before wire dispatch (${rest_rem}s)",
+            })
+        }
+        .None
+    }
+    if gate_err is .Some(_) {
+        return gate_err
+    }
     if d.is_draining() {
         return .Some(.Drain)
     }
     .None
 }
 
+priv fn ipc_response_for_route_error(e: bspent.config.route.RouteError) -> bspent.runtime.ipc.IpcResponse {
+    match e {
+        .BodyBoundViolation(msg) => bspent.runtime.ipc.IpcResponse.local_error("body_bound_violation", msg),
+        .WorkKeyInvalidValue(msg) => bspent.runtime.ipc.IpcResponse.local_error("work_key_invalid_value", msg),
+        .WorkKeyMismatch { route } => bspent.runtime.ipc.IpcResponse.local_error_with_data(
+            "work_key_mismatch",
+            "work_key does not match work_key_template for route '${route}'",
+            .Some("{\"route\":${bspent.runtime.ipc.json_str(route)}}"),
+        ),
+        other => bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${other}", .None),
+    }
+}
+
+priv fn enforce_agent_mutation_caller_allowed(
+    d: TargetDaemon,
+    peer_uid: u32,
+) -> Option<bspent.runtime.ipc.IpcResponse> {
+    if d.config.has_approval_routes()
+        && !bspent.core.policy.agent_mutation_allowed_on_approval_authority_core(
+            true,
+            d.controller_uid,
+            d.config.operator_uid,
+            peer_uid,
+        )
+    {
+        return .Some(bspent.runtime.ipc.IpcResponse.refused(
+            "unauthorized",
+            "controller and operator UIDs cannot submit agent mutations on an approval-bearing authority",
+            .None,
+        ))
+    }
+    .None
+}
+
+/// Phase 0 -> Phase A -> Phase B -> Phase C -> Phase D1/D2 call preparation.
 priv fn prepare_call(
     d: TargetDaemon,
     peer_uid: u32,
@@ -3238,14 +4339,570 @@ priv fn prepare_call(
     std.sys.Random,
     bspent.runtime.os.PosixHost,
 } {
+    if wait_secs > bspent.runtime.ipc.MAX_WAIT_SECS {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "invalid_request",
+            "wait_secs ${wait_secs} exceeds maximum ${bspent.runtime.ipc.MAX_WAIT_SECS}",
+            .None,
+        ))
+    }
+
+    let .Some(wk_ref) = work_key else {
+        let .Some(route) = d.config.find_route(route_name) else {
+            return .Immediate(bspent.runtime.ipc.IpcResponse.refused("unknown_route", "unknown route '${route_name}'", .None))
+        }
+        if route.kind is .Mutation {
+            if enforce_agent_mutation_caller_allowed(d, peer_uid) is .Some(r) {
+                return .Immediate(r)
+            }
+            return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "mutation routes require --work-key", .None))
+        }
+        return prepare_read_call(d, move route, params_json, lane_policy)
+    }
+    let wk: str = wk_ref.clone()
+
+    // Phase 0: reject controller/operator UID submitting agent mutations on approval-bearing authority.
+    if enforce_agent_mutation_caller_allowed(d, peer_uid) is .Some(r) {
+        return .Immediate(r)
+    }
+    if wk.trim().len() == 0u64 || wk.len() > bspent.config.route.MAX_WORK_KEY_LEN {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "invalid_request",
+            "work_key must be 1..=256 non-blank UTF-8 bytes",
+            .None,
+        ))
+    }
+
+    let params_digest: str = match try bspent.config.route.canonicalize_params_and_digest(params_json) {
+        .Ok((_, _, pd)) => pd,
+        .Err(e) => {
+            let echo_err: Option<bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+                let st = match move slot {
+                    .Some(s) => move s,
+                    .None => { slot = .None; return Option.None },
+                }
+                defer { slot = .Some(move st) }
+                if check_secret_echo_1(st, wk) is .Some(er) { return Option.Some(er) }
+                check_secret_echo_json_1(st, params_json)
+            }
+            if echo_err is .Some(er) { return .Immediate(er) }
+            return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${e}", .None))
+        },
+    }
+
+    // Phase A (existing works) + Phase B (existing approvals) BEFORE current route policy bounds!
+    let is_admin: bool = d.peer_is_authorized_admin(peer_uid)
+    let limits = d.config.limits
+    let ab_res: Result<(bspent.runtime.store.PhaseAWork, Option<bspent.runtime.store.PhaseBApproval>, str), bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if st.storage_fault is .Some(sf) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_fault", sf, .None))
+        }
+        if check_secret_echo_1(st, wk) is .Some(er) { return Result.Err(er) }
+        if check_secret_echo_json_1(st, params_json) is .Some(er) { return Result.Err(er) }
+        let pa = match try st.store.probe_work_phase_a(bspent.runtime.store.PhaseALookup {
+            work_key: wk.clone(),
+            caller_uid: peer_uid,
+            is_admin,
+            route: route_name.clone(),
+            params_digest: params_digest.clone(),
+            limits,
+            failed_evidence_attempts: st.failed_evidence_attempts.clone(),
+        }) {
+            .Ok(v) => v,
+            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
+        }
+        let pb: Option<bspent.runtime.store.PhaseBApproval> = if pa is .Unseen | .Eligible { .. } {
+            let auth = match try st.store.load_authority() {
+                .Ok(a) => a,
+                .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
+            }
+            let now_unix: i64 = current_wall_unix(d)
+            let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+            let eff_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+            match try st.store.lookup_approval_phase_b(bspent.runtime.store.PhaseBApprovalLookup {
+                work_key: wk.clone(),
+                caller_uid: peer_uid,
+                route: route_name.clone(),
+                params_digest: params_digest.clone(),
+                effective_now: eff_now,
+            }) {
+                .Ok(v) => .Some(v),
+                .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
+            }
+        } else {
+            .None
+        }
+        Result.Ok((pa, pb, st.cached_binding_fp.clone()))
+    }
+    let (phase_a, phase_b_opt, cached_bfp) = match ab_res {
+        .Ok(t) => t,
+        .Err(r) => return .Immediate(r),
+    }
+
+    let eligible_existing: Option<EligibleExistingWork> = match phase_a {
+        .Unseen => .None,
+        .Unauthorized => return .Immediate(bspent.runtime.ipc.IpcResponse.refused("unauthorized", "work_key belongs to a different caller", .None)),
+        .Conflict(msg) => return .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_binding_conflict", msg, .None)),
+        .Settled { disposition, attempt_ref, revision, receipt_json, acceptance_id } => {
+            return .Immediate(replayed_work_response(wk, disposition, attempt_ref, revision, receipt_json, acceptance_id))
+        },
+        .InFlight { attempt_ref, .. } => return .InFlight { work_key: wk, attempt_ref, wait_secs },
+        .Blocked { status, disposition, attempt_ref, revision, reason } => {
+            return .Immediate(response_for_blocked_disposition(wk, status, disposition, attempt_ref, .Some(revision), reason))
+        },
+        .Eligible { work_id, current_revision, latest_attempt_ref, binding_fp, intent_digest } => .Some(EligibleExistingWork {
+            work_id,
+            current_revision,
+            latest_attempt_ref,
+            binding_fp,
+            intent_digest,
+        }),
+    }
+
+    if phase_b_opt is .Some(phase_b) {
+        match phase_b {
+            .None | .Replaceable => (),
+            .Unauthorized => return .Immediate(bspent.runtime.ipc.IpcResponse.refused("unauthorized", "work_key belongs to a different caller", .None)),
+            .WorkBindingConflict(msg) => return .Immediate(bspent.runtime.ipc.IpcResponse.refused("work_binding_conflict", msg, .None)),
+            .ExistingPending { approval_ref, expires_at_unix } => {
+                return .Immediate(approval_pending_response(ApprovalPendingReply {
+                    directive: "Request is awaiting operator approval (${approval_ref}).",
+                    approval_ref,
+                    work_key: wk.clone(),
+                    route_name: route_name.clone(),
+                    expires_at_unix,
+                }))
+            },
+            .ActiveDenied { approval_ref, expires_at_unix } => {
+                return .Immediate(approval_denied_response(approval_ref, wk, expires_at_unix))
+            },
+        }
+    }
+
+    // Phase C: current route lookup & C1-C4 projection
     let .Some(route) = d.config.find_route(route_name) else {
         return .Immediate(bspent.runtime.ipc.IpcResponse.refused("unknown_route", "unknown route '${route_name}'", .None))
     }
-    let proj = match try bspent.config.route.project_request_for_route(d.config.origin.raw, route, work_key, 0u32, params_json, false) {
-        .Ok(p) => p,
-        .Err(e) => return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${e}", .None)),
+    if route.kind is .Read {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "read routes do not accept work_key", .None))
     }
-    prepare_call_projected(d, peer_uid, move route, work_key, params_json, move proj, wait_secs, lane_policy)
+    let proj = match try bspent.config.route.project_request_for_route(d.config, route, cached_bfp, .Some(wk.clone()), params_json) {
+        .Ok(p) => p,
+        .Err(e) => return .Immediate(ipc_response_for_route_error(e)),
+    }
+
+    let proj_echo_err: Option<bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Option.Some(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if check_secret_echo_json_1(st, proj.canonical_body) is .Some(er) { return Option.Some(er) }
+        if proj.wire_body_text is .Some(wb) {
+            if check_secret_echo_1(st, wb) is .Some(er) { return Option.Some(er) }
+        }
+        if check_secret_echo_json_1(st, proj.path_and_query) is .Some(er) { return Option.Some(er) }
+        Option.None
+    }
+    if proj_echo_err is .Some(er) { return .Immediate(er) }
+
+    // Phase D1: approval required -> create/reuse pending approval (zero outbound HTTP!)
+    if proj.approval_trigger is .Some((ttl_secs, threshold)) {
+        return prepare_call_create_approval(
+            d,
+            peer_uid,
+            route,
+            wk,
+            params_json,
+            proj,
+            eligible_existing,
+            ttl_secs,
+            threshold,
+            wait_secs,
+        )
+    }
+
+    // Phase D2: ordinary mutation admission
+    prepare_call_ordinary_mutation(d, peer_uid, move route, wk, move proj, eligible_existing, wait_secs, lane_policy)
+}
+
+priv enum ApprovePrepOutcome {
+    Immediate(bspent.runtime.ipc.IpcResponse),
+    NeedsOutboundLane,
+    DispatchApproved {
+        reply_in_flight: bspent.runtime.ipc.IpcResponse,
+        prep: PreparedMutation,
+    },
+}
+
+priv fn prepare_approve(
+    d: TargetDaemon,
+    peer_uid: u32,
+    approval_ref: str,
+    confirm: bool,
+    lane_policy: AdmitLanePolicy,
+) -> ApprovePrepOutcome needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    if !confirm {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.local_error("invalid_arguments", "approve requires --confirm"))
+    }
+    if approval_ref.trim().len() == 0u64 || approval_ref.len() > 128u64 {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused("approval_not_found", "unknown approval_ref '${approval_ref}'", .None))
+    }
+    let cred_file_opt: Option<str> = match d.config.auth.source { .File(f) => .Some(f.clone()), _ => .None }
+    let custody = bspent.runtime.custody.inspect_custody_mode(d.canonical.path, d.config.operator_uid, cred_file_opt)
+    let two_uid: bool = (d.custody is .TwoUid { .. }) && (custody.mode is .TwoUid { .. })
+    let op_matches: bool = match d.config.operator_uid {
+        .Some(op) => op != 0u32 && op == peer_uid,
+        .None => false,
+    }
+    if !two_uid || !custody.credential_custody || !op_matches {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "unauthorized",
+            "approve requires configured non-zero target.operator_uid under two-UID custody",
+            .None,
+        ))
+    }
+    if lane_policy is .DeferNew {
+        if d.is_draining() {
+            return .Immediate(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is shutting down; approval not consumed.", .None))
+        }
+        return .NeedsOutboundLane
+    }
+
+    let free_bytes: u64 = match try bspent.runtime.os.available_bytes(d.canonical.path) {
+        .Ok(b) => b,
+        .Err(_) => 0u64,
+    }
+    let now_unix: i64 = current_wall_unix(d)
+    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+    let req_seq: u64 = 0u64
+    let req_epoch: u64 = 0u64
+
+    let step_res: Result<bspent.runtime.store.ApprovalConsumeOutcome, bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is shutting down; approval not consumed.", .None))
+        }
+        if st.storage_fault is .Some(sf) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_fault", sf, .None))
+        }
+        let auth = match try st.store.verify_continuity() {
+            .Ok(a) => a,
+            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.refused("continuity_failed", e.msg, .None)),
+        }
+        if auth.target_origin != d.config.origin.raw {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                "paused",
+                .OperatorRequired,
+                .None,
+                "Configured target.origin does not match pinned authority origin; target paused.",
+                .None,
+            ))
+        }
+        if check_live_credential_drift(d, mut st) is .Some(drift_resp) {
+            return Result.Err(drift_resp)
+        }
+        if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "approval dispatch") is .Some(cerr) {
+            return Result.Err(cerr)
+        }
+        if active_clock_discontinuity(auth, st) is .Some(disc) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None))
+        }
+        if !(auth.lifecycle is .Running) {
+            let lc_s: str = bspent.runtime.store.lifecycle_as_str(auth.lifecycle)
+            let dir: str = if auth.lifecycle is .Unbound {
+                "Target is unbound; run `bspent resume` to verify binding and activate."
+            } else {
+                "Target is paused; review `bspent health` and run `bspent resume` when ready."
+            }
+            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(lc_s, .OperatorRequired, .None, dir, .None))
+        }
+        let live_cred_gen: str = credential_generation_opt(st.credential)
+        let .Some(live_bfp) = auth.binding_fp else {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending(
+                "binding_unverified",
+                1,
+                "Binding or credential state changed before approval admission; retry.",
+                .None,
+            ))
+        }
+        if !st.binding_verified_this_boot || live_cred_gen != auth.credential_fp {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.pending(
+                "binding_unverified",
+                1,
+                "Binding or credential state changed before approval admission; retry.",
+                .None,
+            ))
+        }
+        st.activity.record_logical(.Mutation)
+        let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
+            st.server_not_before_unix,
+            now_unix,
+            st.restriction_until_mono_secs,
+            now_mono / 1_000,
+        )
+        let traffic_def: Option<(str, u64)> = if rest_rem > 0u64 {
+            .Some(("traffic_restricted", rest_rem))
+        } else if st.breaker.state is .Open {
+            let rem: u64 = if st.breaker.until_ms > now_mono { ((st.breaker.until_ms - now_mono) + 999u64) / 1_000u64 } else { 1u64 }
+            .Some(("circuit_breaker_open", if rem == 0u64 { 1u64 } else { rem }))
+        } else if st.breaker.state is .HalfOpen {
+            .Some(("circuit_breaker_half_open_probe_in_flight", 1u64))
+        } else {
+            .None
+        }
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        let active_at_limit: bool = st.active_senders.len() >= d.config.limits.max_connections
+        match try st.store.admit_approved_mutation(bspent.runtime.store.ApprovedAdmissionRequest {
+            approval_ref: approval_ref.clone(),
+            operator_uid: peer_uid,
+            effective_now,
+            loaded_policy_digest: d.policy_digest.clone(),
+            live_binding_fp: live_bfp,
+            live_credential_fp: live_cred_gen,
+            cfg: d.config.clone(),
+            free_bytes,
+            traffic_deferral: traffic_def,
+            active_senders_at_limit: active_at_limit,
+            reconciling_works: st.reconciling_works.clone(),
+            failed_evidence_attempts: st.failed_evidence_attempts.clone(),
+        }) {
+            .Err(e) => {
+                if e.ambiguous_commit || e.evidence_persist_failed {
+                    latch_fault_locked(d, mut st, "approval_consume_authority_error:${e.msg}")
+                }
+                Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("authority_error", e.msg, .None))
+            },
+            .Ok(out) => {
+                req_seq = st.next_req_seq
+                st.next_req_seq += 1
+                req_epoch = st.binding_epoch
+                if out is .Admitted { dispatch, .. } {
+                    st.active_senders.push(dispatch.attempt_ref.clone())
+                } else if out is .TargetGated { .. } {
+                    st.activity.record_deferred(.Mutation)
+                }
+                Result.Ok(move out)
+            },
+        }
+    }
+    let outcome = match move step_res {
+        .Ok(o) => move o,
+        .Err(r) => return .Immediate(r),
+    }
+
+    match move outcome {
+        .Admitted { dispatch, work_key, route, projected } => {
+            let att_ref: str = dispatch.attempt_ref.clone()
+            let revision: u32 = dispatch.revision
+            match encode_admitted_mutation_job(d, move dispatch, move route, work_key.clone(), move projected, req_seq, req_epoch) {
+                .Ok(pm) => {
+                    let reply_in_flight = bspent.runtime.ipc.IpcResponse.pending(
+                        "in_flight",
+                        1,
+                        "Approved mutation admitted; inspect approval for settlement.",
+                        .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(att_ref)},\"revision\":${revision},\"disposition\":\"in_flight\"}"),
+                    )
+                    .DispatchApproved { reply_in_flight, prep: move pm }
+                },
+                .Err(resp) => .Immediate(resp),
+            }
+        },
+        .NotFound => .Immediate(bspent.runtime.ipc.IpcResponse.refused("approval_not_found", "unknown approval_ref '${approval_ref}'", .None)),
+        .AlreadyConsumed { approval_ref: aref, work_key, attempt_ref } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "approval_consumed",
+            "approval '${aref}' was already consumed",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(aref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)}}"),
+        )),
+        .Denied { work_key } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "approval_denied",
+            "approval '${approval_ref}' was denied",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        )),
+        .Invalidated { work_key } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "approval_invalidated",
+            "approval '${approval_ref}' was invalidated due to state or policy drift",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        )),
+        .Expired { work_key } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "approval_expired",
+            "approval '${approval_ref}' expired",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        )),
+        .Unauthorized => .Immediate(bspent.runtime.ipc.IpcResponse.refused("unauthorized", "operator cannot approve their own request", .None)),
+        .ClockDiscontinuity(disc) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None)),
+        .AllowanceExceeded { status, detail, work_key } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            status,
+            detail,
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        )),
+        .TargetGated { status, detail, retry_after_secs, work_key } => .Immediate(response_for_target_gated(
+            status,
+            detail,
+            retry_after_secs,
+            .Some(work_key),
+            d.config.has_safe_probe_route(),
+        )),
+    }
+}
+
+pub fn TargetDaemon.op_approve(
+    d: TargetDaemon,
+    peer_uid: u32,
+    approval_ref: str,
+    confirm: bool,
+) -> bspent.runtime.ipc.IpcResponse needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    match prepare_approve(d, peer_uid, approval_ref, confirm, .AllowAdmit) {
+        .Immediate(resp) => resp,
+        .NeedsOutboundLane => bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, "Outbound lanes saturated; retry approve.", .None),
+        .DispatchApproved { reply_in_flight, prep } => {
+            let _ = execute_prepared_call(d, peer_uid, .DispatchMutation(move prep))
+            reply_in_flight
+        },
+    }
+}
+
+priv fn validate_approval_deny_reason(reason: str) -> bool {
+    if reason.trim().len() == 0u64 || reason.len() > bspent.runtime.approval.MAX_APPROVAL_REASON_BYTES {
+        return false
+    }
+    let bs: [u8] = reason
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b <= 0x1Fu8 || b == 0x7Fu8 { return false }
+    }
+    true
+}
+
+pub fn TargetDaemon.op_deny(
+    d: TargetDaemon,
+    peer_uid: u32,
+    approval_ref: str,
+    reason: str,
+) -> bspent.runtime.ipc.IpcResponse needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    bspent.runtime.os.PosixHost,
+} {
+    if !validate_approval_deny_reason(reason) {
+        return bspent.runtime.ipc.IpcResponse.local_error(
+            "invalid_arguments",
+            "deny --reason must be 1..=${bspent.runtime.approval.MAX_APPROVAL_REASON_BYTES} non-blank UTF-8 bytes without ASCII control characters",
+        )
+    }
+    if approval_ref.trim().len() == 0u64 || approval_ref.len() > 128u64 {
+        return bspent.runtime.ipc.IpcResponse.refused("approval_not_found", "unknown approval_ref '${approval_ref}'", .None)
+    }
+    let cred_file_opt: Option<str> = match d.config.auth.source { .File(f) => .Some(f.clone()), _ => .None }
+    let custody = bspent.runtime.custody.inspect_custody_mode(d.canonical.path, d.config.operator_uid, cred_file_opt)
+    let two_uid: bool = (d.custody is .TwoUid { .. }) && (custody.mode is .TwoUid { .. })
+    let op_matches: bool = match d.config.operator_uid {
+        .Some(op) => op != 0u32 && op == peer_uid,
+        .None => false,
+    }
+    if !two_uid || !custody.credential_custody || !op_matches {
+        return bspent.runtime.ipc.IpcResponse.refused(
+            "unauthorized",
+            "deny requires configured non-zero target.operator_uid under two-UID custody",
+            .None,
+        )
+    }
+
+    let now_unix: i64 = current_wall_unix(d)
+    let now_mono: u64 = bspent.runtime.os.now_mono_ms()
+    let outcome_res: Result<bspent.runtime.store.ApprovalDenyOutcome, bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
+        }
+        defer { slot = .Some(move st) }
+        if st.storage_fault is .Some(sf) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_fault", sf, .None))
+        }
+        if check_secret_echo_fail_closed(d, st, [reason.clone()], true, "deny reason") is .Some(er) {
+            return Result.Err(er)
+        }
+        if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "approval denial") is .Some(cerr) {
+            return Result.Err(cerr)
+        }
+        let auth = match try st.store.load_authority() {
+            .Ok(a) => a,
+            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None)),
+        }
+        if active_clock_discontinuity(auth, st) is .Some(disc) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None))
+        }
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        match try st.store.deny_approval(bspent.runtime.store.DenyApprovalRequest {
+            approval_ref: approval_ref.clone(),
+            operator_uid: peer_uid,
+            reason: reason.clone(),
+            effective_now,
+            cfg: d.config.clone(),
+        }) {
+            .Ok(o) => Result.Ok(o),
+            .Err(e) => {
+                latch_fault_locked(d, mut st, "approval_deny_authority_error:${e.msg}")
+                Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("authority_error", e.msg, .None))
+            },
+        }
+    }
+    let outcome = match outcome_res {
+        .Ok(o) => o,
+        .Err(r) => return r,
+    }
+    match outcome {
+        .Denied { approval_ref: aref, expires_at_unix } => bspent.runtime.ipc.IpcResponse.ok(
+            "ok",
+            "{\"approval_ref\":${bspent.runtime.ipc.json_str(aref)},\"state\":\"denied\",\"expires_at_unix\":${expires_at_unix}}",
+        ),
+        .NotFound => bspent.runtime.ipc.IpcResponse.refused("approval_not_found", "unknown approval_ref '${approval_ref}'", .None),
+        .AlreadyConsumed { approval_ref: aref, work_key, attempt_ref } => bspent.runtime.ipc.IpcResponse.refused(
+            "approval_consumed",
+            "approval '${aref}' was already consumed",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(aref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)}}"),
+        ),
+        .AlreadyDenied { work_key } => bspent.runtime.ipc.IpcResponse.refused(
+            "approval_denied",
+            "approval '${approval_ref}' was already denied",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        ),
+        .Invalidated { work_key } => bspent.runtime.ipc.IpcResponse.refused(
+            "approval_invalidated",
+            "approval '${approval_ref}' was invalidated",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        ),
+        .Expired { work_key } => bspent.runtime.ipc.IpcResponse.refused(
+            "approval_expired",
+            "approval '${approval_ref}' expired",
+            .Some("{\"approval_ref\":${bspent.runtime.ipc.json_str(approval_ref)},\"work_key\":${bspent.runtime.ipc.json_str(work_key)}}"),
+        ),
+        .Unauthorized => bspent.runtime.ipc.IpcResponse.refused("unauthorized", "operator cannot deny their own request", .None),
+        .ClockDiscontinuity(disc) => bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None),
+    }
 }
 
 priv fn execute_prepared_call(
@@ -3278,9 +4935,9 @@ priv fn execute_prepared_call(
             finish_read_call(d, route, seq, req_epoch, probe_owner, wire_out)
         },
         .DispatchMutation(pm) => {
-            let PreparedMutation { ad, route, work_key: wk, req_seq, req_epoch, pace_wait_ms, req_head, req_body } = move pm
+            let PreparedMutation { ad, route, work_key: wk, req_seq, req_epoch, expected_cred_gen, pace_wait_ms, req_head, req_body } = move pm
             defer req_head.zeroize()
-            if check_pre_wire_mutation_abort(d, pace_wait_ms) is .Some(abort_reason) {
+            if check_pre_wire_mutation_abort(d, pace_wait_ms, req_epoch, expected_cred_gen) is .Some(abort_reason) {
                 return abort_mutation_for_pre_wire_reason(d, move ad, wk, abort_reason)
             }
             let attempt_ref: str = ad.attempt_ref.clone()
@@ -3295,6 +4952,276 @@ priv fn execute_prepared_call(
             )
             finish_mutation_call(d, move lease, route, wk, attempt_ref, revision, req_seq, req_epoch, wire_out)
         },
+    }
+}
+
+priv struct PreparedRotation {
+    pub auth0: bspent.runtime.store.AuthorityRow,
+    pub epoch0: u64,
+    pub fresh_cred: bspent.runtime.binding.LoadedCredential,
+    pub fresh_gen: str,
+    pub id_ptr: str,
+    pub req_bytes: std.bytes.Bytes,
+}
+
+priv fn wipe_prepared_rotation(move prep: PreparedRotation) {
+    let PreparedRotation { fresh_cred, req_bytes, .. } = move prep
+    req_bytes.zeroize()
+    bspent.runtime.binding.LoadedCredential.wipe(move fresh_cred)
+}
+
+/// Checks whether an opted-in `rotation_mode = "verify_on_change"` target has a changed on-disk
+/// credential generation while running. Fast-paths to `.None` with zero network I/O when unchanged
+/// or when `rotation_mode != .VerifyOnChange`.
+priv fn prepare_pending_rotation_if_needed(d: TargetDaemon) -> Option<PreparedRotation> needs {
+    std.sys.Fs,
+    bspent.runtime.os.PosixHost,
+} {
+    if !(d.config.auth.rotation_mode is .VerifyOnChange) { return .None }
+    if d.config.auth.source is .None { return .None }
+    let .Some(id_path) = d.config.identity_path else { return .None }
+    let .Some(id_ptr) = d.config.identity_pointer else { return .None }
+
+    let snap_opt: Option<(bspent.runtime.store.AuthorityRow, u64, str)> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => { slot = .None; return Option.None },
+        }
+        defer { slot = .Some(move st) }
+        if st.draining || d.is_draining() || (st.storage_fault is .Some(_)) || !st.binding_verified_this_boot {
+            return Option.None
+        }
+        if !(st.cached_lifecycle is .Running) { return Option.None }
+        match try st.store.load_authority() {
+            .Ok(a) => if (a.lifecycle is .Running) && (a.principal_id is .Some(_)) && (a.binding_fp is .Some(_)) {
+                Option.Some((a, st.binding_epoch, st.cached_credential_fp.clone()))
+            } else {
+                Option.None
+            },
+            .Err(_) => Option.None,
+        }
+    }
+    let .Some((auth0, epoch0, cached_fp)) = snap_opt else { return .None }
+    let loaded_opt: Option<bspent.runtime.binding.LoadedCredential> = {
+        let .Ok(rdir) = (try bspent.runtime.os.open_dir_nofollow(d.canonical.path)) else { return .None }
+        defer bspent.runtime.os.close_dir_quiet(move rdir)
+        match try bspent.runtime.binding.load_credential(rdir, d.config, d.systemd_cred_dir) {
+            .Ok(c) => move c,
+            .Err(_) => .None,
+        }
+    }
+    let .Some(fresh_cred) = move loaded_opt else { return .None }
+    let fresh_gen: str = fresh_cred.generation.clone()
+    if fresh_gen == cached_fp {
+        bspent.runtime.binding.LoadedCredential.wipe(move fresh_cred)
+        return .None
+    }
+    let cred_wrap: Option<bspent.runtime.binding.LoadedCredential> = .Some(move fresh_cred)
+    let req_res = try build_outbound_request_head(d, "GET", id_path, [], 0u64, false, cred_wrap)
+    let .Some(fresh_back) = move cred_wrap else { return .None }
+    match req_res {
+        .Ok(req_bytes) => {
+            Shared.with_mutex(d.state) { mut slot =>
+                let st = match move slot {
+                    .Some(s) => move s,
+                    .None => { slot = .None; return () },
+                }
+                defer { slot = .Some(move st) }
+                st.activity.record_logical(.Identity)
+                st.activity.record_wire_attempt(.Identity)
+            }
+            .Some(PreparedRotation {
+                auth0,
+                epoch0,
+                fresh_cred: move fresh_back,
+                fresh_gen,
+                id_ptr: id_ptr.clone(),
+                req_bytes,
+            })
+        },
+        .Err(_) => {
+            bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+            .None
+        },
+    }
+}
+
+/// Evaluates the completed candidate identity probe for `verify_on_change` using
+/// `evaluate_binding_activation(.Rotation, ...)` and atomically commits
+/// `activate_rotated_credential` (invalidating pending approvals with `credential_drift`), or
+/// durably pauses the authority on principal drift / verification failure.
+priv fn finish_runtime_rotation(
+    d: TargetDaemon,
+    move prep: PreparedRotation,
+    wire_out: bspent.runtime.wire.WireOutcome,
+) -> Result<(), bspent.runtime.ipc.IpcResponse> needs {
+    std.sys.Clock,
+    std.sys.Fs,
+    std.sys.Net,
+    bspent.runtime.os.PosixHost,
+} {
+    let PreparedRotation { auth0, epoch0, fresh_cred, fresh_gen, id_ptr, req_bytes } = move prep
+    req_bytes.zeroize()
+    let cred_wrap: Option<bspent.runtime.binding.LoadedCredential> = .Some(move fresh_cred)
+    let (probe_ok, verified_principal): (bool, Option<str>) = extract_probe_principal(wire_out, id_ptr, cred_wrap)
+    let .Some(fresh_back) = move cred_wrap else {
+        return Result.Err(bspent.runtime.ipc.IpcResponse.refused("binding_verification_failed", "missing candidate credential", .None))
+    }
+    let scope: str = bspent.runtime.binding.binding_scope_for_target(d.config)
+    let new_binding_opt: Option<str> = match verified_principal {
+        .Some(p) => .Some(bspent.runtime.binding.compute_authority_binding(d.config.origin.raw, p, scope)),
+        .None => .None,
+    }
+    let principal_matches: bool = match (auth0.principal_id, verified_principal) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    let binding_matches: bool = match (auth0.binding_fp, new_binding_opt) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    let now_u: i64 = current_wall_unix(d)
+    let now_m: u64 = bspent.runtime.os.now_mono_ms()
+    // Re-verify the on-disk candidate generation before activation so a concurrent credential
+    // rewrite mid-probe discards cleanly instead of activating a superseded token.
+    let candidate_still_current: bool = match try bspent.runtime.os.open_dir_nofollow(d.canonical.path) {
+        .Ok(rdir) => {
+            defer bspent.runtime.os.close_dir_quiet(move rdir)
+            match try bspent.runtime.binding.load_credential(rdir, d.config, d.systemd_cred_dir) {
+                .Ok(c_opt) => {
+                    let g: str = credential_generation_opt(c_opt)
+                    match move c_opt { .Some(c) => bspent.runtime.binding.LoadedCredential.wipe(move c), .None => () }
+                    g == fresh_gen
+                },
+                .Err(_) => false,
+            }
+        },
+        .Err(_) => false,
+    }
+
+    let res: Result<(), bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
+        let st = match move slot {
+            .Some(s) => move s,
+            .None => {
+                slot = .None
+                bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                return Result.Err(closed_ipc_resp())
+            },
+        }
+        defer { slot = .Some(move st) }
+        let cur_auth = match try st.store.load_authority() {
+            .Ok(a) => a,
+            .Err(e) => {
+                bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                latch_fault_locked(d, mut st, "rotation_load_failed:${e.msg}")
+                return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None))
+            },
+        }
+        let act = bspent.core.policy.evaluate_binding_activation(bspent.core.policy.ActivationCheckInput {
+            purpose: .Rotation,
+            ticket_matches: true,
+            epoch_matches: st.binding_epoch == epoch0,
+            draining: st.draining || d.is_draining(),
+            storage_fault: st.storage_fault is .Some(_),
+            authority_uuid_matches: cur_auth.authority_uuid == auth0.authority_uuid,
+            origin_matches: cur_auth.target_origin == d.config.origin.raw,
+            principal_matches: probe_ok && principal_matches,
+            prior_binding_matches: binding_matches && cur_auth.binding_fp == auth0.binding_fp,
+            prior_credential_matches: cur_auth.credential_fp == auth0.credential_fp,
+            candidate_generation_matches: candidate_still_current,
+            file_stamp_matches: candidate_still_current,
+            current_lifecycle: cur_auth.lifecycle,
+        })
+        if act is .ActivateKeepRunning {
+            let .Some(pid) = cur_auth.principal_id else {
+                bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                return Result.Err(bspent.runtime.ipc.IpcResponse.deferred("paused", .OperatorRequired, .None, "Authority principal missing during rotation.", .None))
+            }
+            let .Some(bfp) = cur_auth.binding_fp else {
+                bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                return Result.Err(bspent.runtime.ipc.IpcResponse.deferred("paused", .OperatorRequired, .None, "Authority binding missing during rotation.", .None))
+            }
+            let rot_now: i64 = current_effective_now_locked(d, st, cur_auth.clock_high_water_unix, now_u, now_m)
+            match try st.store.activate_rotated_credential(bspent.runtime.store.RotateCredentialInput {
+                authority_uuid: cur_auth.authority_uuid.clone(),
+                target_origin: d.config.origin.raw.clone(),
+                principal_id: pid,
+                binding_fp: bfp,
+                prior_credential_fp: cur_auth.credential_fp.clone(),
+                new_credential_fp: fresh_gen.clone(),
+                now_unix: rot_now,
+            }) {
+                .Ok(true) => {
+                    let old = std.mem.replace(mut st.credential, .Some(move fresh_back))
+                    match move old { .Some(oc) => bspent.runtime.binding.LoadedCredential.wipe(move oc), .None => () }
+                    st.cached_credential_fp = fresh_gen
+                    if rot_now > st.clock_high_water_unix { st.clock_high_water_unix = rot_now }
+                    bump_binding_epoch_and_invalidate_pool(d, mut st)
+                    st.activity.record_usable(.Identity)
+                    Result.Ok(())
+                },
+                .Ok(false) => {
+                    bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                    Result.Ok(())
+                },
+                .Err(e) => {
+                    bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+                    latch_fault_locked(d, mut st, "rotation_persist_failed:${e.msg}")
+                    Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None))
+                },
+            }
+        } else {
+            bspent.runtime.binding.LoadedCredential.wipe(move fresh_back)
+            if st.binding_epoch == epoch0 && !st.draining && !d.is_draining() && (st.storage_fault is .None) && (cur_auth.lifecycle is .Running) {
+                bump_binding_epoch_and_invalidate_pool(d, mut st)
+                st.cached_lifecycle = .Paused
+                st.binding_verified_this_boot = false
+                let pause_why: str = if probe_ok && !principal_matches {
+                    "principal_drift_detected"
+                } else {
+                    "binding_verification_failed"
+                }
+                let eff_p: i64 = current_effective_now_locked(d, st, cur_auth.clock_high_water_unix, now_u, now_m)
+                let next_hw: i64 = if eff_p > cur_auth.clock_high_water_unix { eff_p } else { cur_auth.clock_high_water_unix }
+                let paused = bspent.runtime.store.AuthorityRow {
+                    lifecycle: .Paused,
+                    pause_reason: .Some(pause_why.clone()),
+                    clock_high_water_unix: next_hw,
+                    ..cur_auth
+                }
+                if (try st.store.save_authority(paused)) is .Err(pe) {
+                    latch_fault_locked(d, mut st, "rotation_pause_persist_failed:${pe.msg}")
+                } else if next_hw > st.clock_high_water_unix {
+                    st.clock_high_water_unix = next_hw
+                }
+                Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
+                    "paused",
+                    .OperatorRequired,
+                    .None,
+                    "Credential rotation verification failed (${pause_why}); target paused. Review `bspent health` and run `bspent resume`.",
+                    .None,
+                ))
+            } else {
+                Result.Ok(())
+            }
+        }
+    }
+    res
+}
+
+priv fn verify_and_activate_runtime_rotation_sync(d: TargetDaemon) -> Option<bspent.runtime.ipc.IpcResponse> needs {
+    std.sys.Clock,
+    std.sys.Dns,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Random,
+    bspent.runtime.os.PosixHost,
+} {
+    let .Some(prep) = prepare_pending_rotation_if_needed(d) else { return .None }
+    let wire_out = bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, prep.req_bytes.view_of())
+    match finish_runtime_rotation(d, move prep, wire_out) {
+        .Ok(()) => .None,
+        .Err(resp) => .Some(resp),
     }
 }
 
@@ -3313,6 +5240,9 @@ pub fn TargetDaemon.op_call(
     std.sys.Random,
     bspent.runtime.os.PosixHost,
 } {
+    if verify_and_activate_runtime_rotation_sync(d) is .Some(err_resp) {
+        return err_resp
+    }
     let prep = prepare_call(d, peer_uid, route_name, work_key, params_json, wait_secs, .AllowAdmit)
     execute_prepared_call(d, peer_uid, move prep)
 }
@@ -3445,7 +5375,7 @@ priv fn finish_resolve_lookup(
     work_id: str,
     lk: bspent.config.target.PositiveLookupConfig,
     wire_out: bspent.runtime.wire.WireOutcome,
-) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net } {
+) -> bspent.runtime.ipc.IpcResponse needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     let end_unix: i64 = bspent.runtime.os.now_unix_secs()
     Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
@@ -3605,9 +5535,12 @@ priv fn op_resolve_operator_evidence_with_key(
             .None => { slot = .None; return (closed_ipc_resp(), .None) },
         }
         defer { slot = .Some(move st) }
-        if check_secret_echo_1(st, reason) is .Some(er) { return (er, .None) }
+        let echo_inputs: Vec<str> = [reason.clone()]
         if kind is .Accepted { acceptance_id: .Some(aid) } {
-            if check_secret_echo_1(st, aid) is .Some(er) { return (er, .None) }
+            echo_inputs.push(aid.clone())
+        }
+        if check_secret_echo_fail_closed(d, st, echo_inputs.view_of(), true, "attestation") is .Some(er) {
+            return (er, .None)
         }
         if st.storage_fault is .Some(sf) {
             return (bspent.runtime.ipc.IpcResponse.refused("storage_fault", sf, .None), .None)
@@ -3667,7 +5600,7 @@ priv fn op_resolve_operator_evidence_with_key(
                 let ne_id: str = "operator-nonexec:${attempt_ref}"
                 (
                     bspent.core.work.Evidence.NotExecuted {
-                        nonexec_id: bspent.core.redact.canonical_acceptance_id_fp(ne_id),
+                        nonexec_id: bspent.core.redact.canonical_nonexec_id_fp(ne_id),
                     },
                     "not_executed",
                     .Some(ne_id),
@@ -3768,22 +5701,40 @@ priv fn prepare_resolve_replace(
     attempt_ref: str,
     params_json: str,
     confirm: bool,
-) -> Result<(bspent.config.target.RouteConfig, bspent.config.route.ProjectedRequest, str), bspent.runtime.ipc.IpcResponse> needs {
+    wait_secs: u64,
+) -> CallPrepOutcome needs {
     std.sys.Clock,
     std.sys.Fs,
     std.sys.Net,
+    std.sys.Random,
     bspent.runtime.os.PosixHost,
 } {
     if !confirm {
-        return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "--replace requires --confirm", .None))
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "--replace requires --confirm", .None))
     }
-    let free_ok: bool = match try bspent.runtime.os.available_bytes(d.canonical.path) {
-        .Ok(b) => b >= d.config.limits.min_free_disk_bytes,
-        .Err(_) => false,
+    if wait_secs > bspent.runtime.ipc.MAX_WAIT_SECS {
+        return .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "invalid_request",
+            "wait_secs ${wait_secs} exceeds maximum ${bspent.runtime.ipc.MAX_WAIT_SECS}",
+            .None,
+        ))
     }
+    let free_bytes: u64 = match try bspent.runtime.os.available_bytes(d.canonical.path) {
+        .Ok(b) => b,
+        .Err(_) => 0u64,
+    }
+    let cred_file_opt: Option<str> = match d.config.auth.source { .File(f) => .Some(f.clone()), _ => .None }
+    let custody = bspent.runtime.custody.inspect_custody_mode(d.canonical.path, d.config.operator_uid, cred_file_opt)
+    let two_uid: bool = (d.custody is .TwoUid { .. }) && (custody.mode is .TwoUid { .. })
     let now_unix: i64 = current_wall_unix(d)
     let now_mono: u64 = bspent.runtime.os.now_mono_ms()
-    Shared.with_mutex(d.state) { mut slot =>
+    let limits = d.config.limits
+    let req_seq: u64 = 0u64
+    let req_epoch: u64 = 0u64
+    let out_route_opt: Option<bspent.config.target.RouteConfig> = .None
+    let out_proj_opt: Option<bspent.config.route.ProjectedRequest> = .None
+
+    let step_res: Result<bspent.runtime.store.ReplacementAdmitOutcome, bspent.runtime.ipc.IpcResponse> = Shared.with_mutex(d.state) { mut slot =>
         let st = match move slot {
             .Some(s) => move s,
             .None => { slot = .None; return Result.Err(closed_ipc_resp()) },
@@ -3822,29 +5773,11 @@ priv fn prepare_resolve_replace(
                 .None,
             ))
         }
-        if !free_ok {
-            return Result.Err(bspent.runtime.ipc.IpcResponse.deferred(
-                "insufficient_free_disk_reserve",
-                .OperatorRequired,
-                .None,
-                "Insufficient free disk reserve; free disk space before admitting new work.",
-                .None,
-            ))
-        }
         if clock_gate_err(st, observe_and_persist_clock_locked(d, mut st, now_unix, now_mono), "replacement") is .Some(cerr) {
             return Result.Err(cerr)
         }
-        let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
-            st.server_not_before_unix,
-            now_unix,
-            st.restriction_until_mono_secs,
-            now_mono / 1_000,
-        )
-        if rest_rem > 0 {
-            return Result.Err(bspent.runtime.ipc.IpcResponse.pending("traffic_restricted", rest_rem, "Replacement deferred (${rest_rem}s); target temporarily restricted.", .None))
-        }
-        if st.breaker.state is .Open | .HalfOpen {
-            return Result.Err(response_for_breaker_deferral(d, st, now_mono, true))
+        if active_clock_discontinuity(auth, st) is .Some(disc) {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None))
         }
         let found = match try st.store.find_attempt(attempt_ref) {
             .Ok(opt) => opt,
@@ -3861,10 +5794,10 @@ priv fn prepare_resolve_replace(
                 .None,
             ))
         }
-        if att.intent_revision != w.current_revision || !(att.state is .NotExecuted) {
+        if att.revision != w.current_revision || !(att.state is .NotExecuted) {
             return Result.Err(bspent.runtime.ipc.IpcResponse.refused(
                 "replace_refused",
-                "referenced attempt '${attempt_ref}' (rev ${att.intent_revision}, state ${att.state.as_str()}) is not a confirmed not_executed attempt on current revision ${w.current_revision}",
+                "referenced attempt '${attempt_ref}' (rev ${att.revision}, state ${att.state.as_str()}) is not a confirmed not_executed attempt on current revision ${w.current_revision}",
                 .None,
             ))
         }
@@ -3887,42 +5820,148 @@ priv fn prepare_resolve_replace(
                 .None,
             ))
         }
-        let .Some(route) = d.config.find_route(w.route_name) else {
-            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("unknown_route", "route '${w.route_name}' no longer configured", .None))
+        let .Some(route) = d.config.find_route(w.route) else {
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("unknown_route", "route '${w.route}' no longer configured", .None))
         }
         if !(route.kind is .Mutation) {
-            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "route '${w.route_name}' is not a mutation route", .None))
+            return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "route '${w.route}' is not a mutation route", .None))
         }
-        let next_rev_est: u32 = w.current_revision + 1
-        let proj = match try bspent.config.route.project_request_for_route(d.config.origin.raw, route, .Some(w.work_key.clone()), next_rev_est, params_json, false) {
+        let approved_by_uid: Option<u32> = if route.approval is .Some(_) {
+            if !bspent.core.policy.authorize_approval_decision_core(bspent.core.policy.ApprovalDecisionAuthInput {
+                configured_operator_uid: d.config.operator_uid,
+                peer_uid,
+                caller_uid: w.caller_uid,
+                two_uid_custody: two_uid,
+                credential_custody: custody.credential_custody,
+            }) {
+                return Result.Err(bspent.runtime.ipc.IpcResponse.refused(
+                    "replacement_requires_operator",
+                    "replacement on an approval-gated route requires configured operator_uid distinct from the original caller",
+                    .Some("{\"work_key\":${bspent.runtime.ipc.json_str(w.work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)}}"),
+                ))
+            }
+            .Some(peer_uid)
+        } else {
+            .None
+        }
+        let proj = match try bspent.config.route.project_request_for_route(d.config, route, cur_bfp, .Some(w.work_key.clone()), params_json) {
             .Ok(p) => p,
-            .Err(e) => return Result.Err(bspent.runtime.ipc.IpcResponse.refused("invalid_request", "${e}", .None)),
+            .Err(e) => return Result.Err(ipc_response_for_route_error(e)),
         }
-        // Audit decoded/canonical projected replacement payload BEFORE authorizing replacement!
         if check_secret_echo_json_1(st, proj.canonical_body) is .Some(er) { return Result.Err(er) }
+        if proj.wire_body_text is .Some(wb) {
+            if check_secret_echo_1(st, wb) is .Some(er) { return Result.Err(er) }
+        }
         if check_secret_echo_1(st, proj.path_and_query) is .Some(er) { return Result.Err(er) }
         if !bspent.core.policy.drain_allows_new_admission(st.draining || d.is_draining()) {
             return Result.Err(bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; retry replace after restart.", .None))
         }
-        let _new_rev = match try st.store.authorize_replacement_audited(
-            w.work_id,
-            attempt_ref,
-            w.current_revision,
-            proj.intent_digest,
-            d.config.limits.max_revisions_per_work,
-            .Some(peer_uid),
+
+        let rest_rem: u64 = bspent.core.traffic.effective_restriction_remaining_secs(
+            st.server_not_before_unix,
             now_unix,
-        ) {
-            .Ok(r) => r,
+            st.restriction_until_mono_secs,
+            now_mono / 1_000,
+        )
+        let traffic_def: Option<(str, u64)> = if rest_rem > 0u64 {
+            .Some(("traffic_restricted", rest_rem))
+        } else if st.breaker.state is .Open {
+            let rem: u64 = if st.breaker.until_ms > now_mono { ((st.breaker.until_ms - now_mono) + 999u64) / 1_000u64 } else { 1u64 }
+            .Some(("circuit_breaker_open", if rem == 0u64 { 1u64 } else { rem }))
+        } else if st.breaker.state is .HalfOpen {
+            .Some(("circuit_breaker_half_open_probe_in_flight", 1u64))
+        } else {
+            .None
+        }
+        st.activity.record_logical(.Mutation)
+        let effective_now: i64 = current_effective_now_locked(d, st, auth.clock_high_water_unix, now_unix, now_mono)
+        let active_at_limit: bool = st.active_senders.len() >= d.config.limits.max_connections
+
+        out_route_opt = .Some(route.clone())
+        out_proj_opt = .Some(proj.clone())
+        match try st.store.admit_operator_replacement_witnessed(bspent.runtime.store.ReplacementAdmitRequest {
+            prior_attempt_ref: attempt_ref.clone(),
+            operator_uid: peer_uid,
+            configured_operator_uid: d.config.operator_uid,
+            approved_by_uid,
+            binding_fp: cur_bfp,
+            policy_digest: d.policy_digest.clone(),
+            route,
+            projected: proj,
+            admissions_limit: d.config.admissions_limit(),
+            sum_limit: d.config.sum_limit(),
+            limits,
+            free_bytes,
+            traffic_deferral: traffic_def,
+            active_senders_at_limit: active_at_limit,
+            now_unix: effective_now,
+        }) {
             .Err(e) => {
-                if e.ambiguous_commit || !e.business_refusal {
-                    latch_fault_locked(d, mut st, "authorize_replacement_storage_fault:${e.msg}")
-                    return Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("storage_error", e.msg, .None))
+                if e.ambiguous_commit || e.evidence_persist_failed {
+                    latch_fault_locked(d, mut st, "replacement_post_commit_uncertain:${e.msg}")
+                    Result.Err(bspent.runtime.ipc.IpcResponse.uncertain("replacement_post_commit_uncertain", e.msg, .None))
+                } else {
+                    Result.Err(bspent.runtime.ipc.IpcResponse.refused("replace_refused", e.msg, .None))
                 }
-                return Result.Err(bspent.runtime.ipc.IpcResponse.refused("revision_limit_reached", e.msg, .None))
+            },
+            .Ok(out) => {
+                req_seq = st.next_req_seq
+                st.next_req_seq += 1
+                req_epoch = st.binding_epoch
+                if out is .Admitted { dispatch, .. } {
+                    st.active_senders.push(dispatch.attempt_ref.clone())
+                } else if out is .TargetGated { .. } {
+                    st.activity.record_deferred(.Mutation)
+                }
+                Result.Ok(move out)
             },
         }
-        Result.Ok((route, proj, w.work_key))
+    }
+    let outcome = match move step_res {
+        .Ok(o) => move o,
+        .Err(r) => return .Immediate(r),
+    }
+
+    match move outcome {
+        .Admitted { dispatch, work_key } => {
+            let .Some(route) = out_route_opt else {
+                return .Immediate(abort_admitted_before_wire(d, move dispatch, PreWireAbortInfo {
+                    work_key,
+                    source_lbl: "internal_missing_route",
+                    reason: "missing replacement route",
+                    status_on_ok: "invalid_request",
+                    dec_outbound: false,
+                }))
+            }
+            let .Some(proj) = out_proj_opt else {
+                return .Immediate(abort_admitted_before_wire(d, move dispatch, PreWireAbortInfo {
+                    work_key,
+                    source_lbl: "internal_missing_projection",
+                    reason: "missing replacement projection",
+                    status_on_ok: "invalid_request",
+                    dec_outbound: false,
+                }))
+            }
+            match encode_admitted_mutation_job(d, move dispatch, move route, work_key, move proj, req_seq, req_epoch) {
+                .Ok(pm) => .DispatchMutation(move pm),
+                .Err(resp) => .Immediate(resp),
+            }
+        },
+        .Refused(msg) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("replace_refused", msg, .None)),
+        .ClockDiscontinuity(disc) => .Immediate(bspent.runtime.ipc.IpcResponse.refused("clock_discontinuity", disc, .None)),
+        .AllowanceExceeded { status, detail } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(status, detail, .None)),
+        .TargetGated { status, detail, retry_after_secs } => .Immediate(response_for_target_gated(
+            status,
+            detail,
+            retry_after_secs,
+            .None,
+            d.config.has_safe_probe_route(),
+        )),
+        .BlockedDisposition { disposition } => .Immediate(bspent.runtime.ipc.IpcResponse.refused(
+            "replace_refused",
+            "replacement not permitted while work disposition is '${disposition.as_str()}'",
+            .Some("{\"disposition\":${bspent.runtime.ipc.json_str(disposition.as_str())}}"),
+        )),
     }
 }
 
@@ -3941,13 +5980,8 @@ pub fn TargetDaemon.op_resolve_replace(
     std.sys.Random,
     bspent.runtime.os.PosixHost,
 } {
-    match prepare_resolve_replace(d, peer_uid, attempt_ref, params_json, confirm) {
-        .Err(resp) => resp,
-        .Ok((route, proj, wk)) => {
-            let prep = prepare_call_projected(d, peer_uid, move route, .Some(wk), params_json, move proj, wait_secs, .AllowAdmit)
-            execute_prepared_call(d, peer_uid, move prep)
-        },
-    }
+    let prep = prepare_resolve_replace(d, peer_uid, attempt_ref, params_json, confirm, wait_secs)
+    execute_prepared_call(d, peer_uid, move prep)
 }
 
 pub fn TargetDaemon.handle_agent_request(
@@ -3965,8 +5999,11 @@ pub fn TargetDaemon.handle_agent_request(
     match req {
         .Capabilities => d.op_capabilities(),
         .Call { route, work_key, params_json, wait_secs } => d.op_call(peer_uid, route, work_key, params_json, wait_secs),
-        .Inspect { work_key } => d.op_inspect(peer_uid, work_key, .Agent),
-        .List { route, since_unix, limit, unresolved } => d.op_list(peer_uid, route, since_unix, limit ?? 50, unresolved, .Agent),
+        .InspectWork { work_key } => d.op_inspect(peer_uid, work_key, .Agent),
+        .List { route, since_unix, limit, scope } => {
+            let unresolved: bool = scope is .UnresolvedWorks
+            d.op_list(peer_uid, route, since_unix, limit ?? 50, unresolved, .Agent)
+        },
     }
 }
 
@@ -3984,8 +6021,15 @@ pub fn TargetDaemon.handle_admin_request(
 } {
     match req {
         .Health => d.op_health(),
-        .Inspect { work_key } => d.op_inspect(peer_uid, work_key, .Admin),
-        .List { route, since_unix, limit, unresolved } => d.op_list(peer_uid, route, since_unix, limit ?? 50, unresolved, .Admin),
+        .InspectWork { work_key } => d.op_inspect(peer_uid, work_key, .Admin),
+        .InspectApproval { approval_ref } => d.op_admin_inspect_approval(approval_ref),
+        .List { route, since_unix, limit, scope } => match scope {
+            .Works => d.op_list(peer_uid, route, since_unix, limit ?? 50, false, .Admin),
+            .UnresolvedWorks => d.op_list(peer_uid, route, since_unix, limit ?? 50, true, .Admin),
+            .PendingApprovals => d.op_admin_list_pending_approvals(route, since_unix, limit ?? 50),
+        },
+        .Approve { approval_ref, confirm } => d.op_approve(peer_uid, approval_ref, confirm),
+        .Deny { approval_ref, reason } => d.op_deny(peer_uid, approval_ref, reason),
         .Pause { reason } => d.op_pause(reason),
         .Resume => d.op_resume(),
         .ResolveLookup { attempt_ref } => d.op_resolve_lookup(attempt_ref),

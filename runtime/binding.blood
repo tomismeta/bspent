@@ -197,21 +197,38 @@ pub fn LoadedCredential.apply_query_auth(c: LoadedCredential, path_and_query: st
 }
 
 priv fn sha256_hex_parts(parts: [[u8]]) -> str {
-    let h: std.crypto.Sha256 = std.crypto.Sha256.new()
-    for p in parts {
-        h.update(p)
-    }
-    let digest: [u8; 32] = h.finish()
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
-    for i in 0..32 {
-        let b: u8 = digest[i]
-        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
-        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
-    }
-    match try std.bytes.Bytes.into_str(move out) {
-        .Ok(s) => s,
-        .Err(_) => "",
-    }
+    bspent.core.json_strict.sha256_parts_hex(parts)
+}
+
+pub fn compute_header_credential_fp_with_domain(
+    domain: str,
+    header_name: str,
+    header_prefix: str,
+    secret_bytes: [u8],
+) -> str {
+    let db: [u8] = domain
+    let nul: [u8; 1] = [0u8]
+    let hl: str = ascii_lower(header_name)
+    let hlb: [u8] = hl
+    let pb: [u8] = header_prefix
+    sha256_hex_parts([db, nul, hlb, nul, pb, nul, secret_bytes])
+}
+
+pub fn compute_basic_credential_fp_with_domain(domain: str, secret_bytes: [u8]) -> str {
+    let db: [u8] = domain
+    let nul: [u8; 1] = [0u8]
+    sha256_hex_parts([db, nul, secret_bytes])
+}
+
+pub fn compute_query_credential_fp_with_domain(
+    domain: str,
+    param_name: str,
+    secret_bytes: [u8],
+) -> str {
+    let db: [u8] = domain
+    let nul: [u8; 1] = [0u8]
+    let pnb: [u8] = param_name
+    sha256_hex_parts([db, nul, pnb, nul, secret_bytes])
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -257,14 +274,12 @@ priv fn build_credential_from_raw(
     }
 
     let generation: str = match cfg.auth.scheme {
-        .Header => {
-            let hl: str = ascii_lower(cfg.auth.header_name)
-            let p0: [u8] = "wf-cred-v1:"
-            let p1: [u8] = hl
-            let p2: [u8] = ":"
-            let p3: [u8] = cfg.auth.header_prefix
-            sha256_hex_parts([p0, p1, p2, p3, p2, norm.view_of()])
-        },
+        .Header => compute_header_credential_fp_with_domain(
+            "wf.credential.header.v1",
+            cfg.auth.header_name,
+            cfg.auth.header_prefix,
+            norm.view_of(),
+        ),
         .Basic => {
             let colon_idx: Option<u64> = for i in 0..norm.len() {
                 if norm[i] == ':' { break .Some(i) }
@@ -277,17 +292,13 @@ priv fn build_credential_from_raw(
             if ci == 0 {
                 fail BindingError { msg: "${label} for basic auth requires a non-empty username before ':'" }
             }
-            let p0: [u8] = "wf-cred-basic-v1:"
-            sha256_hex_parts([p0, norm.view_of()])
+            compute_basic_credential_fp_with_domain("wf.credential.basic.v1", norm.view_of())
         },
         .QueryParam => {
             let .Some(qn) = cfg.auth.query_param_name else {
                 fail BindingError { msg: "missing target.auth.query_param_name" }
             }
-            let p0: [u8] = "wf-cred-query-v1:"
-            let p1: [u8] = qn
-            let p2: [u8] = ":"
-            sha256_hex_parts([p0, p1, p2, norm.view_of()])
+            compute_query_credential_fp_with_domain("wf.credential.query.v1", qn, norm.view_of())
         },
     }
 
@@ -396,14 +407,29 @@ pub fn load_credential_from_env(
     load_credential(root_dir, cfg, std.sys.Env.var("CREDENTIALS_DIRECTORY"))?
 }
 
+pub struct AuthorityBindingInput {
+    pub domain: str = "wf.authority.binding.v1",
+    pub origin: str,
+    pub principal_id: str,
+    pub scope: str,
+}
+
 /// Brand-neutral stable authority binding digest decoupling work identity from credential rotation.
+pub fn compute_authority_binding_with_domain(input: AuthorityBindingInput) -> str {
+    let p0: [u8] = input.domain
+    let nul: [u8; 1] = [0u8]
+    let p1: [u8] = input.origin
+    let p2: [u8] = input.principal_id
+    let p3: [u8] = input.scope
+    sha256_hex_parts([p0, nul, p1, nul, p2, nul, p3])
+}
+
 pub fn compute_authority_binding(origin: str, principal_id: str, scope: str) -> str {
-    let p0: [u8] = "wf-authority-binding-v1:"
-    let p1: [u8] = origin
-    let p2: [u8] = ":"
-    let p3: [u8] = principal_id
-    let p4: [u8] = scope
-    sha256_hex_parts([p0, p1, p2, p3, p2, p4])
+    compute_authority_binding_with_domain(AuthorityBindingInput {
+        origin: origin.clone(),
+        principal_id: principal_id.clone(),
+        scope: scope.clone(),
+    })
 }
 
 pub fn binding_scope_for_target(cfg: bspent.config.target.TargetConfig) -> str {

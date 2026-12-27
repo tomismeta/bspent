@@ -1,15 +1,48 @@
 namespace bspent.runtime.witness
 
+pub const WITNESS_HEADER: [u8; 13] = b"WF-WITNESS-2\n"
+priv const MAX_WITNESS_BYTES: u64 = 16 * 1024
+
 @derive(Eq, Show)
 pub struct WitnessError {
     pub msg: str,
 }
 
 @derive(Eq, Show)
-pub struct WitnessRecord {
-    pub schema: u32,
+pub struct WitnessCheckpoint {
     pub authority_uuid: str,
-    pub dispatch_seq: u64,
+    pub continuity_seq: u64,
+    pub admission_seq: u64,
+    pub authority_digest: str,
+    pub allowance_digest: str,
+    pub approvals_digest: str,
+}
+
+pub fn witness_checkpoint_canonical_json(cp: WitnessCheckpoint) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"admission_seq\":")
+    out.push_u64(cp.admission_seq)
+    out.push_str(",\"allowance_digest\":")
+    std.json.push_str(mut out, cp.allowance_digest)
+    out.push_str(",\"approvals_digest\":")
+    std.json.push_str(mut out, cp.approvals_digest)
+    out.push_str(",\"authority_digest\":")
+    std.json.push_str(mut out, cp.authority_digest)
+    out.push_str(",\"authority_uuid\":")
+    std.json.push_str(mut out, cp.authority_uuid)
+    out.push_str(",\"continuity_seq\":")
+    out.push_u64(cp.continuity_seq)
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn witness_digest_with_domain(domain: str, cp: WitnessCheckpoint) -> str {
+    let canon: str = witness_checkpoint_canonical_json(cp)
+    bspent.core.json_strict.sha256_domain_hex_str(domain, canon)
+}
+
+pub fn witness_digest(cp: WitnessCheckpoint) -> str {
+    witness_digest_with_domain("wf.witness.v1", cp)
 }
 
 pub fn default_anchor_dir_path() -> str needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
@@ -39,7 +72,8 @@ pub fn open_verified_anchor_dir(anchor_path: str) -> std.os.DirFd needs { std.sy
         let parent: str = try { std.path.parent(anchor_path)? } catch {
             _ => fail WitnessError { msg: "anchor directory missing parent" },
         }
-        let name: str = match anchor_path.split("/").get_view(anchor_path.split("/").len() - 1) {
+        let parts = anchor_path.split("/")
+        let name: str = match parts.get_view(parts.len() - 1) {
             .Some(s) => s.to_owned(),
             .None => fail WitnessError { msg: "anchor directory missing name" },
         }
@@ -53,7 +87,6 @@ pub fn open_verified_anchor_dir(anchor_path: str) -> std.os.DirFd needs { std.sy
                 fail WitnessError { msg: "cannot create anchor dir: ${e.msg}" }
             }
         } else {
-            // Fsync parent directory so the newly created anchor directory entry survives power loss.
             try { bspent.runtime.os.fsync_dir(pfd)? } catch {
                 e => fail WitnessError { msg: "cannot fsync anchor parent dir: ${e.msg}" },
             }
@@ -97,40 +130,78 @@ pub fn acquire_lock_file(anchor_dir: std.os.DirFd, lock_name: str) -> std.os.Fd 
     lock_fd
 }
 
-priv fn parse_witness_json(raw: [u8]) -> WitnessRecord fails { WitnessError } {
-    let txt: str = try { std.text.from_utf8_slice(raw)? } catch {
+priv fn req_str_field(doc: std.json.Value, key: str) -> str fails { WitnessError } {
+    let .Some(v) = doc.get_view(key) else {
+        fail WitnessError { msg: "corrupt witness JSON: missing ${key}" }
+    }
+    let std.json.Value.Str { value } = v.to_owned() else {
+        fail WitnessError { msg: "corrupt witness JSON: ${key} must be string" }
+    }
+    value
+}
+
+priv fn req_u64_field(doc: std.json.Value, key: str) -> u64 fails { WitnessError } {
+    let .Some(v) = doc.get_view(key) else {
+        fail WitnessError { msg: "corrupt witness JSON: missing ${key}" }
+    }
+    let .Some(n) = bspent.core.json_strict.strict_i64(v.to_owned()) else {
+        fail WitnessError { msg: "corrupt witness JSON: ${key} must be integer" }
+    }
+    if n < 0i64 {
+        fail WitnessError { msg: "corrupt witness JSON: ${key} must be nonnegative" }
+    }
+    n.to_u64()
+}
+
+pub fn parse_witness_bytes(raw: [u8]) -> WitnessCheckpoint fails { WitnessError } {
+    let hlen: u64 = WITNESS_HEADER.len()
+    if raw.len() < hlen {
+        fail WitnessError { msg: "invalid or unsupported witness header" }
+    }
+    for i in 0u64..hlen {
+        if raw[i] != WITNESS_HEADER[i] {
+            fail WitnessError { msg: "invalid or unsupported witness header" }
+        }
+    }
+    let body: [u8] = raw[hlen..raw.len()]
+    let txt: str = try { std.text.from_utf8_slice(body)? } catch {
         _ => fail WitnessError { msg: "corrupt witness UTF-8" },
     }
     let doc: std.json.Value = try { bspent.core.json_strict.parse_strict_object(txt)? } catch {
         e => fail WitnessError { msg: "corrupt witness JSON: ${e}" },
     }
-    let .Some(sv) = doc.get_view("schema") else { fail WitnessError { msg: "witness missing schema" } }
-    let .Some(av) = doc.get_view("authority_uuid") else { fail WitnessError { msg: "witness missing authority_uuid" } }
-    let .Some(dv) = doc.get_view("dispatch_seq") else { fail WitnessError { msg: "witness missing dispatch_seq" } }
-    let schema_u64: u64 = try { std.num.parse_u64(sv.to_owned().encode())? } catch {
-        _ => fail WitnessError { msg: "corrupt witness schema" },
+    let std.json.Value.Object { keys, .. } = doc else {
+        fail WitnessError { msg: "corrupt witness JSON: not an object" }
     }
-    if schema_u64 != bspent.runtime.version.WITNESS_SCHEMA_VERSION.to_u64() {
-        fail WitnessError { msg: "unsupported witness schema ${schema_u64}" }
+    if keys.len() != 6u64 {
+        fail WitnessError { msg: "corrupt witness JSON: unexpected field count" }
     }
-    let std.json.Value.Str { value: uuid } = av.to_owned() else {
-        fail WitnessError { msg: "corrupt witness authority_uuid" }
+    for i in 0u64..keys.len() {
+        let k: str = keys[i]
+        if k != "authority_uuid"
+            && k != "continuity_seq"
+            && k != "admission_seq"
+            && k != "authority_digest"
+            && k != "allowance_digest"
+            && k != "approvals_digest"
+        {
+            fail WitnessError { msg: "corrupt witness JSON: unknown field '${k}'" }
+        }
     }
-    let seq: u64 = try { std.num.parse_u64(dv.to_owned().encode())? } catch {
-        _ => fail WitnessError { msg: "corrupt witness dispatch_seq" },
-    }
-    WitnessRecord {
-        schema: bspent.runtime.version.WITNESS_SCHEMA_VERSION,
-        authority_uuid: uuid,
-        dispatch_seq: seq,
+    WitnessCheckpoint {
+        authority_uuid: req_str_field(doc, "authority_uuid")?,
+        continuity_seq: req_u64_field(doc, "continuity_seq")?,
+        admission_seq: req_u64_field(doc, "admission_seq")?,
+        authority_digest: req_str_field(doc, "authority_digest")?,
+        allowance_digest: req_str_field(doc, "allowance_digest")?,
+        approvals_digest: req_str_field(doc, "approvals_digest")?,
     }
 }
 
-pub fn read_witness(anchor_dir: std.os.DirFd, witness_name: str) -> Option<WitnessRecord> needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
+pub fn read_witness(anchor_dir: std.os.DirFd, witness_name: str) -> Option<WitnessCheckpoint> needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
     let uid: u32 = try { bspent.runtime.os.euid()? } catch {
         e => fail WitnessError { msg: e.msg },
     }
-    // Open with O_NONBLOCK so a FIFO planted at the witness path cannot hang before fstat!
     let open_res = try bspent.runtime.os.openat_nofollow_rdonly(anchor_dir, witness_name, true)
     let fd: std.os.Fd = match open_res {
         .Ok(f) => f,
@@ -143,32 +214,33 @@ pub fn read_witness(anchor_dir: std.os.DirFd, witness_name: str) -> Option<Witne
     let meta = try { bspent.runtime.os.fstat_meta(fd)? } catch {
         e => fail WitnessError { msg: "cannot stat witness ${witness_name}: ${e.msg}" },
     }
-    if !meta.is_file || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 || meta.nlink != 1 {
+    if !meta.is_file || meta.uid != uid || (meta.mode & 0o7077u32) != 0u32 || meta.nlink != 1 {
         fail WitnessError { msg: "witness file ${witness_name} has invalid ownership, permissions, or hardlinks" }
     }
-    let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(fd, 16 * 1024)? } catch {
+    let raw: std.bytes.Bytes = try { bspent.runtime.os.read_fd_bounded(fd, MAX_WITNESS_BYTES)? } catch {
         e => fail WitnessError { msg: "cannot read witness: ${e.msg}" },
     }
-    .Some(parse_witness_json(raw.view_of())?)
+    .Some(parse_witness_bytes(raw.view_of())?)
 }
 
 pub fn write_witness_atomic(
     anchor_dir: std.os.DirFd,
     witness_name: str,
-    rec: WitnessRecord,
-) needs { std.sys.Random, bspent.runtime.os.PosixHost } fails { WitnessError } {
-    let rand: str = try { bspent.runtime.os.random_uuid_v4()? } catch {
-        e => fail WitnessError { msg: "entropy failed: ${e.msg}" },
-    }
-    let tmp_name: str = "${witness_name}.${rand[0..12]}.tmp"
-    let uuid_json: str = std.json.Value.Str { value: rec.authority_uuid.clone() }.encode()
-    let payload: str = "{\"schema\":${rec.schema},\"authority_uuid\":${uuid_json},\"dispatch_seq\":${rec.dispatch_seq}}\n"
+    tmp_name: str,
+    cp: WitnessCheckpoint,
+) needs { bspent.runtime.os.PosixHost } fails { WitnessError } {
+    let canon: str = witness_checkpoint_canonical_json(cp)
+    let payload = std.bytes.Bytes.with_capacity(WITNESS_HEADER.len() + canon.len() + 1u64)
+    payload.push_bytes(WITNESS_HEADER)
+    payload.push_str(canon)
+    payload.push_byte('\n')
+
+    if (try bspent.runtime.os.unlink_in_dir(anchor_dir, tmp_name)) is .Err(_) { () }
     let tmp: std.os.Fd = try { bspent.runtime.os.openat_create_new(anchor_dir, tmp_name, 0o600u32)? } catch {
         e => fail WitnessError { msg: "cannot create witness temp file: ${e.msg}" },
     }
-    let pb: [u8] = payload
     let write_res = try {
-        bspent.runtime.os.write_fd_all(tmp, pb)?
+        bspent.runtime.os.write_fd_all(tmp, payload.view_of())?
         bspent.runtime.os.fsync_fd(tmp)?
     }
     bspent.runtime.os.close_fd_quiet(move tmp)

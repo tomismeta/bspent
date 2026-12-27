@@ -79,9 +79,9 @@ jobs:
         run: |
           set -o pipefail
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
-          grep -Fq "executed=56 passed=56 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test.log
           blood test -k "fuzz:" --seeds 0:250
-          blood test --guard=underflow
+          blood test --guard=underflow --timeout 180
 
       - name: Build release binary and verify minimal dynamic linkage
         run: |
@@ -137,7 +137,7 @@ jobs:
           blood test -k "barrier-held" --tsan
 
   blood-macos:
-    runs-on: macos-15
+    runs-on: macos-26
     permissions:
       contents: read
     steps:
@@ -172,7 +172,7 @@ jobs:
           blood check --all-errors
           blood lint core/ config/ runtime/ cli/
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test-macos.log
-          grep -Fq "executed=56 passed=56 failed=0 skipped=0 refused=0" /tmp/blood-test-macos.log
+          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test-macos.log
           blood build bspent.cli.main --opt z --lto full -o ./bspent
           ./bspent --version
           test "$(lipo -archs ./bspent)" = "arm64"

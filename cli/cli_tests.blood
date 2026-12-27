@@ -204,7 +204,7 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
                 let _ = try std.sys.Fs.remove_tree(anchor)
                 let _ = try std.sys.Fs.remove_tree(decoy)
             }
-            let toml_s: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nsuccess_statuses = [201]\nresponse = \"json\"\n"
+            let toml_s: str = "[target]\norigin = \"https://api.example.com\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nsuccess_statuses = [201]\nresponse = \"json\"\n"
             write_file_in_dir(root, "target.toml", toml_s, 0o600u32)?
             let st = bspent.runtime.store.AuthorityStore.init(root, "https://api.example.com", "unbound", .Some(anchor.clone()))?
             bspent.runtime.store.AuthorityStore.close(move st)
@@ -227,7 +227,7 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
             }
             let sentinel1: str = "topsecret-sentinel-alpha-918273645"
             let sentinel2: str = "rotated-sentinel-bravo-564738291"
-            let toml_s: str = "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Authorization\"\nprefix = \"Bearer \"\ncredential_file = \"token.secret\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nbody_required = [\"note\"]\nbody_allowed = [\"note\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n"
+            let toml_s: str = "[target]\norigin = \"https://api.example.com\"\n[target.auth]\nheader = \"Authorization\"\nprefix = \"Bearer \"\ncredential_file = \"token.secret\"\n[routes.fire]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/fire\"\nbody_required = [\"note\"]\nbody_allowed = [\"note\"]\nsuccess_statuses = [201]\nresponse = \"json\"\n"
             write_file_in_dir(root, "target.toml", toml_s, 0o600u32)?
             write_file_in_dir(root, "token.secret", sentinel1, 0o600u32)?
 
@@ -311,5 +311,117 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
                 assert !file_contains_bytes(check_path, sentinel2)
             }
         }
+    }
+}
+
+test "cli v0.0.3: approve/deny/inspect/list/preview parsers, structured config_error & approval custody refusal" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        // 1. Help & parser checks for approve, deny, inspect --approval-ref, list --pending-approvals
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["approve", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--confirm")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["deny", "--help"]) == 0u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--reason")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "approve", "apr-1"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--confirm")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "approve", "apr-1", "--confirm", "--wait", "121"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("0..=120")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "deny", "apr-1", "--reason", "   "]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("non-blank")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "deny", "apr-1", "--reason", "bad\nline"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("control characters")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "list", "--unresolved", "--pending-approvals"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("cannot be combined")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "inspect", "wk-1", "--approval-ref", "apr-1"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("not both")
+
+        // 2. Structured config_error rejecting unversioned target.toml with legacy `schema = 1`
+        let (root, anchor) = make_tmp_root("v003_cli")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(root)
+            let _ = try std.sys.Fs.remove_tree(anchor)
+        }
+        write_file_in_dir(root, "target.toml", "schema = 1\n[target]\norigin = \"https://api.example.com\"\n[routes.p]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/p\"\nsuccess_statuses = [200]\nresponse = \"json\"\n", 0o600u32)?
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "check"]) == 1u8
+        let cfg_err_out: str = std.sys.Stdio.Capture.stdout_text()?
+        assert cfg_err_out.contains("\"status\":\"config_error\"")
+        assert cfg_err_out.contains("\"field\":")
+        assert cfg_err_out.contains("\"reason\":")
+
+        // 3. preview --work-key with C1 bounds, C2 template, C3 allowance & C4 approval preview
+        let uid: u32 = bspent.runtime.os.euid()?
+        let cfg_approval: str = "[target]\norigin = \"https://api.example.com\"\noperator_uid = ${uid}\n[target.auth]\ncredential_file = \"credential\"\n[allowance.admissions]\nlimit = 10\n[allowance.sum]\nfield = \"amount\"\nunit_field = \"currency\"\nunit_value = \"usd\"\nlimit = 5000\n[routes.pay]\nkind = \"mutation\"\nmethod = \"POST\"\npath = \"/pay\"\nbody_required = [\"amount\", \"currency\", \"order_id\"]\nbody_allowed = [\"amount\", \"currency\", \"order_id\"]\nsuccess_statuses = [201]\nresponse = \"json\"\nwork_key_template = \"pay:{order_id}\"\n[routes.pay.body_bounds]\namount = { min_int = 10, max_int = 1000 }\ncurrency = { enum = [\"usd\"] }\norder_id = { max_bytes = 32 }\n[routes.pay.approval]\nabove = { field = \"amount\", value = 500 }\nttl_secs = 600\n[routes.get_pay]\nkind = \"read\"\nsafe_read = true\nmethod = \"GET\"\npath = \"/pay\"\nsuccess_statuses = [200]\nresponse = \"json\"\n"
+        write_file_in_dir(root, "target.toml", cfg_approval, 0o600u32)?
+        write_file_in_dir(root, "credential", "sk_test_cli_v003_secret", 0o400u32)?
+
+        // Valid preview above approval threshold
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "preview", "pay", "--work-key", "pay:ord-1", "--json", "{\"amount\":700,\"currency\":\"usd\",\"order_id\":\"ord-1\"}"]) == 0u8
+        let prev_ok: str = std.sys.Stdio.Capture.stdout_text()?
+        assert prev_ok.contains("\"work_key_validation\":\"matched\"")
+        assert prev_ok.contains("\"required\":true")
+        assert prev_ok.contains("\"ttl_secs\":600")
+        assert prev_ok.contains("\"debit\":700")
+        assert prev_ok.contains("\"unit_value\":\"usd\"")
+
+        // Mismatched work_key_template -> exit 1 work_key_mismatch with {"route":"pay"}
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "preview", "pay", "--work-key", "pay:wrong", "--json", "{\"amount\":100,\"currency\":\"usd\",\"order_id\":\"ord-1\"}"]) == 1u8
+        let prev_mm: str = std.sys.Stdio.Capture.stdout_text()?
+        assert prev_mm.contains("\"status\":\"work_key_mismatch\"")
+        assert prev_mm.contains("\"route\":\"pay\"")
+
+        // Out of bounds amount -> exit 1 body_bound_violation
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "preview", "pay", "--work-key", "pay:ord-1", "--json", "{\"amount\":2000,\"currency\":\"usd\",\"order_id\":\"ord-1\"}"]) == 1u8
+        let prev_bb: str = std.sys.Stdio.Capture.stdout_text()?
+        assert prev_bb.contains("\"status\":\"body_bound_violation\"")
+
+        // --work-key on read route rejected -> exit 1
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "preview", "get_pay", "--work-key", "k1"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\":\"invalid_arguments\"")
+
+        // 4. Single-UID 0700 root with [routes.pay.approval] MUST fail closed on BOTH check and init
+        //    with ZERO DB files created on refused init!
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "check"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("approval_requires_distinct_agent_uid")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", root.clone(), "init"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("approval_requires_distinct_agent_uid")
+        assert !(std.sys.Fs.exists("${root}/effects.sqlite3")?)
     }
 }

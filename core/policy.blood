@@ -228,3 +228,326 @@ pub fn evaluate_binding_activation(input: ActivationCheckInput) -> ActivationDec
         },
     }
 }
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum BoundScalarKindCore {
+    Integer,
+    Boolean,
+    String,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct BoundConfigCore {
+    pub min_int: Option<i64>,
+    pub max_int: Option<i64>,
+    pub max_bytes: Option<u64>,
+    pub enum_present: bool,
+    pub enum_kind: Option<BoundScalarKindCore>,
+    pub enum_len: u64,
+    pub enum_has_mixed_types: bool,
+    pub enum_has_duplicates: bool,
+    pub enum_all_in_range: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum BoundInputCore {
+    StrictInt(i64),
+    FloatOrOutOfRangeNumber,
+    Bool(bool),
+    StrLen(u64),
+    Null,
+    Compound,
+}
+
+pub fn validate_body_bound_config_core(
+    cfg: BoundConfigCore,
+    max_frame_bytes: u64,
+) -> Result<BoundScalarKindCore, str> {
+    let has_int: bool = (cfg.min_int is .Some(_)) || (cfg.max_int is .Some(_))
+    let has_max_bytes: bool = cfg.max_bytes is .Some(_)
+    if !has_int && !has_max_bytes && !cfg.enum_present {
+        return .Err("empty_body_bound")
+    }
+    if (cfg.min_int is .Some(lo)) && (cfg.max_int is .Some(hi)) && lo > hi {
+        return .Err("invalid_int_range")
+    }
+    if (cfg.max_bytes is .Some(mb)) && (mb == 0u64 || mb > max_frame_bytes) {
+        return .Err("invalid_max_bytes")
+    }
+    if has_int && has_max_bytes {
+        return .Err("contradictory_body_bound")
+    }
+    if cfg.enum_present {
+        if cfg.enum_len == 0u64 {
+            return .Err("empty_enum")
+        }
+        if cfg.enum_has_mixed_types {
+            return .Err("mixed_type_enum")
+        }
+        if cfg.enum_has_duplicates {
+            return .Err("duplicate_enum_value")
+        }
+        let .Some(kind) = cfg.enum_kind else {
+            return .Err("empty_enum")
+        }
+        if has_int && !(kind is .Integer) {
+            return .Err("contradictory_body_bound")
+        }
+        if has_max_bytes && !(kind is .String) {
+            return .Err("contradictory_body_bound")
+        }
+        if !cfg.enum_all_in_range {
+            return match kind {
+                .Integer => .Err("enum_outside_int_bounds"),
+                .String => .Err("enum_exceeds_max_bytes"),
+                .Boolean => .Err("contradictory_body_bound"),
+            }
+        }
+        return .Ok(kind)
+    }
+    if has_int {
+        .Ok(.Integer)
+    } else {
+        .Ok(.String)
+    }
+}
+
+@derive(Eq, Hash, Show)
+pub struct BodyBoundCheckInput {
+    pub kind: BoundScalarKindCore,
+    pub min_int: Option<i64>,
+    pub max_int: Option<i64>,
+    pub max_bytes: Option<u64>,
+    pub enum_present: bool,
+    pub enum_matched: bool,
+    pub input: BoundInputCore,
+}
+
+pub fn check_body_bound_value_core(c: BodyBoundCheckInput) -> bool {
+    match (c.kind, c.input) {
+        (.Integer, .StrictInt(v)) => {
+            if (c.min_int is .Some(lo)) && v < lo {
+                return false
+            }
+            if (c.max_int is .Some(hi)) && v > hi {
+                return false
+            }
+            !c.enum_present || c.enum_matched
+        },
+        (.String, .StrLen(len)) => {
+            if (c.max_bytes is .Some(mb)) && len > mb {
+                return false
+            }
+            !c.enum_present || c.enum_matched
+        },
+        (.Boolean, .Bool(_)) => c.enum_present && c.enum_matched,
+        _ => false,
+    }
+}
+
+pub fn is_template_terminator_byte(b: u8) -> bool {
+    let is_alnum: bool = (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+    b >= 0x21u8 && b <= 0x7Eu8 && !is_alnum && b != 123u8 && b != 125u8
+}
+
+pub fn is_valid_template_value_bytes(bytes: [u8], terminator: Option<u8>) -> bool {
+    if bytes.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return false
+        }
+        if (terminator is .Some(t)) && b == t {
+            return false
+        }
+    }
+    true
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum AllowanceCheckCore {
+    Allowed {
+        next_admission_seq: i64,
+        next_sum_used: i64,
+    },
+    AdmissionLimitExceeded,
+    SumLimitExceeded,
+}
+
+priv fn checked_add_i64_nonneg(a: i64, b: i64) -> Option<i64> {
+    if a < 0i64 || b < 0i64 {
+        return .None
+    }
+    if a > std.i64.MAX - b {
+        .None
+    } else {
+        .Some(a + b)
+    }
+}
+
+pub fn check_allowance_debit_core(
+    admission_seq: i64,
+    admissions_limit: Option<i64>,
+    sum_used: i64,
+    sum_limit: Option<i64>,
+    sum_debit: i64,
+) -> AllowanceCheckCore {
+    if admission_seq < 0i64 || sum_used < 0i64 || sum_debit < 0i64 {
+        return .SumLimitExceeded
+    }
+    let .Some(next_adm) = checked_add_i64_nonneg(admission_seq, 1i64) else {
+        return .AdmissionLimitExceeded
+    }
+    if (admissions_limit is .Some(lim)) && (lim < 0i64 || next_adm > lim) {
+        return .AdmissionLimitExceeded
+    }
+    let .Some(next_sum) = checked_add_i64_nonneg(sum_used, sum_debit) else {
+        return .SumLimitExceeded
+    }
+    if (sum_limit is .Some(lim)) && (lim < 0i64 || next_sum > lim) {
+        return .SumLimitExceeded
+    }
+    .Allowed {
+        next_admission_seq: next_adm,
+        next_sum_used: next_sum,
+    }
+}
+
+pub fn allowance_remaining_core(used: i64, limit: i64) -> i64 {
+    if limit <= used { 0i64 } else { limit - used }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ApprovalRequirementCore {
+    NotRequired,
+    RequiredUnconditional,
+    RequiredThreshold,
+    MissingThresholdValue,
+}
+
+pub fn evaluate_approval_requirement_core(
+    has_approval_config: bool,
+    above_threshold: Option<i64>,
+    field_value: Option<i64>,
+) -> ApprovalRequirementCore {
+    if !has_approval_config {
+        return .NotRequired
+    }
+    match above_threshold {
+        .None => .RequiredUnconditional,
+        .Some(threshold) => match field_value {
+            .None => .MissingThresholdValue,
+            .Some(v) => if v > threshold { .RequiredThreshold } else { .NotRequired },
+        },
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ApprovalDecisionAuthInput {
+    pub configured_operator_uid: Option<u32>,
+    pub peer_uid: u32,
+    pub caller_uid: u32,
+    pub two_uid_custody: bool,
+    pub credential_custody: bool,
+}
+
+pub fn authorize_approval_decision_core(input: ApprovalDecisionAuthInput) -> bool {
+    if !input.two_uid_custody || !input.credential_custody || input.peer_uid == 0u32 || input.peer_uid == input.caller_uid {
+        return false
+    }
+    match input.configured_operator_uid {
+        .Some(op) => op == input.peer_uid,
+        .None => false,
+    }
+}
+
+pub fn agent_mutation_allowed_on_approval_authority_core(
+    has_any_approval_route: bool,
+    controller_uid: u32,
+    operator_uid: Option<u32>,
+    peer_uid: u32,
+) -> bool {
+    if !has_any_approval_route {
+        return true
+    }
+    if peer_uid == controller_uid {
+        return false
+    }
+    match operator_uid {
+        .Some(op) => op != peer_uid,
+        .None => true,
+    }
+}
+
+pub fn effective_now_core(
+    wall_now: i64,
+    durable_high_water: i64,
+    anchor_unix: i64,
+    elapsed_mono_secs: u64,
+) -> i64 {
+    let elapsed_i64: i64 = if elapsed_mono_secs > std.i64.MAX.to_u64() {
+        std.i64.MAX
+    } else {
+        elapsed_mono_secs.to_i64()
+    }
+    let mono_now: i64 = if anchor_unix > 0i64 && anchor_unix > std.i64.MAX - elapsed_i64 {
+        std.i64.MAX
+    } else {
+        anchor_unix + elapsed_i64
+    }
+    let m1: i64 = if wall_now >= durable_high_water { wall_now } else { durable_high_water }
+    if m1 >= mono_now { m1 } else { mono_now }
+}
+
+pub fn is_approval_expired_core(effective_now: i64, expires_at_unix: i64) -> bool {
+    effective_now >= expires_at_unix
+}
+
+pub fn detect_backward_clock_step_core(prev_ref_unix: i64, wall_now: i64) -> bool {
+    if wall_now <= 0i64 {
+        return true
+    }
+    if prev_ref_unix <= wall_now {
+        return false
+    }
+    let diff: u64 = if prev_ref_unix >= 0i64 {
+        (prev_ref_unix - wall_now).to_u64()
+    } else {
+        0u64
+    }
+    diff > 5u64
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum StoredApprovalStateCore {
+    Pending,
+    Denied,
+    Invalidated,
+}
+
+pub fn StoredApprovalStateCore.as_str(s: StoredApprovalStateCore) -> str {
+    match s {
+        .Pending => "pending",
+        .Denied => "denied",
+        .Invalidated => "invalidated",
+    }
+}
+
+pub fn StoredApprovalStateCore.parse(s: str) -> Option<StoredApprovalStateCore> {
+    if s == "pending" { return .Some(.Pending) }
+    if s == "denied" { return .Some(.Denied) }
+    if s == "invalidated" { return .Some(.Invalidated) }
+    .None
+}
+
+pub fn resume_stored_approval_state_core(stored: StoredApprovalStateCore) -> StoredApprovalStateCore {
+    match stored {
+        .Pending => .Invalidated,
+        .Denied => .Denied,
+        .Invalidated => .Invalidated,
+    }
+}

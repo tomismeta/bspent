@@ -1,0 +1,642 @@
+namespace bspent.runtime.approval
+
+pub const MAX_PENDING_APPROVALS: u64 = 64u64
+pub const MAX_RETAINED_APPROVALS: u64 = 128u64
+pub const MAX_APPROVAL_FROZEN_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const MAX_APPROVAL_ROW_BYTES: u64 = 256u64 * 1024u64
+pub const MAX_APPROVAL_REASON_BYTES: u64 = 512u64
+
+@derive(Eq, Show)
+pub struct ApprovalDecodeError {
+    pub msg: str,
+}
+
+@derive(Eq, Show)
+pub struct FrozenRequest {
+    pub work_id: str,
+    pub revision: i64,
+    pub prior_attempt_ref: Option<str>,
+    pub binding_fp: str,
+    pub credential_fp: str,
+    pub intent_digest: str,
+    pub sum_debit: i64,
+    pub threshold: Option<bspent.config.target.FieldThreshold>,
+    pub canonical_params: str,
+    pub projection: bspent.config.route.RequestProjection,
+}
+
+@derive(Eq, Show)
+pub struct ApprovalRow {
+    pub approval_ref: str,
+    pub work_key: str,
+    pub route: str,
+    pub caller_uid: u32,
+    pub params_digest: str,
+    pub policy_digest: str,
+    pub frozen_request_digest: str,
+    pub frozen_request_json: str,
+    pub state: str,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub decided_at_unix: Option<i64>,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct ApprovalSummary {
+    pub approval_ref: str,
+    pub route: str,
+    pub state: str,
+    pub expires_at_unix: i64,
+    pub decided_at_unix: Option<i64> = .None,
+    pub operator_uid: Option<u32> = .None,
+    pub reason: Option<str> = .None,
+}
+
+pub fn ApprovalSummary.next_action(s: ApprovalSummary) -> bspent.core.work.NextAction {
+    if s.state == "pending" {
+        .Inspect
+    } else {
+        .OperatorRequired
+    }
+}
+
+@derive(Eq, Show)
+pub struct ApprovalListItem {
+    pub approval_ref: str,
+    pub work_key: str,
+    pub route: str,
+    pub caller_uid: u32,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub sum_debit: i64,
+}
+
+@derive(Eq, Show, Copy)
+pub struct ApprovalHealthStats {
+    pub pending_count: u64,
+    pub oldest_pending_age_secs: Option<u64>,
+    pub retained_count: u64,
+    pub frozen_bytes_used: u64,
+    pub non_evictable_count: u64,
+    pub non_evictable_bytes: u64,
+}
+
+@derive(Eq, Show)
+pub struct EvictionCandidate {
+    pub approval_ref: str,
+    pub state: str,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub byte_len: u64,
+}
+
+priv fn push_i64_bytes(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if v == std.i64.MIN {
+            (std.i64.MAX).to_u64() + 1u64
+        } else {
+            (-v).to_u64()
+        }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn push_opt_str_bytes(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_threshold_bytes(mut out: std.bytes.Bytes, opt: Option<bspent.config.target.FieldThreshold>) {
+    match opt {
+        .None => out.push_str("null"),
+        .Some(th) => {
+            out.push_str("{\"field\":")
+            std.json.push_str(mut out, th.field)
+            out.push_str(",\"value\":")
+            push_i64_bytes(mut out, th.value)
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Encodes `FrozenRequest` into exact canonical JSON and computes its domain-separated SHA-256 digest.
+pub fn encode_frozen_request_with_domain(frozen: FrozenRequest, domain: str) -> (str, str) {
+    let proj_json: str = frozen.projection.to_canonical_json()
+    let out = std.bytes.Bytes.with_capacity(384u64 + proj_json.len() + frozen.canonical_params.len())
+    out.push_str("{\"binding_fp\":")
+    std.json.push_str(mut out, frozen.binding_fp)
+    out.push_str(",\"canonical_params\":")
+    std.json.push_str(mut out, frozen.canonical_params)
+    out.push_str(",\"credential_fp\":")
+    std.json.push_str(mut out, frozen.credential_fp)
+    out.push_str(",\"intent_digest\":")
+    std.json.push_str(mut out, frozen.intent_digest)
+    out.push_str(",\"prior_attempt_ref\":")
+    push_opt_str_bytes(mut out, frozen.prior_attempt_ref)
+    out.push_str(",\"projection\":")
+    out.push_str(proj_json)
+    out.push_str(",\"revision\":")
+    push_i64_bytes(mut out, frozen.revision)
+    out.push_str(",\"sum_debit\":")
+    push_i64_bytes(mut out, frozen.sum_debit)
+    out.push_str(",\"threshold\":")
+    push_opt_threshold_bytes(mut out, frozen.threshold)
+    out.push_str(",\"work_id\":")
+    std.json.push_str(mut out, frozen.work_id)
+    out.push_byte('}')
+    let canon: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    let digest: str = bspent.core.json_strict.sha256_domain_hex_str(domain, canon)
+    (canon, digest)
+}
+
+pub fn encode_frozen_request(frozen: FrozenRequest) -> (str, str) {
+    encode_frozen_request_with_domain(frozen, "wf.frozen_request.v1")
+}
+
+priv fn dec_err(msg: str) -> ApprovalDecodeError {
+    ApprovalDecodeError { msg: msg.clone() }
+}
+
+priv fn json_req_str(obj: std.json.Value, key: str) -> str fails { ApprovalDecodeError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail dec_err("missing required string field '${key}'")
+    }
+    let std.json.Value.Str { value } = v.to_owned() else {
+        fail dec_err("field '${key}' must be a string")
+    }
+    value
+}
+
+priv fn json_opt_str(obj: std.json.Value, key: str) -> Option<str> fails { ApprovalDecodeError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail dec_err("missing required field '${key}'")
+    }
+    match v.to_owned() {
+        std.json.Value.Null => .None,
+        std.json.Value.Str { value } => .Some(value),
+        _ => fail dec_err("field '${key}' must be a string or null"),
+    }
+}
+
+priv fn json_req_i64(obj: std.json.Value, key: str) -> i64 fails { ApprovalDecodeError } {
+    let .Some(v) = obj.get_view(key) else {
+        fail dec_err("missing required integer field '${key}'")
+    }
+    match bspent.core.json_strict.strict_i64(v.to_owned()) {
+        .Some(n) => n,
+        .None => fail dec_err("field '${key}' must be a 64-bit integer"),
+    }
+}
+
+pub fn decode_request_projection_value(val: std.json.Value) -> bspent.config.route.RequestProjection fails { ApprovalDecodeError } {
+    let std.json.Value.Object { keys, .. } = val else {
+        fail dec_err("projection must be a JSON object")
+    }
+    if keys.len() != 7u64 {
+        fail dec_err("projection must have exactly 7 fields")
+    }
+    let enc_s: str = json_req_str(val, "body_encoding")?
+    let body_encoding: bspent.core.policy.BodyEncoding = if enc_s == "json" {
+        .Json
+    } else if enc_s == "form_urlencoded" {
+        .FormUrlencoded
+    } else if enc_s == "none" {
+        .None
+    } else {
+        fail dec_err("invalid projection.body_encoding '${enc_s}'")
+    }
+    let .Some(hv) = val.get_view("headers") else {
+        fail dec_err("projection missing headers")
+    }
+    let std.json.Value.Object { keys: hkeys, values: hvals } = hv.to_owned() else {
+        fail dec_err("projection.headers must be a JSON object")
+    }
+    let headers: Vec<(str, str)> = Vec.with_capacity(hkeys.len())
+    for i in 0u64..hkeys.len() {
+        let std.json.Value.Str { value: hval } = hvals[i] else {
+            fail dec_err("projection.headers values must be strings")
+        }
+        headers.push((hkeys[i].clone(), hval.clone()))
+    }
+    if headers.len() > 1u64 {
+        std.sort.sort_by_key(mut headers.items.slice_mut(0u64, headers.len()), |p| p.0.clone())
+    }
+    let idempotency_key: Option<str> = json_opt_str(val, "idempotency_key")?
+    let method: str = json_req_str(val, "method")?
+    let origin: str = json_req_str(val, "origin")?
+    let resolved_path: str = json_req_str(val, "resolved_path")?
+    let wire_body: Option<str> = json_opt_str(val, "wire_body")?
+    bspent.config.route.RequestProjection {
+        method,
+        origin,
+        resolved_path,
+        headers,
+        body_encoding,
+        wire_body,
+        idempotency_key,
+    }
+}
+
+pub fn decode_opt_threshold_value(val: std.json.Value) -> Option<bspent.config.target.FieldThreshold> fails { ApprovalDecodeError } {
+    match val {
+        std.json.Value.Null => .None,
+        std.json.Value.Object { keys, .. } => {
+            if keys.len() != 2u64 {
+                fail dec_err("threshold object must have exactly 2 fields")
+            }
+            let field: str = json_req_str(val, "field")?
+            let value: i64 = json_req_i64(val, "value")?
+            .Some(bspent.config.target.FieldThreshold { field, value })
+        },
+        _ => fail dec_err("threshold must be an object or null"),
+    }
+}
+
+/// Strictly decodes `frozen_request_json`, verifying bounded size, exact schema (no unknown
+/// fields), canonical JSON identity, and exact domain-separated SHA-256 digest equality.
+pub fn decode_and_verify_frozen_request_with_domain(
+    raw_json: str,
+    expected_digest: str,
+    domain: str,
+) -> FrozenRequest fails { ApprovalDecodeError } {
+    if raw_json.len() == 0u64 || raw_json.len() > MAX_APPROVAL_ROW_BYTES {
+        fail dec_err("frozen_request_json length ${raw_json.len()} out of bounds (1..=${MAX_APPROVAL_ROW_BYTES})")
+    }
+    let obj: std.json.Value = try {
+        bspent.core.json_strict.parse_strict_object(raw_json)?
+    } catch {
+        e => fail dec_err("corrupt frozen_request_json: ${e}"),
+    }
+    let std.json.Value.Object { keys, .. } = obj else {
+        fail dec_err("frozen_request_json must be a JSON object")
+    }
+    if keys.len() != 10u64 {
+        fail dec_err("corrupt FrozenRequest: expected exactly 10 fields, found ${keys.len()}")
+    }
+    let binding_fp: str = json_req_str(obj, "binding_fp")?
+    let canonical_params: str = json_req_str(obj, "canonical_params")?
+    let credential_fp: str = json_req_str(obj, "credential_fp")?
+    let intent_digest: str = json_req_str(obj, "intent_digest")?
+    let prior_attempt_ref: Option<str> = json_opt_str(obj, "prior_attempt_ref")?
+    let .Some(pv) = obj.get_view("projection") else {
+        fail dec_err("missing projection")
+    }
+    let projection = decode_request_projection_value(pv.to_owned())?
+    let revision: i64 = json_req_i64(obj, "revision")?
+    let sum_debit: i64 = json_req_i64(obj, "sum_debit")?
+    let .Some(tv) = obj.get_view("threshold") else {
+        fail dec_err("missing threshold")
+    }
+    let threshold = decode_opt_threshold_value(tv.to_owned())?
+    let work_id: str = json_req_str(obj, "work_id")?
+
+    let parsed = FrozenRequest {
+        work_id,
+        revision,
+        prior_attempt_ref,
+        binding_fp,
+        credential_fp,
+        intent_digest,
+        sum_debit,
+        threshold,
+        canonical_params,
+        projection,
+    }
+    let (canon, digest) = encode_frozen_request_with_domain(parsed, domain)
+    if canon != raw_json {
+        fail dec_err("noncanonical frozen_request_json detected")
+    }
+    if digest != expected_digest {
+        fail dec_err("frozen_request_digest mismatch detected")
+    }
+    parsed
+}
+
+pub fn decode_and_verify_frozen_request(
+    raw_json: str,
+    expected_digest: str,
+) -> FrozenRequest fails { ApprovalDecodeError } {
+    decode_and_verify_frozen_request_with_domain(raw_json, expected_digest, "wf.frozen_request.v1")?
+}
+
+/// Pure deterministic eviction planner enforcing non-evictable unexpired `'denied'` and `'pending'`
+/// rows, optionally excluding a replaceable row (`exclude_ref`) that will be deleted atomically
+/// only if capacity planning succeeds. Returns `.Some(refs_to_delete)` if capacity is achievable
+/// after evicting Tiers 1-2, or `.None` when non-evictable rows saturate count or frozen-byte caps.
+pub fn plan_approval_evictions_excluding(
+    rows: [EvictionCandidate],
+    effective_now: i64,
+    incoming_bytes: u64,
+    exclude_ref: Option<str>,
+) -> Option<Vec<str>> {
+    let cur_count: u64 = 0u64
+    let cur_bytes: u64 = 0u64
+    for i in 0u64..rows.len() {
+        if (exclude_ref is .Some(ex)) && rows[i].approval_ref == ex {
+            continue
+        }
+        cur_count += 1u64
+        let sz: u64 = rows[i].byte_len
+        cur_bytes = if cur_bytes > std.u64.MAX - sz { std.u64.MAX } else { cur_bytes + sz }
+    }
+    let total_with_in: u64 = if cur_bytes > std.u64.MAX - incoming_bytes { std.u64.MAX } else { cur_bytes + incoming_bytes }
+    if cur_count < MAX_RETAINED_APPROVALS && total_with_in <= MAX_APPROVAL_FROZEN_BYTES {
+        return .Some([])
+    }
+
+    // Tier 1: expired 'pending' OR any 'invalidated'
+    // Tier 2: expired 'denied'
+    // Non-evictable: unexpired 'pending' AND unexpired 'denied'
+    let candidates: Vec<(u8, i64, str, u64)> = []
+    for i in 0u64..rows.len() {
+        let r = rows[i]
+        if (exclude_ref is .Some(ex)) && r.approval_ref == ex {
+            continue
+        }
+        let expired: bool = bspent.core.policy.is_approval_expired_core(effective_now, r.expires_at_unix)
+        let tier_opt: Option<u8> = if r.state == "invalidated" {
+            .Some(1u8)
+        } else if r.state == "pending" {
+            if expired { .Some(1u8) } else { .None }
+        } else if r.state == "denied" {
+            if expired { .Some(2u8) } else { .None }
+        } else {
+            .Some(1u8)
+        }
+        if tier_opt is .Some(t) {
+            candidates.push((t, r.created_at_unix, r.approval_ref.clone(), r.byte_len))
+        }
+    }
+
+    // Deterministic insertion sort by (tier ASC, created_at_unix ASC, approval_ref ASC)
+    // (N <= MAX_RETAINED_APPROVALS = 128, zero allocations).
+    let n: u64 = candidates.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j: u64 = i
+        while j > 0u64 {
+            let a = candidates[j - 1u64]
+            let b = candidates[j]
+            let swap: bool = if a.0 != b.0 {
+                a.0 > b.0
+            } else if a.1 != b.1 {
+                a.1 > b.1
+            } else {
+                a.2 > b.2
+            }
+            if !swap { break }
+            candidates.swap(j - 1u64, j)
+            j -= 1u64
+        }
+        i += 1u64
+    }
+
+    let to_delete: Vec<str> = []
+    for ci in 0u64..candidates.len() {
+        let after_in: u64 = if cur_bytes > std.u64.MAX - incoming_bytes { std.u64.MAX } else { cur_bytes + incoming_bytes }
+        if cur_count < MAX_RETAINED_APPROVALS && after_in <= MAX_APPROVAL_FROZEN_BYTES {
+            break
+        }
+        to_delete.push(candidates[ci].2.clone())
+        if cur_count > 0u64 { cur_count -= 1u64 }
+        let sz: u64 = candidates[ci].3
+        cur_bytes = if cur_bytes >= sz { cur_bytes - sz } else { 0u64 }
+    }
+
+    let final_in: u64 = if cur_bytes > std.u64.MAX - incoming_bytes { std.u64.MAX } else { cur_bytes + incoming_bytes }
+    if cur_count < MAX_RETAINED_APPROVALS && final_in <= MAX_APPROVAL_FROZEN_BYTES {
+        .Some(to_delete)
+    } else {
+        .None
+    }
+}
+
+pub fn plan_approval_evictions(
+    rows: [EvictionCandidate],
+    effective_now: i64,
+    incoming_bytes: u64,
+) -> Option<Vec<str>> {
+    plan_approval_evictions_excluding(rows, effective_now, incoming_bytes, .None)
+}
+
+/// Canonical evidence metadata JSON persisted on `evidence(kind='approval_consumed')`.
+pub fn consumed_approval_metadata_json(row: ApprovalRow, frozen: FrozenRequest) -> str {
+    let proj_json: str = frozen.projection.to_canonical_json()
+    let out = std.bytes.Bytes.with_capacity(256u64 + proj_json.len())
+    out.push_str("{\"created_at_unix\":")
+    push_i64_bytes(mut out, row.created_at_unix)
+    out.push_str(",\"expires_at_unix\":")
+    push_i64_bytes(mut out, row.expires_at_unix)
+    out.push_str(",\"prior_attempt_ref\":")
+    push_opt_str_bytes(mut out, frozen.prior_attempt_ref)
+    out.push_str(",\"projection\":")
+    out.push_str(proj_json)
+    out.push_str(",\"threshold\":")
+    push_opt_threshold_bytes(mut out, frozen.threshold)
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Formats `ApprovalSummary` for composite `inspect <work_key>` (omits `None` private denial fields).
+pub fn format_approval_summary_json(s: ApprovalSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"approval_ref\":")
+    std.json.push_str(mut out, s.approval_ref)
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, s.route)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, s.state)
+    out.push_str(",\"expires_at_unix\":")
+    push_i64_bytes(mut out, s.expires_at_unix)
+    if s.decided_at_unix is .Some(d) {
+        out.push_str(",\"decided_at_unix\":")
+        push_i64_bytes(mut out, d)
+    }
+    if s.operator_uid is .Some(op) {
+        out.push_str(",\"operator_uid\":")
+        out.push_u64(op.to_u64())
+    }
+    if s.reason is .Some(r) {
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, r)
+    }
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Writes one `ApprovalListItem` into JSON bytes for `list --admin --pending-approvals`.
+pub fn write_approval_list_item_json(item: ApprovalListItem, mut out: std.bytes.Bytes) {
+    out.push_str("{\"approval_ref\":")
+    std.json.push_str(mut out, item.approval_ref)
+    out.push_str(",\"work_key\":")
+    std.json.push_str(mut out, item.work_key)
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, item.route)
+    out.push_str(",\"caller_uid\":")
+    out.push_u64(item.caller_uid.to_u64())
+    out.push_str(",\"created_at_unix\":")
+    push_i64_bytes(mut out, item.created_at_unix)
+    out.push_str(",\"expires_at_unix\":")
+    push_i64_bytes(mut out, item.expires_at_unix)
+    out.push_str(",\"sum_debit\":")
+    push_i64_bytes(mut out, item.sum_debit)
+    out.push_byte('}')
+}
+
+/// Formats `RequestProjection` as the admin approval inspect `"request"` object (`method`, `origin`,
+/// `path`, `headers`, `body_encoding`, `body`, `idempotency_key`).
+pub fn write_approval_request_view_json(proj: bspent.config.route.RequestProjection, mut out: std.bytes.Bytes) {
+    let hdrs = proj.headers.clone()
+    if hdrs.len() > 1u64 {
+        std.sort.sort_by_key(mut hdrs.items.slice_mut(0u64, hdrs.len()), |h| h.0.clone())
+    }
+    let enc_s: str = match proj.body_encoding {
+        .Json => "\"json\"",
+        .FormUrlencoded => "\"form_urlencoded\"",
+        .None => "\"none\"",
+    }
+    out.push_str("{\"body\":")
+    push_opt_str_bytes(mut out, proj.wire_body)
+    out.push_str(",\"body_encoding\":")
+    out.push_str(enc_s)
+    out.push_str(",\"headers\":{")
+    for i in 0u64..hdrs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        std.json.push_str(mut out, hdrs[i].0)
+        out.push_byte(':')
+        std.json.push_str(mut out, hdrs[i].1)
+    }
+    out.push_str("},\"idempotency_key\":")
+    push_opt_str_bytes(mut out, proj.idempotency_key)
+    out.push_str(",\"method\":")
+    std.json.push_str(mut out, proj.method)
+    out.push_str(",\"origin\":")
+    std.json.push_str(mut out, proj.origin)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, proj.resolved_path)
+    out.push_byte('}')
+}
+
+pub struct ConsumedApprovalAttemptView {
+    pub attempt_ref: str,
+    pub state_str: str,
+    pub disposition_str: str,
+    pub receipt_json: Option<str>,
+    pub acceptance_id: Option<str>,
+}
+
+pub struct ApprovalInspectRenderInput {
+    pub approval_ref: str,
+    pub state_str: str,
+    pub work_key: str,
+    pub route: str,
+    pub caller_uid: u32,
+    pub revision: i64,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+    pub decided_at_unix: Option<i64>,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<str>,
+    pub sum_debit: i64,
+    pub sum_unit_value: Option<str>,
+    pub prior_attempt_ref: Option<str>,
+    pub threshold: Option<bspent.config.target.FieldThreshold>,
+    pub projection: bspent.config.route.RequestProjection,
+    pub consumed_attempt: Option<ConsumedApprovalAttemptView>,
+}
+
+priv fn render_approval_inspect_admin_json(inp: ApprovalInspectRenderInput, omit_receipt: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"allowance\":{\"admissions\":{\"debit\":1},\"sum\":")
+    match inp.sum_unit_value {
+        .None => out.push_str("null"),
+        .Some(uv) => {
+            out.push_str("{\"debit\":")
+            push_i64_bytes(mut out, inp.sum_debit)
+            out.push_str(",\"unit_value\":")
+            std.json.push_str(mut out, uv)
+            out.push_byte('}')
+        },
+    }
+    out.push_str("},\"approval_ref\":")
+    std.json.push_str(mut out, inp.approval_ref)
+    if inp.consumed_attempt is .Some(att) {
+        out.push_str(",\"attempt\":{\"acceptance_id\":")
+        push_opt_str_bytes(mut out, att.acceptance_id)
+        out.push_str(",\"attempt_ref\":")
+        std.json.push_str(mut out, att.attempt_ref)
+        out.push_str(",\"disposition\":")
+        std.json.push_str(mut out, att.disposition_str)
+        out.push_str(",\"receipt\":")
+        if omit_receipt {
+            out.push_str("null,\"receipt_omitted\":true")
+        } else {
+            match att.receipt_json {
+                .Some(rj) => out.push_str(rj),
+                .None => out.push_str("null"),
+            }
+        }
+        out.push_str(",\"state\":")
+        std.json.push_str(mut out, att.state_str)
+        out.push_byte('}')
+    }
+    out.push_str(",\"caller_uid\":")
+    out.push_u64(inp.caller_uid.to_u64())
+    out.push_str(",\"created_at_unix\":")
+    push_i64_bytes(mut out, inp.created_at_unix)
+    if inp.decided_at_unix is .Some(dec) {
+        out.push_str(",\"decided_at_unix\":")
+        push_i64_bytes(mut out, dec)
+    }
+    out.push_str(",\"expires_at_unix\":")
+    push_i64_bytes(mut out, inp.expires_at_unix)
+    if inp.operator_uid is .Some(op) {
+        out.push_str(",\"operator_uid\":")
+        out.push_u64(op.to_u64())
+    }
+    if inp.prior_attempt_ref is .Some(pa) {
+        out.push_str(",\"prior_attempt_ref\":")
+        std.json.push_str(mut out, pa)
+    }
+    if inp.reason is .Some(rsn) {
+        out.push_str(",\"reason\":")
+        std.json.push_str(mut out, rsn)
+    }
+    out.push_str(",\"request\":")
+    write_approval_request_view_json(inp.projection, mut out)
+    out.push_str(",\"revision\":")
+    push_i64_bytes(mut out, inp.revision)
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, inp.route)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, inp.state_str)
+    if inp.threshold is .Some(th) {
+        out.push_str(",\"threshold\":{\"field\":")
+        std.json.push_str(mut out, th.field)
+        out.push_str(",\"value\":")
+        push_i64_bytes(mut out, th.value)
+        out.push_byte('}')
+    }
+    out.push_str(",\"work_key\":")
+    std.json.push_str(mut out, inp.work_key)
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Renders the exact admin `inspect <approval_ref> --admin` payload for both live and consumed approvals.
+/// If a large consumed receipt would exceed the IPC reply frame headroom, omits only the receipt
+/// with `"receipt_omitted":true` while preserving `attempt.state` and `disposition`.
+pub fn format_approval_inspect_admin_json(inp: ApprovalInspectRenderInput) -> str {
+    let full: str = render_approval_inspect_admin_json(inp, false)
+    if full.len() > 1_400_000u64 && (inp.consumed_attempt is .Some(att)) && (att.receipt_json is .Some(_)) {
+        return render_approval_inspect_admin_json(inp, true)
+    }
+    full
+}

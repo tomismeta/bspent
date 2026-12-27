@@ -471,6 +471,71 @@ priv fn hot_path_zero_alloc_check() -> bool {
     let s3 = s2.next_state.submit_call(1u8)
     let s4 = s2.next_state.submit_call(2u8)
 
+    // 11. C1-C4 pure policy & linear approval capability chain (zero heap allocations!)
+    let b_cfg = bspent.core.policy.validate_body_bound_config_core(bspent.core.policy.BoundConfigCore {
+        min_int: .Some(1i64),
+        max_int: .Some(5000i64),
+        max_bytes: .None,
+        enum_present: false,
+        enum_len: 0u64,
+        enum_kind: .None,
+        enum_has_mixed_types: false,
+        enum_has_duplicates: false,
+        enum_all_in_range: true,
+    }, 262_144u64)
+    let b_chk: bool = bspent.core.policy.check_body_bound_value_core(bspent.core.policy.BodyBoundCheckInput {
+        kind: .Integer,
+        min_int: .Some(1i64),
+        max_int: .Some(5000i64),
+        max_bytes: .None,
+        enum_present: false,
+        enum_matched: false,
+        input: .StrictInt(2500i64),
+    })
+    let tmpl_ok: bool = bspent.core.policy.is_template_terminator_byte(':')
+        && bspent.core.policy.is_valid_template_value_bytes(b"inv_42", .Some(':'))
+        && !bspent.core.policy.is_valid_template_value_bytes(b"inv:42", .Some(':'))
+    let allow_ok = bspent.core.policy.check_allowance_debit_core(0i64, .Some(10i64), 100i64, .Some(500i64), 250i64)
+    let allow_rem: i64 = bspent.core.policy.allowance_remaining_core(350i64, 500i64)
+    let appr_req = bspent.core.policy.evaluate_approval_requirement_core(true, .Some(1000i64), .Some(2500i64))
+    let appr_auth: bool = bspent.core.policy.authorize_approval_decision_core(bspent.core.policy.ApprovalDecisionAuthInput {
+        configured_operator_uid: .Some(2000u32),
+        peer_uid: 2000u32,
+        caller_uid: 1000u32,
+        two_uid_custody: true,
+        credential_custody: true,
+    })
+    let ag_ok: bool = bspent.core.policy.agent_mutation_allowed_on_approval_authority_core(true, 500u32, .Some(2000u32), 1000u32)
+        && !bspent.core.policy.agent_mutation_allowed_on_approval_authority_core(true, 500u32, .Some(2000u32), 2000u32)
+    let eff_now: i64 = bspent.core.policy.effective_now_core(1_700_000_000i64, 1_700_000_010i64, 1_700_000_000i64, 5u64)
+    let exp_ok: bool = !bspent.core.policy.is_approval_expired_core(eff_now, 1_700_000_011i64)
+        && bspent.core.policy.is_approval_expired_core(eff_now, 1_700_000_010i64)
+    let back_step: bool = bspent.core.policy.detect_backward_clock_step_core(1_700_000_010i64, 1_700_000_000i64)
+        && !bspent.core.policy.detect_backward_clock_step_core(1_700_000_010i64, 1_700_000_005i64)
+    let res_st = bspent.core.policy.resume_stored_approval_state_core(.Pending)
+    let pa = bspent.core.work.evaluate_phase_a_precedence(bspent.core.work.PhaseAPrecedenceInput {
+        work_exists: true,
+        caller_matches: true,
+        route_and_params_match: true,
+        disposition: .Accepted,
+        new_policy_allows: false,
+    })
+    let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
+        state: .Pending,
+        expired: false,
+        operator_distinct: true,
+        policy_and_digest_match: true,
+        allowance_ok: true,
+        lifecycle_running: true,
+        clock_discontinuity: false,
+        action: .Approve,
+    })
+    let pend_cap = bspent.core.work.PendingApproval.begin(1000u32, 0u32)
+    let appr_cap = bspent.core.work.PendingApproval.approve(move pend_cap, 1u64, 2000u32)
+    let tk_cap = bspent.core.work.ApprovedDispatch.into_write_ticket(move appr_cap)
+    let ls_cap = bspent.core.work.WriteTicket.dispatch_wire(move tk_cap)
+    let st_cap = bspent.core.work.DispatchedLease.settle(move ls_cap, .ValidResponse { receipt_fp: .Some(1u64) }, false)
+
     (e2 is .Accepted { .. })
         && (e3 is .Disputed)
         && (disp is .Accepted)
@@ -490,9 +555,23 @@ priv fn hot_path_zero_alloc_check() -> bool {
         && s3.reply.replayed
         && !s3.reply.wire_dispatched
         && s4.reply.exit_code == 3u8
+        && (b_cfg is .Ok(.Integer))
+        && b_chk
+        && tmpl_ok
+        && (allow_ok is .Allowed { next_admission_seq: 1i64, next_sum_used: 350i64 })
+        && allow_rem == 150i64
+        && (appr_req is .RequiredThreshold)
+        && appr_auth
+        && ag_ok
+        && exp_ok
+        && back_step
+        && (res_st is .Invalidated)
+        && (pa is .ReplaySettled)
+        && tr.permitted_consumption
+        && st_cap.wire_sent
 }
 
-test "hot-path budget: all 10 pure core operations execute with zero heap allocations (@budget(max_heap_allocs: 0))" {
+test "hot-path budget: all 11 pure core & C1-C4 operations execute with zero heap allocations (@budget(max_heap_allocs: 0))" {
     assert hot_path_zero_alloc_check()
 }
 
@@ -551,4 +630,297 @@ test "traffic: authority-salted deterministic stagger & wall-clock discontinuity
     let (clean_big, dur_big) = bspent.core.traffic.decode_invalid_clock_restriction_marker(.Some("github_403_rate_limit:mono=999999"))
     assert clean_big == .Some("github_403_rate_limit")
     assert dur_big == bspent.core.traffic.MAX_RESTRICTION_SECS
+}
+
+test "C1-C4 formal laws: all 8 bounded proofs (bounds, template injectivity, allowance, approval threshold, two-UID, clock, Phase A, approval transitions)" {
+    // Proof 1: body_bounds strict i64, max_bytes, enum, and non-scalar rejection
+    let bad_inputs: Vec<bspent.core.policy.BoundInputCore> = [
+        .FloatOrOutOfRangeNumber,
+        .Null,
+        .Compound,
+        .StrLen(4u64),
+        .Bool(true),
+    ]
+    for bi in bad_inputs {
+        assert !bspent.core.policy.check_body_bound_value_core(bspent.core.policy.BodyBoundCheckInput {
+            kind: .Integer,
+            min_int: .Some(std.i64.MIN),
+            max_int: .Some(std.i64.MAX),
+            max_bytes: .None,
+            enum_present: false,
+            enum_matched: true,
+            input: bi,
+        })
+    }
+    verify.property(seed: 501u64, trials: 1024u64) { mut t =>
+        let lo_raw: i64 = t.pick(2001u64).to_i64() - 1000i64
+        let span: i64 = t.pick(2001u64).to_i64()
+        let hi_raw: i64 = lo_raw + span
+        let v: i64 = t.pick(4001u64).to_i64() - 1500i64
+        let en_pres: bool = t.bool()
+        let en_match: bool = t.bool()
+        let ok: bool = bspent.core.policy.check_body_bound_value_core(bspent.core.policy.BodyBoundCheckInput {
+            kind: .Integer,
+            min_int: .Some(lo_raw),
+            max_int: .Some(hi_raw),
+            max_bytes: .None,
+            enum_present: en_pres,
+            enum_matched: en_match,
+            input: .StrictInt(v),
+        })
+        let expected: bool = v >= lo_raw && v <= hi_raw && (!en_pres || en_match)
+        ok == expected
+    }
+    // Contradictory config (both int and max_bytes) always fails
+    assert bspent.core.policy.validate_body_bound_config_core(bspent.core.policy.BoundConfigCore {
+        min_int: .Some(0i64),
+        max_int: .Some(10i64),
+        max_bytes: .Some(8u64),
+        enum_present: false,
+        enum_len: 0u64,
+        enum_kind: .None,
+        enum_has_mixed_types: false,
+        enum_has_duplicates: false,
+        enum_all_in_range: true,
+    }, 262_144u64) is .Err("contradictory_body_bound")
+
+    // Proof 2: work_key_template terminator injectivity
+    // For any valid terminator byte T (`is_template_terminator_byte(T)`), valid segments
+    // `(a1, b1)` and `(a2, b2)` where `a1`, `a2` forbid `T` satisfy:
+    //   `a1 + T + b1 == a2 + T + b2  ==>  a1 == a2 && b1 == b2`
+    for b_u in 0u16..256u16 {
+        let b: u8 = b_u.to_u8()
+        let is_term: bool = bspent.core.policy.is_template_terminator_byte(b)
+        if b < 0x21u8 || b > 0x7Eu8 || b == 123u8 || b == 125u8 {
+            assert !is_term
+        }
+        if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) {
+            assert !is_term
+        }
+    }
+    verify.property(seed: 502u64, trials: 1024u64) { mut t =>
+        let term: u8 = 58u8 // ':'
+        assert bspent.core.policy.is_template_terminator_byte(term)
+        let alpha: str = "abc123-_"
+        let a1: str = ""
+        let b1: str = ""
+        let a2: str = ""
+        let b2: str = ""
+        let la1: u64 = 1u64 + t.pick(5u64)
+        let lb1: u64 = 1u64 + t.pick(5u64)
+        let la2: u64 = 1u64 + t.pick(5u64)
+        let lb2: u64 = 1u64 + t.pick(5u64)
+        let ab: [u8] = alpha
+        for _i in 0u64..la1 { a1.push(alpha[t.pick(ab.len())..][0..1]) }
+        for _i in 0u64..lb1 { b1.push(alpha[t.pick(ab.len())..][0..1]) }
+        for _i in 0u64..la2 { a2.push(alpha[t.pick(ab.len())..][0..1]) }
+        for _i in 0u64..lb2 { b2.push(alpha[t.pick(ab.len())..][0..1]) }
+        let ba1: [u8] = a1
+        let bb1: [u8] = b1
+        let ba2: [u8] = a2
+        let bb2: [u8] = b2
+        assert bspent.core.policy.is_valid_template_value_bytes(ba1, .Some(term))
+        assert bspent.core.policy.is_valid_template_value_bytes(bb1, .None)
+        assert bspent.core.policy.is_valid_template_value_bytes(ba2, .Some(term))
+        assert bspent.core.policy.is_valid_template_value_bytes(bb2, .None)
+        let s1: str = "${a1}:${b1}"
+        let s2: str = "${a2}:${b2}"
+        if s1 == s2 {
+            a1 == a2 && b1 == b2
+        } else {
+            true
+        }
+    }
+    // Embedded terminator byte MUST be rejected!
+    let bad_seg: [u8] = "ord:1"
+    assert !bspent.core.policy.is_valid_template_value_bytes(bad_seg, .Some(58u8))
+    let ctrl_seg: [u8] = "ord\n1"
+    assert !bspent.core.policy.is_valid_template_value_bytes(ctrl_seg, .None)
+
+    // Proof 3: allowance checked i64 monotonicity, overflow rejection, zero-debit & ceiling deltas
+    assert bspent.core.policy.check_allowance_debit_core(std.i64.MAX, .None, 0i64, .None, 0i64) is .AdmissionLimitExceeded
+    assert bspent.core.policy.check_allowance_debit_core(0i64, .None, std.i64.MAX - 5i64, .None, 10i64) is .SumLimitExceeded
+    assert bspent.core.policy.check_allowance_debit_core(-1i64, .None, 0i64, .None, 0i64) is .SumLimitExceeded
+    assert bspent.core.policy.check_allowance_debit_core(0i64, .None, 0i64, .None, -1i64) is .SumLimitExceeded
+    // Zero-debit allowed when admissions headroom exists and sum_used <= sum_limit; refused when sum_used > lowered limit!
+    assert bspent.core.policy.check_allowance_debit_core(0i64, .Some(1i64), 100i64, .Some(100i64), 0i64) is .Allowed { next_admission_seq: 1i64, next_sum_used: 100i64 }
+    assert bspent.core.policy.check_allowance_debit_core(0i64, .Some(5i64), 120i64, .Some(100i64), 0i64) is .SumLimitExceeded
+    verify.property(seed: 503u64, trials: 1024u64) { mut t =>
+        let seq: i64 = t.pick(50u64).to_i64()
+        let adm_lim: Option<i64> = if t.bool() { .Some(t.pick(60u64).to_i64()) } else { .None }
+        let s_used: i64 = t.pick(500u64).to_i64()
+        let s_lim: Option<i64> = if t.bool() { .Some(t.pick(600u64).to_i64()) } else { .None }
+        let debit: i64 = t.pick(200u64).to_i64()
+        match bspent.core.policy.check_allowance_debit_core(seq, adm_lim, s_used, s_lim, debit) {
+            .Allowed { next_admission_seq, next_sum_used } => {
+                if next_admission_seq != seq + 1i64 || next_sum_used != s_used + debit { return false }
+                if (adm_lim is .Some(al)) && next_admission_seq > al { return false }
+                if (s_lim is .Some(sl)) && next_sum_used > sl { return false }
+                if (s_lim is .Some(sl)) && bspent.core.policy.allowance_remaining_core(next_sum_used, sl) != sl - next_sum_used { return false }
+                true
+            },
+            .AdmissionLimitExceeded => match adm_lim {
+                .Some(al) => seq + 1i64 > al,
+                .None => false,
+            },
+            .SumLimitExceeded => match s_lim {
+                .Some(sl) => s_used + debit > sl,
+                .None => false,
+            },
+        }
+    }
+
+    // Proof 4: approval threshold strictly greater (`>`)
+    assert bspent.core.policy.evaluate_approval_requirement_core(false, .Some(0i64), .Some(std.i64.MAX)) is .NotRequired
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .None, .None) is .RequiredUnconditional
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(500i64), .None) is .MissingThresholdValue
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(500i64), .Some(500i64)) is .NotRequired
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(500i64), .Some(501i64)) is .RequiredThreshold
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(std.i64.MAX), .Some(std.i64.MAX)) is .NotRequired
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(std.i64.MIN), .Some(std.i64.MIN)) is .NotRequired
+    assert bspent.core.policy.evaluate_approval_requirement_core(true, .Some(std.i64.MIN), .Some(std.i64.MIN + 1i64)) is .RequiredThreshold
+
+    // Proof 5: exhaustive two-UID operator authorization & agent self-submission separation
+    let uids: Vec<u32> = [0u32, 100u32, 200u32, 300u32]
+    let opt_uids: Vec<Option<u32>> = [.None, .Some(0u32), .Some(100u32), .Some(200u32), .Some(300u32)]
+    let auth_checked: u64 = 0u64
+    for op in opt_uids {
+        for peer in uids {
+            for caller in uids {
+                for bits in 0u32..4u32 {
+                    let two_uid: bool = (bits & 1u32) != 0u32
+                    let cred_cust: bool = (bits & 2u32) != 0u32
+                    let ok: bool = bspent.core.policy.authorize_approval_decision_core(bspent.core.policy.ApprovalDecisionAuthInput {
+                        configured_operator_uid: op,
+                        peer_uid: peer,
+                        caller_uid: caller,
+                        two_uid_custody: two_uid,
+                        credential_custody: cred_cust,
+                    })
+                    let expected: bool = two_uid && cred_cust && peer != 0u32 && peer != caller && (op == .Some(peer))
+                    assert ok == expected
+                    auth_checked += 1u64
+                }
+            }
+        }
+    }
+    assert auth_checked == 320u64
+    for has_ap in [false, true] {
+        for ctrl in uids {
+            for op in opt_uids {
+                for peer in uids {
+                    let allowed: bool = bspent.core.policy.agent_mutation_allowed_on_approval_authority_core(has_ap, ctrl, op, peer)
+                    if !has_ap {
+                        assert allowed
+                    } else {
+                        let expected: bool = peer != ctrl && (op != .Some(peer))
+                        assert allowed == expected
+                    }
+                }
+            }
+        }
+    }
+
+    // Proof 6: monotonic approval clock, inclusive expiry, backward clock step (>5s), resume reset
+    verify.property(seed: 506u64, trials: 1024u64) { mut t =>
+        let wall: i64 = t.pick(2000u64).to_i64()
+        let hw: i64 = t.pick(2000u64).to_i64()
+        let anc: i64 = t.pick(2000u64).to_i64()
+        let el1: u64 = t.pick(1000u64)
+        let el2: u64 = el1 + t.pick(1000u64)
+        let e1: i64 = bspent.core.policy.effective_now_core(wall, hw, anc, el1)
+        let e2: i64 = bspent.core.policy.effective_now_core(wall, hw, anc, el2)
+        if e1 < wall || e1 < hw || e1 < anc + el1.to_i64() { return false }
+        if e2 < e1 { return false }
+        if !bspent.core.policy.is_approval_expired_core(e1, e1) { return false }
+        if bspent.core.policy.is_approval_expired_core(e1, e1 + 1i64) { return false }
+        true
+    }
+    assert bspent.core.policy.detect_backward_clock_step_core(1000i64, 0i64)
+    assert bspent.core.policy.detect_backward_clock_step_core(1000i64, -1i64)
+    assert !bspent.core.policy.detect_backward_clock_step_core(1000i64, 995i64)
+    assert bspent.core.policy.detect_backward_clock_step_core(1000i64, 994i64)
+    assert bspent.core.policy.resume_stored_approval_state_core(.Pending) is .Invalidated
+    assert bspent.core.policy.resume_stored_approval_state_core(.Denied) is .Denied
+    assert bspent.core.policy.resume_stored_approval_state_core(.Invalidated) is .Invalidated
+
+    // Proof 7: exhaustive Phase A precedence (160 cases — settled replay NEVER blocked by tightened policy)
+    let all_disps: Vec<bspent.core.work.WorkDisposition> = [
+        .Unseen, .Eligible, .InFlight, .DispatchedUnverified, .Accepted,
+        .Unknown, .Disputed, .ReplacementRequired, .BlockedCapacity, .LocalAbortLimit,
+    ]
+    let pa_checked: u64 = 0u64
+    for d in all_disps {
+        for mask in 0u32..16u32 {
+            let exists: bool = (mask & 1u32) != 0u32
+            let caller_ok: bool = (mask & 2u32) != 0u32
+            let match_ok: bool = (mask & 4u32) != 0u32
+            let pol_ok: bool = (mask & 8u32) != 0u32
+            let dec = bspent.core.work.evaluate_phase_a_precedence(bspent.core.work.PhaseAPrecedenceInput {
+                work_exists: exists,
+                caller_matches: caller_ok,
+                route_and_params_match: match_ok,
+                disposition: d,
+                new_policy_allows: pol_ok,
+            })
+            let dec_flipped = bspent.core.work.evaluate_phase_a_precedence(bspent.core.work.PhaseAPrecedenceInput {
+                work_exists: exists,
+                caller_matches: caller_ok,
+                route_and_params_match: match_ok,
+                disposition: d,
+                new_policy_allows: !pol_ok,
+            })
+            assert dec == dec_flipped
+            if exists && caller_ok && match_ok && (d is .Accepted | .DispatchedUnverified) {
+                assert dec is .ReplaySettled
+            }
+            if exists && !caller_ok {
+                assert dec is .Unauthorized
+            }
+            if exists && caller_ok && !match_ok {
+                assert dec is .WorkBindingConflict
+            }
+            pa_checked += 1u64
+        }
+    }
+    assert pa_checked == 160u64
+
+    // Proof 8: exhaustive approval one-shot state transitions (1,024 cases)
+    let ap_states: Vec<bspent.core.work.ApprovalLifecycleCore> = [.Pending, .Denied, .Invalidated, .Consumed]
+    let ap_acts: Vec<bspent.core.work.ApprovalActionCore> = [.Approve, .Deny, .InvalidateDrift, .ResumeClockReset]
+    let tr_checked: u64 = 0u64
+    for st in ap_states {
+        for act in ap_acts {
+            for mask in 0u32..64u32 {
+                let inp = bspent.core.work.ApprovalTransitionInputCore {
+                    state: st,
+                    expired: (mask & 1u32) != 0u32,
+                    operator_distinct: (mask & 2u32) != 0u32,
+                    policy_and_digest_match: (mask & 4u32) != 0u32,
+                    allowance_ok: (mask & 8u32) != 0u32,
+                    lifecycle_running: (mask & 16u32) != 0u32,
+                    clock_discontinuity: (mask & 32u32) != 0u32,
+                    action: act,
+                }
+                let res = bspent.core.work.apply_approval_transition_core(inp)
+                if res.permitted_consumption {
+                    assert (st is .Pending) && (act is .Approve) && !inp.expired && inp.operator_distinct
+                    assert inp.policy_and_digest_match && inp.allowance_ok && inp.lifecycle_running && !inp.clock_discontinuity
+                    assert res.next_state is .Consumed
+                    assert res.mutated
+                }
+                if !(st is .Pending) {
+                    assert !res.permitted_consumption
+                    assert !res.mutated
+                    assert res.next_state == st
+                }
+                if (act is .Deny) && res.mutated {
+                    assert (st is .Pending) && !inp.expired && inp.operator_distinct && !inp.clock_discontinuity
+                    assert res.next_state is .Denied
+                }
+                tr_checked += 1u64
+            }
+        }
+    }
+    assert tr_checked == 1024u64
 }

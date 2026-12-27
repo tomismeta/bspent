@@ -153,6 +153,68 @@ pub fn inspect_custody_mode(
     }
 }
 
+/// Verifies strict two-UID custody posture required before enabling any route declaring `[approval]`:
+/// non-zero `target.operator_uid`, controller-owned `0710` root with distinct agent group, `0600/0400`
+/// config/database/credential files, and controller-owned `0700` witness anchor directory.
+pub fn verify_approval_custody(
+    canonical_root: str,
+    cfg: bspent.config.target.TargetConfig,
+    anchor_override: Option<str>,
+) needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { bspent.config.target.ConfigError } {
+    if !cfg.has_approval_routes() {
+        return
+    }
+    let op_ok: bool = match cfg.operator_uid {
+        .Some(u) => u != 0u32,
+        .None => false,
+    }
+    if !op_ok {
+        fail bspent.config.target.ConfigError {
+            field: "target.operator_uid",
+            reason: "approval_requires_operator_uid",
+            msg: "routes declaring [approval] require a non-zero target.operator_uid",
+        }
+    }
+    let cred_file_opt: Option<str> = match cfg.auth.source {
+        .File(f) => .Some(f.clone()),
+        _ => .None,
+    }
+    let custody = inspect_custody_mode(canonical_root, cfg.operator_uid, cred_file_opt)
+    if !(custody.mode is .TwoUid { .. }) || !custody.credential_custody {
+        fail bspent.config.target.ConfigError {
+            field: "target",
+            reason: "approval_requires_distinct_agent_uid",
+            msg: "routes declaring [approval] require two-UID custody (controller-owned 0710 root with distinct agent group and 0600/0400 config, database, and credential files)",
+        }
+    }
+    let anchor_dir: str = match anchor_override {
+        .Some(p) => p.clone(),
+        .None => try { bspent.runtime.witness.default_anchor_dir_path()? } catch {
+            e => fail bspent.config.target.ConfigError {
+                field: "target",
+                reason: "approval_requires_distinct_agent_uid",
+                msg: e.msg,
+            },
+        },
+    }
+    let uid: u32 = try { bspent.runtime.os.euid()? } catch {
+        e => fail bspent.config.target.ConfigError {
+            field: "target",
+            reason: "approval_requires_distinct_agent_uid",
+            msg: e.msg,
+        },
+    }
+    if (try bspent.runtime.os.lstat_meta(anchor_dir)) is .Ok(meta) {
+        if !meta.is_dir || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 {
+            fail bspent.config.target.ConfigError {
+                field: "target",
+                reason: "approval_requires_distinct_agent_uid",
+                msg: "witness anchor directory ${anchor_dir} must be controller-owned mode 0700",
+            }
+        }
+    }
+}
+
 priv fn push_bool(mut out: std.bytes.Bytes, v: bool) {
     out.push_str(if v { "true" } else { "false" })
 }
@@ -235,8 +297,8 @@ priv fn activity_cat_name(idx: u64) -> str {
     }
 }
 
-/// Fixed zero-allocation per-category request activity counters matching `spent v0.2.1`
-/// `RequestActivitySummary` (`schema = 1`, 4 categories x 5 counters).
+/// Fixed zero-allocation per-category request activity counters (`RequestActivitySummary`,
+/// 4 categories x 5 counters).
 @derive(Eq, Show)
 pub struct RequestActivity {
     pub started_at_unix: i64 = 0i64,
@@ -322,12 +384,6 @@ pub fn json_str_array(items: [str]) -> str {
     bytes_to_str_lossless(move out)
 }
 
-pub fn json_u16_array(items: [u16]) -> str {
-    let out = std.bytes.Bytes.with_capacity(8u64 + items.len() * 6u64)
-    push_u16_array(mut out, items)
-    bytes_to_str_lossless(move out)
-}
-
 pub fn body_encoding_str(e: bspent.core.policy.BodyEncoding) -> str {
     match e {
         .Json => "json",
@@ -350,6 +406,76 @@ pub fn response_kind_str(k: bspent.config.target.ResponseKind) -> str {
     }
 }
 
+priv fn push_body_bound_json(b: bspent.config.target.BodyBound, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    let first: bool = true
+    if b.enum_values is .Some(vals) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"enum\":[")
+        for i in 0u64..vals.len() {
+            if i > 0u64 { out.push_byte(',') }
+            match vals[i] {
+                .Integer(n) => out.push_i64(n),
+                .String(s) => bspent.runtime.ipc.push_json_str(mut out, s),
+                .Boolean(bv) => push_bool(mut out, bv),
+            }
+        }
+        out.push_byte(']')
+    }
+    if b.max_bytes is .Some(mb) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"max_bytes\":")
+        out.push_u64(mb)
+    }
+    if b.max_int is .Some(hi) {
+        if !first { out.push_byte(',') }
+        first = false
+        out.push_str("\"max_int\":")
+        out.push_i64(hi)
+    }
+    if b.min_int is .Some(lo) {
+        if !first { out.push_byte(',') }
+        out.push_str("\"min_int\":")
+        out.push_i64(lo)
+    }
+    out.push_byte('}')
+}
+
+pub fn format_allowance_capabilities_json(cfg: bspent.config.target.TargetConfig) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"admissions\":")
+    match cfg.admissions_limit() {
+        .Some(lim) => {
+            out.push_str("{\"limit\":")
+            out.push_i64(lim)
+            out.push_byte('}')
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"sum\":")
+    match cfg.allowance {
+        .Some(al) => match al.sum {
+            .Some(s) => {
+                out.push_str("{\"field\":")
+                bspent.runtime.ipc.push_json_str(mut out, s.field)
+                out.push_str(",\"unit_field\":")
+                bspent.runtime.ipc.push_json_str(mut out, s.unit_field)
+                out.push_str(",\"unit_value\":")
+                bspent.runtime.ipc.push_json_str(mut out, s.unit_value)
+                out.push_str(",\"limit\":")
+                out.push_i64(s.limit)
+                out.push_byte('}')
+            },
+            .None => out.push_str("null"),
+        },
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    bytes_to_str_lossless(move out)
+}
+
 pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
     out.push_str("{\"route\":")
@@ -367,7 +493,6 @@ pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> st
             .SafeSegment => "safe_segment",
             .PositiveInteger => "positive_integer",
             .WorkflowFilename => "workflow_filename",
-            .NonEmpty => "nonempty",
         }
         bspent.runtime.ipc.push_json_str(mut out, r.path_params[i].0)
         out.push_byte(':')
@@ -404,7 +529,14 @@ pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> st
     push_str_array(mut out, r.body_required.view_of())
     out.push_str(",\"body_allowed\":")
     push_str_array(mut out, r.body_allowed.view_of())
-    out.push_str(",\"success_statuses\":")
+    out.push_str(",\"body_bounds\":{")
+    for i in 0u64..r.body_bounds.len() {
+        if i > 0u64 { out.push_byte(',') }
+        bspent.runtime.ipc.push_json_str(mut out, r.body_bounds[i].0)
+        out.push_byte(':')
+        push_body_bound_json(r.body_bounds[i].1, mut out)
+    }
+    out.push_str("},\"success_statuses\":")
     push_u16_array(mut out, r.success_statuses.view_of())
     out.push_str(",\"response\":")
     bspent.runtime.ipc.push_json_str(mut out, response_kind_str(r.response))
@@ -416,8 +548,26 @@ pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> st
     push_bool(mut out, r.idempotency_key_header is .Some(_))
     out.push_str(",\"requires_work_key\":")
     push_bool(mut out, r.kind is .Mutation)
+    out.push_str(",\"work_key_template\":")
+    bspent.runtime.ipc.push_json_opt_str(mut out, r.work_key_template)
     out.push_str(",\"work_key_guidance\":")
     bspent.runtime.ipc.push_json_opt_str(mut out, r.work_key_guidance)
+    out.push_str(",\"approval\":")
+    match r.approval {
+        .None => out.push_str("null"),
+        .Some(ap) => {
+            out.push_str("{\"ttl_secs\":")
+            out.push_u64(ap.ttl_secs)
+            if ap.above is .Some(th) {
+                out.push_str(",\"above\":{\"field\":")
+                bspent.runtime.ipc.push_json_str(mut out, th.field)
+                out.push_str(",\"value\":")
+                out.push_i64(th.value)
+                out.push_byte('}')
+            }
+            out.push_byte('}')
+        },
+    }
     out.push_str(",\"guarantee\":")
     bspent.runtime.ipc.push_json_str(mut out, r.guarantee_sentence())
     out.push_str(",\"example\":")
@@ -429,8 +579,15 @@ pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> st
     bytes_to_str_lossless(move out)
 }
 
-pub fn format_preview_json(p: bspent.config.route.PreviewProjection) -> str {
-    let out = std.bytes.Bytes.with_capacity(320u64)
+pub fn format_preview_json_with_config(
+    cfg: bspent.config.target.TargetConfig,
+    p: bspent.config.route.PreviewProjection,
+) -> str {
+    let is_mut: bool = match cfg.find_route(p.route_name) {
+        .Some(rc) => rc.kind is .Mutation,
+        .None => false,
+    }
+    let out = std.bytes.Bytes.with_capacity(420u64)
     out.push_str("{\"dry_run\":true,\"route\":")
     bspent.runtime.ipc.push_json_str(mut out, p.route_name)
     out.push_str(",\"method\":")
@@ -448,6 +605,47 @@ pub fn format_preview_json(p: bspent.config.route.PreviewProjection) -> str {
     bspent.runtime.ipc.push_json_str(mut out, body_encoding_str(p.body_encoding))
     out.push_str(",\"body\":")
     bspent.runtime.ipc.push_json_opt_str(mut out, p.body_text)
+    out.push_str(",\"work_key_validation\":")
+    bspent.runtime.ipc.push_json_str(mut out, p.work_key_validation.as_str())
+    out.push_str(",\"allowance\":")
+    if is_mut {
+        out.push_str("{\"admissions\":{\"debit\":1},\"sum\":")
+        match cfg.allowance {
+            .Some(al) => match al.sum {
+                .Some(s) => {
+                    out.push_str("{\"debit\":")
+                    out.push_i64(p.sum_debit)
+                    out.push_str(",\"unit_value\":")
+                    bspent.runtime.ipc.push_json_str(mut out, s.unit_value)
+                    out.push_byte('}')
+                },
+                .None => out.push_str("null"),
+            },
+            .None => out.push_str("null"),
+        }
+        out.push_byte('}')
+    } else {
+        out.push_str("null")
+    }
+    out.push_str(",\"approval\":{\"required\":")
+    push_bool(mut out, p.approval_required)
+    out.push_str(",\"ttl_secs\":")
+    let ttl_opt: Option<u64> = if p.approval_required {
+        match cfg.find_route(p.route_name) {
+            .Some(r) => match r.approval {
+                .Some(ap) => .Some(ap.ttl_secs),
+                .None => .None,
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    match ttl_opt {
+        .Some(t) => out.push_u64(t),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
     if p.credential_transport_note is .Some(n) {
         out.push_str(",\"credential_transport_note\":")
         bspent.runtime.ipc.push_json_str(mut out, n)
@@ -506,7 +704,7 @@ pub fn write_attempt_view_json(
 ) {
     write_attempt_view_fields(
         a.attempt_ref,
-        a.intent_revision,
+        a.revision,
         a.state.as_str(),
         a.receipt_json,
         a.acceptance_id,
@@ -521,7 +719,7 @@ pub fn write_attempt_view_json(
 pub fn write_agent_attempt_row_json(a: bspent.runtime.store.AgentAttemptRow, mut out: std.bytes.Bytes) {
     write_attempt_view_fields(
         a.attempt_ref,
-        a.intent_revision,
+        a.revision,
         a.state_str,
         a.receipt_json,
         a.acceptance_id,
@@ -567,13 +765,12 @@ pub fn write_evidence_json(ev: bspent.runtime.store.EvidenceRow, mut out: std.by
     out.push_byte('}')
 }
 
-/// Appends one work list item JSON object directly into a caller-owned `Bytes` buffer (matching
-/// `spent v0.2.1` `WorkListItem` schema).
+/// Appends one work list item JSON object directly into a caller-owned `Bytes` buffer.
 pub fn write_work_list_item_json(item: bspent.runtime.store.WorkListItem, mut out: std.bytes.Bytes) {
     out.push_str("{\"work_key\":")
     bspent.runtime.ipc.push_json_str(mut out, item.work_key)
     out.push_str(",\"route\":")
-    bspent.runtime.ipc.push_json_str(mut out, item.route_name)
+    bspent.runtime.ipc.push_json_str(mut out, item.route)
     out.push_str(",\"revision\":")
     out.push_u64(item.revision.to_u64())
     out.push_str(",\"disposition\":")
@@ -591,11 +788,5 @@ pub fn format_attempt_view_json(
 ) -> str {
     let out = std.bytes.Bytes.with_capacity(240u64)
     write_attempt_view_json(a, lookup_remaining, mut out)
-    bytes_to_str_lossless(move out)
-}
-
-pub fn format_work_list_item_json(item: bspent.runtime.store.WorkListItem) -> str {
-    let out = std.bytes.Bytes.with_capacity(180u64)
-    write_work_list_item_json(item, mut out)
     bytes_to_str_lossless(move out)
 }

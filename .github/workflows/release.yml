@@ -180,9 +180,9 @@ jobs:
             exit 1
           fi
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
-          grep -Fq "executed=56 passed=56 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test.log
           blood test -k "fuzz:" --seeds 0:250
-          blood test --guard=underflow
+          blood test --guard=underflow --timeout 180
           blood test -k "transport: vectored" --tsan
           blood test -k "clock & rate-limit:" --tsan
           blood test -k "barrier-held" --tsan
@@ -191,7 +191,7 @@ jobs:
     needs: [resolve-ref, qualify-blood]
     strategy:
       fail-fast: true
-      matrix: ${{ fromJSON(needs.resolve-ref.outputs.lane == 'macos' && '{"include":[{"os":"macos-15","target":"aarch64-apple-darwin","blood_arch":"macos-arm64"}]}' || '{"include":[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","blood_arch":"linux-x86_64"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","blood_arch":"linux-arm64"}]}') }}
+      matrix: ${{ fromJSON(needs.resolve-ref.outputs.lane == 'macos' && '{"include":[{"os":"macos-26","target":"aarch64-apple-darwin","blood_arch":"macos-arm64"}]}' || '{"include":[{"os":"ubuntu-24.04","target":"x86_64-unknown-linux-gnu","blood_arch":"linux-x86_64"},{"os":"ubuntu-24.04-arm","target":"aarch64-unknown-linux-gnu","blood_arch":"linux-arm64"}]}') }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read

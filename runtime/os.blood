@@ -362,6 +362,10 @@ pub fn try_lock_exclusive(fd: std.os.Fd) -> bool needs { PosixHost } fails { OsE
     }
 }
 
+pub fn unlock_file(fd: std.os.Fd) needs { PosixHost } {
+    if (try std.os.Libc.flock(fd.borrow().raw_fd(), std.os.LOCK_UN)) is .Err(_) { () }
+}
+
 pub fn fsync_fd(fd: std.os.Fd) needs { PosixHost } fails { OsError } {
     try {
         std.os.sync(fd)?
@@ -474,24 +478,10 @@ pub fn canonicalize_root_and_check_sockets(root: str) -> CanonicalRoot needs { s
 }
 
 pub fn random_uuid_v4() -> str needs { std.sys.Random } fails { OsError } {
-    let raw: Vec<u8> = try { std.sys.Random.bytes(16)? } catch {
+    let id: std.Uuid = try { std.Uuid.v4()? } catch {
         e => fail errno_to_os("random_uuid_v4", e),
     }
-    if raw.len() != 16 {
-        fail OsError { msg: "short random read" }
-    }
-    raw[6] = (raw[6] & 0x0Fu8) | 0x40u8
-    raw[8] = (raw[8] & 0x3Fu8) | 0x80u8
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(36)
-    for i in 0..16 {
-        if i == 4 || i == 6 || i == 8 || i == 10 {
-            out.push_byte('-')
-        }
-        let b: u8 = raw[i]
-        out.push_byte(std.enc.hex_digit_lower((b >> 4).to_u64()))
-        out.push_byte(std.enc.hex_digit_lower((b & 0x0Fu8).to_u64()))
-    }
-    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => fail OsError { msg: "uuid utf8 error" } }
+    id.text()
 }
 
 pub fn now_unix_secs() -> i64 needs { std.sys.Clock } {
