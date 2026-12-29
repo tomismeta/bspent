@@ -3,10 +3,10 @@ namespace bspent.core.wire_codec_tests
 test "json_strict: rejects duplicate keys, canonicalizes key order, evaluates RFC 6901 pointers, and enforces scalar forms" {
     // Duplicate key rejected (top-level and nested)
     let dup1 = try bspent.core.json_strict.parse_strict("{\"a\":1,\"a\":2}")
-    assert dup1 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+    assert dup1 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey)
 
     let dup2 = try bspent.core.json_strict.parse_strict("{\"x\":{\"k\":1,\"m\":2,\"k\":3}}")
-    assert dup2 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+    assert dup2 is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey)
 
     // Canonicalization sorts keys deterministically -> identical SHA-256 intent_digest
     let v1 = bspent.core.json_strict.parse_strict("{\"currency\":\"usd\",\"amount\":2500,\"metadata[order_id]\":\"order-42\"}")?
@@ -129,7 +129,7 @@ test "fuzz: strict JSON canonicalization, duplicate rejection & redaction echo" 
     assert bspent.core.json_strict.receipt_fingerprint_u64(v1) == bspent.core.json_strict.receipt_fingerprint_u64(v2)
 
     let dup: str = "{\"k${a}\":1,\"k${a}\":2}"
-    assert (try bspent.core.json_strict.parse_strict(dup)) is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey { .. })
+    assert (try bspent.core.json_strict.parse_strict(dup)) is Result.Err(bspent.core.json_strict.JsonStrictError.DuplicateKey)
 
     let sec_s: str = "sec_tok_${a}_${b}"
     let sec_b: [u8] = sec_s

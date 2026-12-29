@@ -1,6 +1,6 @@
 Package {
     name: "bspent.runtime"
-    version: "0.0.3"
+    version: "0.0.4"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     ffi: Ffi {
         symbols: [
@@ -8,6 +8,7 @@ Package {
             "setrlimit",
             "fchown",
             "lchown",
+            "fchmodat",
             "statvfs",
             "getpwuid_r",
             "prctl",

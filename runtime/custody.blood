@@ -4,6 +4,11 @@ namespace bspent.runtime.custody
 pub enum CustodyMode {
     SingleUid,
     TwoUid { agent_gid: u32 },
+    ThreeAccount { operator_gid: u32, agent_gid: u32 },
+}
+
+pub fn CustodyMode.is_isolated_multi_account(m: CustodyMode) -> bool {
+    m is .TwoUid { .. } | .ThreeAccount { .. }
 }
 
 @derive(Eq, Show)
@@ -20,13 +25,99 @@ pub struct CustodyReport {
     pub notes: Vec<str>,
 }
 
-priv fn file_is_private_to_uid(path: str, owner_uid: u32) -> Option<bool> needs { bspent.runtime.os.PosixHost } {
-    let .Ok(m) = (try bspent.runtime.os.lstat_meta(path)) else { return .None }
-    .Some(m.is_file && m.uid == owner_uid && (m.mode & 0o7077u32) == 0u32)
+priv enum FilePrivacyCheck {
+    Private,
+    NotFound,
+    Violation(str),
 }
 
-/// Inspects POSIX root ownership, permissions, and private files honestly (never claims isolation
-/// in single-UID mode or when `operator_uid` shares identity with agents).
+priv fn check_file_private_to_uid(path: str, owner_uid: u32, label: str) -> FilePrivacyCheck needs { bspent.runtime.os.PosixHost } {
+    match try bspent.runtime.os.lstat_meta(path) {
+        .Ok(m) => {
+            let perm: u32 = m.mode & 0o7777u32
+            if m.is_file && m.uid == owner_uid && (perm == 0o600u32 || perm == 0o400u32) {
+                .Private
+            } else {
+                .Violation("${label} is not strictly private to controller uid ${owner_uid} (expected 0600/0400)")
+            }
+        },
+        .Err(e) => if e.not_found { .NotFound } else { .Violation("failed to inspect ${label}: ${e.msg}") },
+    }
+}
+
+priv fn check_sensitive_files_private(
+    canonical_root: str,
+    uid: u32,
+    credential_file: Option<str>,
+    mut notes: Vec<str>,
+) -> bool needs { bspent.runtime.os.PosixHost } {
+    let sensitive_private: bool = true
+    for rel in [
+        "target.toml",
+        "effects.sqlite3",
+        "effects.sqlite3-wal",
+        "effects.sqlite3-shm",
+        "effects.sqlite3-journal",
+    ] {
+        match check_file_private_to_uid(std.path.join(canonical_root, rel), uid, rel) {
+            .Private | .NotFound => (),
+            .Violation(msg) => {
+                sensitive_private = false
+                notes.push(msg)
+            },
+        }
+    }
+    if credential_file is .Some(cf) {
+        match check_file_private_to_uid(std.path.join(canonical_root, cf), uid, "credential file '${cf}'") {
+            .Private | .NotFound => (),
+            .Violation(msg) => {
+                sensitive_private = false
+                notes.push(msg)
+            },
+        }
+    }
+    sensitive_private
+}
+
+priv fn check_three_account_subdir(
+    dir_path: str,
+    sock_name: str,
+    owner_uid: u32,
+    mut notes: Vec<str>,
+) -> Option<(u32, bool)> needs { bspent.runtime.os.PosixHost } {
+    let meta = match try bspent.runtime.os.lstat_meta(dir_path) {
+        .Ok(m) => m,
+        .Err(e) => {
+            if !e.not_found {
+                notes.push("failed to inspect ${dir_path}: ${e.msg}")
+            }
+            return .None
+        },
+    }
+    if !meta.is_dir || meta.uid != owner_uid || (meta.mode & 0o7777u32) != 0o710u32 {
+        return .None
+    }
+    let dir_gid: u32 = meta.gid
+    let sock_ok: bool = true
+    let sock_path: str = std.path.join(dir_path, sock_name)
+    match try bspent.runtime.os.lstat_meta(sock_path) {
+        .Ok(sm) => {
+            if !sm.is_socket || sm.uid != owner_uid || sm.gid != dir_gid || (sm.mode & 0o7777u32) != 0o660u32 {
+                sock_ok = false
+                notes.push("${sock_name} does not match expected three-account socket custody (uid ${owner_uid}, gid ${dir_gid}, mode 0660)")
+            }
+        },
+        .Err(e) => if !e.not_found {
+            sock_ok = false
+            notes.push("failed to inspect ${sock_name}: ${e.msg}")
+        },
+    }
+    .Some((dir_gid, sock_ok))
+}
+
+/// Inspects POSIX root ownership, permissions, and private files honestly across three-account
+/// (`0711` root with disjoint `0710` `admin/` and `agent/` subdirs), two-UID (`0710` root), and
+/// single-UID layouts.
 pub fn inspect_custody_mode(
     canonical_root: str,
     operator_uid: Option<u32>,
@@ -82,33 +173,71 @@ pub fn inspect_custody_mode(
             notes: ["cannot stat canonical root"],
         }
     }
-    let perm: u32 = root_meta.mode & 0o777u32
+    let mode: u32 = root_meta.mode & 0o7777u32
     if root_meta.uid != uid {
         notes.push("root owned by uid ${root_meta.uid}, current controller uid is ${uid}")
     }
-    if (perm & 0o007u32) != 0u32 {
-        notes.push("root is world-accessible; tighten to 0710 or 0700")
+
+    if root_meta.is_dir && root_meta.uid == uid && mode == 0o711u32 {
+        let admin_dir = check_three_account_subdir(
+            std.path.join(canonical_root, "admin"),
+            "admin.sock",
+            uid,
+            mut notes,
+        )
+        let agent_dir = check_three_account_subdir(
+            std.path.join(canonical_root, "agent"),
+            "agent.sock",
+            uid,
+            mut notes,
+        )
+        match (admin_dir, agent_dir) {
+            (.Some((operator_gid, admin_sock_ok)), .Some((agent_gid, agent_sock_ok))) => {
+                if operator_gid != agent_gid {
+                    let sensitive_private: bool = check_sensitive_files_private(canonical_root, uid, credential_file, mut notes)
+                        && admin_sock_ok
+                        && agent_sock_ok
+                    let (cred_custody, cred_status): (bool, str) = if sensitive_private {
+                        (true, "isolated")
+                    } else {
+                        (false, "unverified")
+                    }
+                    let (op_sep, op_status): (bool, str) = match operator_uid {
+                        .Some(op) if op != 0u32 && op != uid => {
+                            notes.push("three-account mode active (root 0711, admin/ 0710 gid ${operator_gid}, agent/ 0710 gid ${agent_gid}, operator uid ${op})")
+                            (sensitive_private, if sensitive_private { "isolated" } else { "unverified" })
+                        },
+                        _ => {
+                            notes.push("three-account directory layout active (root 0711, admin/ gid ${operator_gid}, agent/ gid ${agent_gid}); configure non-zero distinct target.operator_uid for operator delegation")
+                            (sensitive_private, if sensitive_private { "isolated" } else { "unverified" })
+                        },
+                    }
+                    return CustodyReport {
+                        mode: .ThreeAccount { operator_gid, agent_gid },
+                        isolation_mode: "three_account",
+                        duplicate_fence: true,
+                        credential_custody: cred_custody,
+                        credential_custody_status: cred_status,
+                        operator_separation: op_sep,
+                        operator_separation_status: op_status,
+                        controller_uid: uid,
+                        operator_uid,
+                        notes,
+                    }
+                }
+            },
+            _ => (),
+        }
+        notes.push("root mode 0711 requires controller-owned 0710 admin/ and agent/ subdirectories with disjoint groups for three-account custody")
     }
 
-    let is_two_uid: bool = root_meta.is_dir && root_meta.uid == uid && perm == 0o710u32 && root_meta.gid != gid
+    if (mode & 0o007u32) != 0u32 {
+        notes.push("root is world-accessible; tighten to 0711 (three-account), 0710, or 0700")
+    }
+
+    let is_two_uid: bool = root_meta.is_dir && root_meta.uid == uid && mode == 0o710u32 && root_meta.gid != gid
     if is_two_uid {
-        let sensitive_private: bool = true
-        for rel in ["target.toml", "effects.sqlite3"] {
-            if file_is_private_to_uid(std.path.join(canonical_root, rel), uid) is .Some(ok) {
-                if !ok {
-                    sensitive_private = false
-                    notes.push("${rel} is not strictly private to controller uid ${uid} (expected 0600/0400)")
-                }
-            }
-        }
-        if credential_file is .Some(cf) {
-            if file_is_private_to_uid(std.path.join(canonical_root, cf), uid) is .Some(ok) {
-                if !ok {
-                    sensitive_private = false
-                    notes.push("credential file '${cf}' is not strictly private to controller uid ${uid}")
-                }
-            }
-        }
+        let sensitive_private: bool = check_sensitive_files_private(canonical_root, uid, credential_file, mut notes)
         let (cred_custody, cred_status): (bool, str) = if sensitive_private {
             (true, "isolated")
         } else {
@@ -141,7 +270,7 @@ pub fn inspect_custody_mode(
         CustodyReport {
             mode: .SingleUid,
             isolation_mode: "single_uid",
-            duplicate_fence: root_meta.is_dir && root_meta.uid == uid && (perm & 0o007u32) == 0u32,
+            duplicate_fence: root_meta.is_dir && root_meta.uid == uid && (mode & 0o007u32) == 0u32,
             credential_custody: false,
             credential_custody_status: "not_isolated",
             operator_separation: false,
@@ -153,9 +282,9 @@ pub fn inspect_custody_mode(
     }
 }
 
-/// Verifies strict two-UID custody posture required before enabling any route declaring `[approval]`:
-/// non-zero `target.operator_uid`, controller-owned `0710` root with distinct agent group, `0600/0400`
-/// config/database/credential files, and controller-owned `0700` witness anchor directory.
+/// Verifies strict multi-account custody posture required before enabling any route declaring
+/// `[approval]`: non-zero `target.operator_uid`, three-account `0711` or two-UID `0710` root,
+/// `0600/0400` config/database/credential files, and controller-owned `0700` witness anchor dir.
 pub fn verify_approval_custody(
     canonical_root: str,
     cfg: bspent.config.target.TargetConfig,
@@ -180,11 +309,11 @@ pub fn verify_approval_custody(
         _ => .None,
     }
     let custody = inspect_custody_mode(canonical_root, cfg.operator_uid, cred_file_opt)
-    if !(custody.mode is .TwoUid { .. }) || !custody.credential_custody {
+    if !custody.mode.is_isolated_multi_account() || !custody.credential_custody {
         fail bspent.config.target.ConfigError {
             field: "target",
             reason: "approval_requires_distinct_agent_uid",
-            msg: "routes declaring [approval] require two-UID custody (controller-owned 0710 root with distinct agent group and 0600/0400 config, database, and credential files)",
+            msg: "routes declaring [approval] require multi-account custody (three-account 0711 root with disjoint 0710 admin/ and agent/, or two-UID 0710 root, plus 0600/0400 config, database, and credential files)",
         }
     }
     let anchor_dir: str = match anchor_override {
@@ -204,14 +333,23 @@ pub fn verify_approval_custody(
             msg: e.msg,
         },
     }
-    if (try bspent.runtime.os.lstat_meta(anchor_dir)) is .Ok(meta) {
-        if !meta.is_dir || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 {
+    match try bspent.runtime.os.lstat_meta(anchor_dir) {
+        .Ok(meta) => {
+            if !meta.is_dir || meta.uid != uid || (meta.mode & 0o7777u32) != 0o700u32 {
+                fail bspent.config.target.ConfigError {
+                    field: "target",
+                    reason: "approval_requires_distinct_agent_uid",
+                    msg: "witness anchor directory ${anchor_dir} must be controller-owned mode 0700",
+                }
+            }
+        },
+        .Err(e) => if !e.not_found {
             fail bspent.config.target.ConfigError {
                 field: "target",
                 reason: "approval_requires_distinct_agent_uid",
-                msg: "witness anchor directory ${anchor_dir} must be controller-owned mode 0700",
+                msg: "failed to inspect witness anchor directory ${anchor_dir}: ${e.msg}",
             }
-        }
+        },
     }
 }
 
@@ -460,10 +598,12 @@ pub fn format_allowance_capabilities_json(cfg: bspent.config.target.TargetConfig
             .Some(s) => {
                 out.push_str("{\"field\":")
                 bspent.runtime.ipc.push_json_str(mut out, s.field)
+                out.push_str(",\"unit_mode\":")
+                bspent.runtime.ipc.push_json_str(mut out, s.unit_mode_str())
                 out.push_str(",\"unit_field\":")
-                bspent.runtime.ipc.push_json_str(mut out, s.unit_field)
+                bspent.runtime.ipc.push_json_opt_str(mut out, s.unit_field)
                 out.push_str(",\"unit_value\":")
-                bspent.runtime.ipc.push_json_str(mut out, s.unit_value)
+                bspent.runtime.ipc.push_json_str(mut out, s.effective_unit_value())
                 out.push_str(",\"limit\":")
                 out.push_i64(s.limit)
                 out.push_byte('}')
@@ -538,6 +678,22 @@ pub fn format_route_capabilities_json(r: bspent.config.target.RouteConfig) -> st
     }
     out.push_str("},\"success_statuses\":")
     push_u16_array(mut out, r.success_statuses.view_of())
+    out.push_str(",\"refusal\":")
+    match r.refusal {
+        .None => out.push_str("null"),
+        .Some(rf) => {
+            out.push_str("{\"statuses\":")
+            push_u16_array(mut out, rf.statuses.view_of())
+            out.push_str(",\"assert_json\":{")
+            for ai in 0u64..rf.assert_json.len() {
+                if ai > 0u64 { out.push_byte(',') }
+                bspent.runtime.ipc.push_json_str(mut out, rf.assert_json[ai].pointer)
+                out.push_byte(':')
+                out.push_str(rf.assert_json[ai].expected_canonical)
+            }
+            out.push_str("}}")
+        },
+    }
     out.push_str(",\"response\":")
     bspent.runtime.ipc.push_json_str(mut out, response_kind_str(r.response))
     out.push_str(",\"receipt_pointer\":")
@@ -616,7 +772,7 @@ pub fn format_preview_json_with_config(
                     out.push_str("{\"debit\":")
                     out.push_i64(p.sum_debit)
                     out.push_str(",\"unit_value\":")
-                    bspent.runtime.ipc.push_json_str(mut out, s.unit_value)
+                    bspent.runtime.ipc.push_json_str(mut out, s.effective_unit_value())
                     out.push_byte('}')
                 },
                 .None => out.push_str("null"),
@@ -659,7 +815,12 @@ priv fn write_attempt_view_fields(
     revision: u32,
     state_str: str,
     receipt_json: Option<str>,
-    raw_acceptance_id: Option<str>,
+    execution_id: Option<str>,
+    execution_source: Option<str>,
+    admission_seq: Option<u64>,
+    sum_debit: Option<i64>,
+    approval_ref: Option<str>,
+    approved_by_uid: Option<u32>,
     lookup_count: u32,
     lookup_remaining: Option<u32>,
     created_at_unix: i64,
@@ -676,13 +837,29 @@ priv fn write_attempt_view_fields(
         out.push_str(",\"receipt\":")
         out.push_str(r)
     }
-    if raw_acceptance_id is .Some(aid) {
-        if aid.starts_with("operator-attestation:") {
-            out.push_str(",\"acceptance_source\":\"operator_attestation\"")
-        } else {
-            out.push_str(",\"acceptance_id\":")
-            bspent.runtime.ipc.push_json_str(mut out, aid)
-        }
+    if execution_id is .Some(eid) {
+        out.push_str(",\"execution_id\":")
+        bspent.runtime.ipc.push_json_str(mut out, eid)
+    }
+    if execution_source is .Some(esrc) {
+        out.push_str(",\"execution_source\":")
+        bspent.runtime.ipc.push_json_str(mut out, esrc)
+    }
+    if admission_seq is .Some(seq) {
+        out.push_str(",\"admission_seq\":")
+        out.push_u64(seq)
+    }
+    if sum_debit is .Some(sd) {
+        out.push_str(",\"sum_debit\":")
+        out.push_i64(sd)
+    }
+    if approval_ref is .Some(aref) {
+        out.push_str(",\"approval_ref\":")
+        bspent.runtime.ipc.push_json_str(mut out, aref)
+    }
+    if approved_by_uid is .Some(op) {
+        out.push_str(",\"approved_by_uid\":")
+        out.push_u64(op.to_u64())
     }
     out.push_str(",\"lookup_count\":")
     out.push_u64(lookup_count.to_u64())
@@ -700,6 +877,7 @@ priv fn write_attempt_view_fields(
 pub fn write_attempt_view_json(
     a: bspent.runtime.store.AttemptRow,
     lookup_remaining: Option<u32>,
+    include_admin_provenance: bool,
     mut out: std.bytes.Bytes,
 ) {
     write_attempt_view_fields(
@@ -707,7 +885,12 @@ pub fn write_attempt_view_json(
         a.revision,
         a.state.as_str(),
         a.receipt_json,
-        a.acceptance_id,
+        a.execution_id,
+        a.execution_source,
+        if include_admin_provenance { .Some(a.admission_seq) } else { .None },
+        if include_admin_provenance { .Some(a.sum_debit) } else { .None },
+        if include_admin_provenance { a.approval_ref } else { .None },
+        if include_admin_provenance { a.approved_by_uid } else { .None },
         a.lookup_count,
         lookup_remaining,
         a.created_at_unix,
@@ -722,7 +905,12 @@ pub fn write_agent_attempt_row_json(a: bspent.runtime.store.AgentAttemptRow, mut
         a.revision,
         a.state_str,
         a.receipt_json,
-        a.acceptance_id,
+        a.execution_id,
+        a.execution_source,
+        .None,
+        .None,
+        .None,
+        .None,
         a.lookup_count,
         .None,
         a.created_at_unix,
@@ -766,8 +954,12 @@ pub fn write_evidence_json(ev: bspent.runtime.store.EvidenceRow, mut out: std.by
 }
 
 /// Appends one work list item JSON object directly into a caller-owned `Bytes` buffer.
-pub fn write_work_list_item_json(item: bspent.runtime.store.WorkListItem, mut out: std.bytes.Bytes) {
-    out.push_str("{\"work_key\":")
+pub fn write_work_list_item_json(
+    item: bspent.runtime.store.WorkListItem,
+    include_latest_attempt_ref: bool,
+    mut out: std.bytes.Bytes,
+) {
+    out.push_str("{\"kind\":\"work\",\"work_key\":")
     bspent.runtime.ipc.push_json_str(mut out, item.work_key)
     out.push_str(",\"route\":")
     bspent.runtime.ipc.push_json_str(mut out, item.route)
@@ -779,14 +971,46 @@ pub fn write_work_list_item_json(item: bspent.runtime.store.WorkListItem, mut ou
     bspent.runtime.ipc.push_json_str(mut out, item.next.as_str())
     out.push_str(",\"updated_at_unix\":")
     out.push_i64(item.updated_at_unix)
+    if item.action_bucket is .Some(ab) {
+        out.push_str(",\"action_bucket\":")
+        bspent.runtime.ipc.push_json_str(mut out, ab)
+    }
+    if include_latest_attempt_ref && (item.latest_attempt_ref is .Some(lat)) {
+        out.push_str(",\"latest_attempt_ref\":")
+        bspent.runtime.ipc.push_json_str(mut out, lat)
+    }
+    if item.pending_approval_ref is .Some(par) {
+        out.push_str(",\"pending_approval_ref\":")
+        bspent.runtime.ipc.push_json_str(mut out, par)
+    }
     out.push_byte('}')
+}
+
+/// Appends one needs-action approval list item JSON object into a caller-owned `Bytes` buffer.
+pub fn write_needs_action_approval_json(item: bspent.runtime.approval.ApprovalListItem, mut out: std.bytes.Bytes) {
+    out.push_str("{\"kind\":\"approval\",\"approval_ref\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.approval_ref)
+    out.push_str(",\"work_key\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.work_key)
+    out.push_str(",\"route\":")
+    bspent.runtime.ipc.push_json_str(mut out, item.route)
+    out.push_str(",\"caller_uid\":")
+    out.push_u64(item.caller_uid.to_u64())
+    out.push_str(",\"created_at_unix\":")
+    out.push_i64(item.created_at_unix)
+    out.push_str(",\"expires_at_unix\":")
+    out.push_i64(item.expires_at_unix)
+    out.push_str(",\"sum_debit\":")
+    out.push_i64(item.sum_debit)
+    out.push_str(",\"action_bucket\":\"pending_approvals\",\"next\":\"inspect\"}")
 }
 
 pub fn format_attempt_view_json(
     a: bspent.runtime.store.AttemptRow,
     lookup_remaining: Option<u32>,
+    include_admin_provenance: bool,
 ) -> str {
-    let out = std.bytes.Bytes.with_capacity(240u64)
-    write_attempt_view_json(a, lookup_remaining, mut out)
+    let out = std.bytes.Bytes.with_capacity(280u64)
+    write_attempt_view_json(a, lookup_remaining, include_admin_provenance, mut out)
     bytes_to_str_lossless(move out)
 }

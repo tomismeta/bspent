@@ -55,6 +55,133 @@ priv fn sat_sub_pos_i64_to_u64(hi: i64, lo: i64) -> u64 {
 }
 
 @derive(Eq, Ord, Hash, Show, Copy)
+pub enum ActivityCategoryCore {
+    Identity,
+    Read,
+    Mutation,
+    Lookup,
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum HttpObservationKindCore {
+    Complete2xx,
+    Complete402,
+    IdentityProbe401,
+    Ordinary401OrPermission403,
+    RateLimited429Or403,
+    ServiceUnavailable502To504,
+    OtherCompleteStatus,
+    PostDispatchTransportInterruption,
+    InterruptedWithRateLimitHeaders,
+    OversizedOrUnsupportedEncoding,
+    LocalPreDispatchAbort,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct TrafficClassificationCore {
+    pub breaker_event: BreakerEvent,
+    pub release_probe_if_owned: bool,
+    pub probe_was_sent: bool,
+    pub persist_restriction: bool,
+    pub validate_business_body: bool,
+    pub preserve_pending_on_pause: bool,
+}
+
+pub fn classify_http_observation_core(kind: HttpObservationKindCore) -> TrafficClassificationCore {
+    match kind {
+        .Complete2xx => TrafficClassificationCore {
+            breaker_event: .Success,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: true,
+            preserve_pending_on_pause: false,
+        },
+        .Complete402 => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: true,
+            preserve_pending_on_pause: false,
+        },
+        .IdentityProbe401 => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: true,
+        },
+        .Ordinary401OrPermission403 | .OtherCompleteStatus => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .RateLimited429Or403 => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .ServiceUnavailable502To504 => TrafficClassificationCore {
+            breaker_event: .ServiceUnavailable,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .PostDispatchTransportInterruption => TrafficClassificationCore {
+            breaker_event: .Outage,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .InterruptedWithRateLimitHeaders => TrafficClassificationCore {
+            breaker_event: .Outage,
+            release_probe_if_owned: false,
+            probe_was_sent: true,
+            persist_restriction: true,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .OversizedOrUnsupportedEncoding => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: true,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+        .LocalPreDispatchAbort => TrafficClassificationCore {
+            breaker_event: .Neutral,
+            release_probe_if_owned: true,
+            probe_was_sent: false,
+            persist_restriction: false,
+            validate_business_body: false,
+            preserve_pending_on_pause: false,
+        },
+    }
+}
+
+pub fn can_wait_for_continuation_slot(
+    next_slot_ms: u64,
+    now_ms: u64,
+    request_deadline_ms: u64,
+    restriction_active: bool,
+) -> bool {
+    !restriction_active && next_slot_ms >= now_ms && next_slot_ms <= request_deadline_ms
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
 pub enum BreakerState {
     Closed,
     Suspect,
@@ -241,6 +368,7 @@ pub struct ReleaseProbeInput {
     pub owner: u64,
     pub generation_matches: bool,
     pub sent: bool,
+    pub start_seq: u64 = 0u64,
     pub now_ms: u64,
 }
 
@@ -261,10 +389,16 @@ pub fn release_probe(breaker: Breaker, input: ReleaseProbeInput) -> Breaker {
     } else {
         breaker.until_ms
     }
+    let next_seq: u64 = if sent && input.start_seq > breaker.last_applied_start_seq {
+        input.start_seq
+    } else {
+        breaker.last_applied_start_seq
+    }
     Breaker {
         state: BreakerState.Open,
         owner: .None,
         until_ms,
+        last_applied_start_seq: next_seq,
         ..breaker
     }
 }
@@ -272,11 +406,49 @@ pub fn release_probe(breaker: Breaker, input: ReleaseProbeInput) -> Breaker {
 pub fn apply_oversized_response_breaker(
     breaker: Breaker,
     probe_owner: Option<u64>,
+    start_seq: u64,
     now_ms: u64,
 ) -> Breaker {
     match probe_owner {
-        .Some(owner) => release_probe(breaker, ReleaseProbeInput { owner, generation_matches: true, sent: true, now_ms }),
+        .Some(owner) => release_probe(breaker, ReleaseProbeInput { owner, generation_matches: true, sent: true, start_seq, now_ms }),
         .None => breaker,
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ObservationBreakerInput {
+    pub kind: HttpObservationKindCore,
+    pub now_ms: u64,
+    pub seq: u64,
+    pub probe_owner: Option<u64>,
+    pub generation_matches: bool,
+    pub open_immediately: bool,
+    pub stagger_seconds: u8,
+}
+
+pub fn apply_observation_to_breaker(breaker: Breaker, input: ObservationBreakerInput) -> Breaker {
+    let cls = classify_http_observation_core(input.kind)
+    if cls.release_probe_if_owned {
+        match input.probe_owner {
+            .Some(owner) => release_probe(breaker, ReleaseProbeInput {
+                owner,
+                generation_matches: input.generation_matches,
+                sent: cls.probe_was_sent,
+                start_seq: input.seq,
+                now_ms: input.now_ms,
+            }),
+            .None => breaker,
+        }
+    } else {
+        apply_breaker_event(breaker, BreakerEventInput {
+            event: cls.breaker_event,
+            now_ms: input.now_ms,
+            seq: input.seq,
+            owner_opt: input.probe_owner,
+            generation_matches: input.generation_matches,
+            open_immediately: input.open_immediately,
+            stagger_seconds: input.stagger_seconds,
+        })
     }
 }
 
@@ -334,7 +506,9 @@ pub fn classify_github_403(input: Github403Input) -> Github403Decision {
         return Github403Decision.PrimaryRateLimit(clamp_restriction_deadline(floor, now_unix))
     }
     if retry_after is .Some(ra) {
-        return Github403Decision.SecondaryRateLimit(clamp_restriction_deadline(ra, now_unix))
+        let min_next: i64 = sat_add_i64(now_unix, 1i64)
+        let floor: i64 = if ra > min_next { ra } else { min_next }
+        return Github403Decision.SecondaryRateLimit(clamp_restriction_deadline(floor, now_unix))
     }
     if secondary_body_signal {
         let floor: i64 = sat_add_i64(now_unix, GITHUB_SECONDARY_COOLDOWN_SECS.to_i64())

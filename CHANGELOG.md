@@ -2,6 +2,51 @@
 
 All notable changes to `bspent` are documented in this file.
 
+## [v0.0.4] - 2026-12-28
+
+Complete write authority in pure native **Blood `0.0.26`**: validated HTTP `402` business refusals, permanent approval tombstones and caller withdrawal (`withdraw`), explicit non-executed work closeout (`resolve --close`), closed nested JSON object selectors (RFC 6901), implicit-unit sum allowances, unified operator action queues (`list --admin --needs-action`), cursor pagination, three-account custody with fd-free `fchmodat` WAL/SHM tightening, and a clean-break `contract_version: 1` JSON envelope — with zero custom C and zero `std.Unsafe`.
+
+### Action Required
+- **Clean-break machine contracts (zero silent migration):** `v0.0.4` uses SQLite `PRAGMA application_id = WFEX` (`1464222808`) + `PRAGMA user_version = 3` (8 `STRICT` tables including `work_tombstones` and persisted `works.(action_basis, attempt_count, local_abort_count)`), `WF-WITNESS-3` external checkpoints binding a unified append-only `(seal_seq, seal_commitment)` chain across tombstones and work closeouts, IPC protocol v4 (`WFNT\x04`, `WFRQ`/`WFRP`), and a `contract_version: 1` JSON envelope (`{contract_version, exit_code, next, error?, retry_after?, data?}` — removing top-level `ok`, `status`, `replayed`, and `directive`; moving `replayed` to `data.replayed`; replacing flat string `error` with `{"code", "message"}`). Existing `v0.0.3` authorities fail closed without modifying durable state; follow the cutover steps in [README.md](https://github.com/tomismeta/bspent/blob/v0.0.4/README.md#upgrading-from-v003).
+- **CLI, config & JSON contract deltas from `v0.0.3`:**
+  - `resolve --accepted` / `--acceptance-id` are renamed to `--executed` / `--execution-id` (old flags rejected with exit `1`); `[routes.<name>.lookup].acceptance_id_pointer` is renamed to `execution_id_pointer`.
+  - Work and attempt states use explicit vocabulary: `dispatched_unverified` → `http_success_validated`, `accepted` → `execution_confirmed` (with `execution_source`: `route_lookup` or `operator_attestation`), `unknown` → `outcome_unknown`, plus new `http_refusal_validated` and `not_executed_closed`.
+  - `bspent inspect <work_key>` on an unknown key now exits `3` (`error.code = "not_found"`, `next = "fix_input"`) rather than exiting `0` with `{work: null, approval: null}`.
+  - All `bspent list` modes (`--pending-approvals`, `--unresolved`, `--needs-action`, default) emit unified `data.items` (replacing `data.works` and `data.approvals`).
+  - Kernel `EACCES` socket/root denials now exit `3` (`error.code = "permission_denied"`, `next = "operator_required"`) instead of exit `2` (`daemon_unavailable`).
+  - `bspent deny <ref>` requires non-blank `--reason TEXT`, and `bspent approve` / `bspent resolve` (`--executed`, `--not-executed`, `--close`, `--replace`) require `--confirm` (exit `1`, `invalid_arguments` if omitted).
+
+### For Agents
+- **Validated HTTP `402` business refusals (`[routes.<name>.refusal]`):** Routes declaring `statuses = [402]` and exact typed scalar `assert_json` predicates settle matching declines deterministically as `http_refusal_validated` (`exit 3`, `error.code = "upstream_refused"`, `next = "done"`, `data.http_status = 402`, `data.replayed = false` first / `true` on replay, zero unresolved burn, permanent allowance debit, `--replace` refused with `next = "done"`). Non-matching `402` responses remain `outcome_unknown` (exit `4`).
+- **Caller withdrawal (`bspent withdraw <work_key> --approval-ref <ref>`):** Original callers can permanently withdraw their own pending approval with exact anti-ABA `approval_ref`, freeing approval buffer capacity immediately while sealing a permanent `withdrawn` tombstone into the witness chain. Repeated identical withdrawals exit `0` (`next: "done"`); resubmitting the key exits `3` (`approval_withdrawn`, `next: "done"`); withdrawing already-admitted work exits `3` (`withdraw_refused`, `next: "inspect"`).
+- **Closed nested JSON selectors (RFC 6901) & structured params:** `body_allowed`, `body_required`, `body_bounds`, `work_key_template`, `[allowance.sum]`, and `[routes.<name>.approval].above` now accept precompiled RFC 6901 JSON pointers (e.g. `"/payment/amount"`) on JSON routes with strict closed nested object ownership (undeclared sibling keys inside owned objects rejected). Query/body names support structured syntax (brackets/dots/trailing arrays) and path placeholders allow hyphens.
+- **Implicit-unit sum allowances & native reactor settlement:** `[allowance.sum]` supports `implicit_unit` alongside body-field units for homogeneous APIs without an explicit currency field. `bspent call` and `bspent approve --confirm --wait SECS` settle natively in the single-reactor `TimerHeap` without client polling loops.
+- **Traffic, rotation & lookup parity fixes:** `401`/`429` no longer count as circuit-breaker success; neutral half-open probes release ownership cleanly; mutations recheck breaker state pre-wire; local replays and read-only admin/agent commands skip rotation probes; triggering callers across `verify_on_change` rotation wait one bounded non-blocking `min_spacing_ms` continuation timer; positive lookup requires exact HTTP `200` and discovers historical contradictions (`disputed`); null mutation receipts are rejected; and delayed echoes of rotated-out credentials are caught via send-time linear `Secret` custody.
+
+### For Operators
+- **Unified operator queue & keyset cursor pagination:** `bspent health` reports O(1) maintained `data.actions` counts (`pending_approvals`, `unresolved_works`, `replacement_required`, `blocked_works`, `in_flight`, `retryable_works`) and `data.actions.authority` blockers alongside `credential_rotations_since_start` and `last_binding_verified_unix`. `bspent list --admin --needs-action [--limit N] [--cursor TOKEN]` returns a unified paginated queue across actionable works (including `latest_attempt_ref` for immediate `resolve`) and standalone pending approvals plus `data.authority`. All `list` modes support opaque authority/filter/viewer-bound `--cursor` paging (`{items, next_cursor, has_more}`), and `bspent inspect --admin <work_key> [--cursor TOKEN]` pages evidence in 100-row pages with `peer_uid`-bound cursors.
+- **Explicit work closeout (`bspent resolve --not-executed --close` / `--close`):** Operators can atomically confirm non-execution and permanently close a work, or close an already `not_executed` or exclusively `aborted_local` work via standalone `--close`, transitioning it to `not_executed_closed` (`work_closed`, exit `3`, `next: "done"`) and sealing the closeout into the witness chain.
+- **Three-account custody, post-TLS custody recheck & fd-free WAL/SHM tightening:** Supports three-account (`0711` root, disjoint `0710` `admin/` & `agent/`, `0660` sockets) and two-UID (`0710`) custody with fail-closed non-`ENOENT` stat checks, exact `0600`/`0400`/`0700`/`S_IFSOCK` mode validation, live custody drift revalidation (including inside the post-TLS pre-wire gate), read-only pre-open SQLite sidecar validation, and fd-free `fstatat` + `fchmodat` WAL/SHM mode tightening after format validation without opening `-shm`.
+- **Permanent denials without approval-lane DoS & static header checks:** `bspent deny` writes a permanent tombstone in `work_tombstones` and frees `approvals` buffer space immediately; `bspent check` warns on credential-shaped static header names without printing values; `[target.limits]` enforces explicit upper bounds.
+
+### Security & Verification
+- **Pure-Blood `0.0.26` capability isolation:** Zero custom C, zero `std.Unsafe`, `caps: []` on `bspent.core` and `bspent.config`, minimal 10-symbol POSIX syscall allowlist isolated in `runtime/os.blood` (`fchmodat` added for fd-free WAL/SHM tightening), and compile-time `linear struct PendingApproval -> ApprovedDispatch -> AuthorizedDispatch -> WriteTicket -> DispatchedLease` custody forbidding minting on tombstoned, closed, or validated-refusal works.
+- **Verified release gates:** 84 uncached Blood tests (`BLOOD_NO_VERDICT_CACHE=1 blood test`), 14 exhaustive `pkg/verify` BFS concurrency, persistence, seal-chain, and breaker models with 46 exact-identity fail-first mutation gates, executable golden contract suites, `@budget(max_heap_allocs: 0)` hot-path proofs, `SimHost` disk-crash chaos, offline real-TLS 1.3 boundary tests, 12-seed blind wire-only fault simulations, real-process `SIGKILL`/`SIGTERM` crash qualification, seeded property fuzzing (`--seeds 0:250`), `--guard=underflow`, multi-threaded `--tsan`, `0` `blood lint` findings, and CI-validated `examples/stripe.toml` and `examples/github.toml`.
+
+### Install
+- Source (Blood `0.0.26`): `blood build bspent.cli.main --opt z --lto full -o ./bspent`
+- Prebuilt archives attached below: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, and `aarch64-apple-darwin`.
+
+### Verify
+- All release archives (Linux + macOS) and SPDX SBOM: `sha256sum -c SHA256SUMS` (or `shasum -a 256 -c SHA256SUMS` on macOS)
+- Standalone macOS archive checksum: `shasum -a 256 -c bspent-v0.0.4-aarch64-apple-darwin.tar.gz.sha256`
+- Build provenance (run once per artifact):
+  - `gh attestation verify bspent-v0.0.4-x86_64-unknown-linux-gnu.tar.gz -R tomismeta/bspent`
+  - `gh attestation verify bspent-v0.0.4-aarch64-unknown-linux-gnu.tar.gz -R tomismeta/bspent`
+  - `gh attestation verify bspent-v0.0.4-aarch64-apple-darwin.tar.gz -R tomismeta/bspent`
+
+[README](https://github.com/tomismeta/bspent/blob/v0.0.4/README.md) · [SECURITY](https://github.com/tomismeta/bspent/blob/v0.0.4/SECURITY.md) · [Changelog](https://github.com/tomismeta/bspent/blob/v0.0.4/CHANGELOG.md)
+
 ## [v0.0.3] - 2026-12-26
 
 Consumable HTTP write authority in pure native **Blood `0.0.23`**: optional per-route `body_bounds`, validation-only `work_key_template`, finite non-renewing `[allowance]`, and OS-authenticated two-UID operator `approval` — with clean-break storage, witness, and IPC v3 contracts, zero custom C, and zero `std.Unsafe`.

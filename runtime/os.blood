@@ -9,12 +9,16 @@ pub struct OsError {
     pub msg: str,
     pub not_found: bool = false,
     pub already_exists: bool = false,
+    pub permission_denied: bool = false,
+    pub errno_code: i32 = 0i32,
 }
 
 @derive(Eq, Show)
 pub struct FileMeta {
     pub is_file: bool,
     pub is_dir: bool,
+    pub is_symlink: bool = false,
+    pub is_socket: bool = false,
     pub uid: u32,
     pub gid: u32,
     pub mode: u32,
@@ -74,6 +78,7 @@ pub shareable extern service PosixSys {
     fn setrlimit(resource: i32, rlim: RLimit) -> i32 fails { std.os.Errno } = "setrlimit";
     fn fchown(fd: i32, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "fchown";
     fn lchown(path: std.ffi.CStr, uid: u32, gid: u32) -> i32 fails { std.os.Errno } = "lchown";
+    fn fchmodat(dirfd: i32, path: std.ffi.CStr, mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat";
     fn statvfs(path: std.ffi.CStr, mut out: StatVfsBuf) -> i32 fails { std.os.Errno } = "statvfs";
     fn getpwuid_r(uid: u32, mut pwd: PasswdBuf, mut buf: [u8], mut out_ptr: PasswdPtr) -> i32 = "getpwuid_r";
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32 fails { std.os.Errno } = "prctl";
@@ -89,6 +94,8 @@ priv fn errno_to_os(label: str, e: std.os.Errno) -> OsError {
         msg: "${label}: errno=${e.code}",
         not_found: e.code == std.os.ENOENT,
         already_exists: e.code == std.os.EEXIST,
+        permission_denied: e.code == std.os.EACCES || e.code == std.os.EPERM,
+        errno_code: e.code,
     }
 }
 
@@ -97,6 +104,8 @@ priv fn io_to_os(label: str, e: std.sys.IoError) -> OsError {
         msg: "${label}: ${e}",
         not_found: e.kind is std.sys.IoKind.NotFound,
         already_exists: e.kind is std.sys.IoKind.Exists,
+        permission_denied: e.kind is std.sys.IoKind.Denied,
+        errno_code: 0i32,
     }
 }
 
@@ -109,6 +118,8 @@ priv fn meta_from_cstat(st: std.sys.CStat) -> FileMeta {
     FileMeta {
         is_file: ftype == 0x8000u32,
         is_dir: ftype == 0x4000u32,
+        is_symlink: ftype == 0xA000u32,
+        is_socket: ftype == 0xC000u32,
         uid: std.sys.stat_uid(st),
         gid: std.sys.stat_gid(st),
         mode: raw_mode & 0o7777u32,
@@ -288,12 +299,85 @@ pub fn fchmod_dir(dir: std.os.DirFd, mode: u32) needs { PosixHost } fails { OsEr
     }
 }
 
-pub fn fchown_gid(fd: std.os.Fd, gid: u32) needs { PosixHost } fails { OsError } {
-    try {
-        let _ = PosixSys.fchown(fd.borrow().raw_fd(), std.u32.MAX, gid)?
-    } catch {
-        e => fail errno_to_os("fchown", e),
+/// Read-only regular-file verification via `fstatat(AT_SYMLINK_NOFOLLOW)` without opening or
+/// modifying the target entry. Absent entries (`ENOENT`) succeed; symlinks, FIFOs, sockets, and
+/// directories fail closed.
+pub fn verify_regular_if_present(dir: std.os.DirFd, name: str) needs { PosixHost } fails { OsError } {
+    let st = match try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let oe = errno_to_os("fstatat(${name})", e)
+            if oe.not_found { return }
+            fail oe
+        },
     }
+    let meta: FileMeta = meta_from_cstat(st)
+    if meta.is_symlink {
+        fail OsError { msg: "refusing symlink '${name}'" }
+    }
+    if !meta.is_file {
+        fail OsError { msg: "refusing non-regular file '${name}'" }
+    }
+}
+
+/// Tightens permissions on a regular file inside `dir` WITHOUT calling `open`/`close` on it
+/// (crucial for SQLite WAL `-shm` files, where opening and closing a second descriptor drops
+/// process-wide POSIX `fcntl` WAL locks). Fails closed on symlinks and non-regular files.
+pub fn fchmodat_regular_if_needed(dir: std.os.DirFd, name: str, mode: u32) needs { PosixHost } fails { OsError } {
+    let st = match try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW) {
+        .Ok(s) => s,
+        .Err(e) => {
+            let oe = errno_to_os("fstatat(${name})", e)
+            if oe.not_found { return }
+            fail oe
+        },
+    }
+    let meta: FileMeta = meta_from_cstat(st)
+    if meta.is_symlink {
+        fail OsError { msg: "refusing to chmod symlink '${name}'" }
+    }
+    if !meta.is_file {
+        fail OsError { msg: "refusing to chmod non-regular file '${name}'" }
+    }
+    if meta.mode == mode { return }
+    provide { std.mem.Arena } {
+        let cname: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch {
+            std.Malformed { .. } => fail OsError { msg: "interior NUL in name" },
+        }
+        try {
+            let _ = PosixSys.fchmodat(dir.raw_fd(), cname, mode, 0i32)?
+        } catch {
+            e => fail errno_to_os("fchmodat(${name})", e),
+        }
+    }
+}
+
+pub fn fchmodat_mode(dir: std.os.DirFd, name: str, mode: u32) needs { PosixHost } fails { OsError } {
+    let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        e => fail errno_to_os("fstatat(${name})", e),
+    }
+    let meta: FileMeta = meta_from_cstat(st)
+    if meta.is_symlink {
+        fail OsError { msg: "refusing to chmod symlink '${name}'" }
+    }
+    if meta.mode == mode { return }
+    provide { std.mem.Arena } {
+        let cname: std.ffi.CStr = try { std.ffi.CStr.from_str(name)? } catch {
+            std.Malformed { .. } => fail OsError { msg: "interior NUL in name" },
+        }
+        try {
+            let _ = PosixSys.fchmodat(dir.raw_fd(), cname, mode, 0i32)?
+        } catch {
+            e => fail errno_to_os("fchmodat(${name})", e),
+        }
+    }
+}
+
+pub fn fstatat_meta(dir: std.os.DirFd, name: str) -> FileMeta needs { PosixHost } fails { OsError } {
+    let st = try { dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)? } catch {
+        e => fail errno_to_os("fstatat(${name})", e),
+    }
+    meta_from_cstat(st)
 }
 
 pub fn fchown_dir_gid(dir: std.os.DirFd, gid: u32) needs { PosixHost } fails { OsError } {

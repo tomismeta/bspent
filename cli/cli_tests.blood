@@ -82,17 +82,18 @@ test "cli parser: help, version, flag validation, duplicate flags, --root positi
         assert bspent.cli.run_cli(["resolve", "--help"]) == 0u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("--not-executed")
 
-        // Unknown command -> exit 1 compact JSON
+        // Unknown command -> exit 1 compact JSON (contract_version: 1)
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["nope"]) == 1u8
         let err_out: str = std.sys.Stdio.Capture.stdout_text()?.trim()
-        assert err_out.contains("\"status\":\"unknown_command\"")
+        assert err_out.contains("\"contract_version\":1")
+        assert err_out.contains("\"code\":\"unknown_command\"")
         assert err_out.contains("\"exit_code\":1")
 
         // Missing root when BSPENT_ROOT unset -> exit 1 missing_root
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["check"]) == 1u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\":\"missing_root\"")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"missing_root\"")
 
         // Duplicate --root rejected -> exit 1
         std.sys.Stdio.Capture.clear_stdout()
@@ -241,19 +242,18 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
             // Resume binds initial credential generation cleanly!
             let r0 = d.op_resume()
             assert r0.exit_code == 0u8
-            assert r0.status == "running"
             assert r0.data_json == .Some("{\"lifecycle\":\"running\"}")
             assert !r0.to_json_str().contains(sentinel1)
 
             // Raw AND unicode-escaped (\u0074 = 't') secret echo in caller params MUST be refused BEFORE DB/wire!
             let echo_raw = d.op_call(uid, "fire", .Some("wk-echo-1"), "{\"note\":\"${sentinel1}\"}", 5u64)
             assert echo_raw.exit_code == 3u8
-            assert echo_raw.status == "invalid_request"
+            assert echo_raw.error_code() == .Some("invalid_request")
             assert !echo_raw.to_json_str().contains(sentinel1)
 
             let echo_uni = d.op_call(uid, "fire", .Some("wk-echo-2"), "{\"note\":\"\\u0074opsecret-sentinel-alpha-918273645\"}", 5u64)
             assert echo_uni.exit_code == 3u8
-            assert echo_uni.status == "invalid_request"
+            assert echo_uni.error_code() == .Some("invalid_request")
             assert !echo_uni.to_json_str().contains(sentinel1)
 
             // Relaxing credential file mode to 0644 -> next call durably pauses!
@@ -266,7 +266,7 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
             }
             let bad_m = d.op_call(uid, "fire", .Some("wk-badmode"), "{\"note\":\"hi\"}", 5u64)
             assert bad_m.exit_code == 2u8
-            assert bad_m.status == "paused"
+            assert bad_m.error_code() == .Some("paused")
             assert bad_m.next == .OperatorRequired
             assert bad_m.retry_after == .None
             assert !bad_m.to_json_str().contains(sentinel1)
@@ -285,7 +285,7 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
             write_file_in_dir(root, "token.secret", sentinel2, 0o600u32)?
             let drifted = d.op_call(uid, "fire", .Some("wk-drift"), "{\"note\":\"hi\"}", 5u64)
             assert drifted.exit_code == 2u8
-            assert drifted.status == "paused"
+            assert drifted.error_code() == .Some("paused")
             assert drifted.next == .OperatorRequired
             assert drifted.retry_after == .None
             assert !drifted.to_json_str().contains(sentinel1)
@@ -293,7 +293,8 @@ test "security hardening: symlink subdir refusal, credential drift/rotation, uni
 
             // Health reports paused (needs_operator) with zero secret leaks
             let h = d.op_health()
-            assert h.status == "needs_operator"
+            assert h.exit_code == 0u8
+            assert h.to_json_str().contains("\"health\":\"needs_operator\"")
             assert !h.to_json_str().contains(sentinel1)
             assert !h.to_json_str().contains(sentinel2)
 
@@ -359,7 +360,29 @@ test "cli v0.0.3: approve/deny/inspect/list/preview parsers, structured config_e
 
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", "/tmp", "list", "--unresolved", "--pending-approvals"]) == 1u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("cannot be combined")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("mutually exclusive")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "list", "--needs-action"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--needs-action requires --admin")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "inspect", "wk-1", "--cursor", "c1"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--cursor requires --admin")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "withdraw", "wk-1"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("--approval-ref")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "resolve", "att-1", "--accepted", "--reason", "legacy", "--confirm"]) == 1u8
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("unknown option '--accepted'")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert bspent.cli.run_cli(["--root", "/tmp", "call", "pay", "--api-key=SUPERSECRET99"]) == 1u8
+        let sec_err: str = std.sys.Stdio.Capture.stdout_text()?
+        assert sec_err.contains("--api-key")
+        assert !sec_err.contains("SUPERSECRET99")
 
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", "/tmp", "inspect", "wk-1", "--approval-ref", "apr-1"]) == 1u8
@@ -375,7 +398,7 @@ test "cli v0.0.3: approve/deny/inspect/list/preview parsers, structured config_e
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", root.clone(), "check"]) == 1u8
         let cfg_err_out: str = std.sys.Stdio.Capture.stdout_text()?
-        assert cfg_err_out.contains("\"status\":\"config_error\"")
+        assert cfg_err_out.contains("\"code\":\"config_error\"")
         assert cfg_err_out.contains("\"field\":")
         assert cfg_err_out.contains("\"reason\":")
 
@@ -399,19 +422,19 @@ test "cli v0.0.3: approve/deny/inspect/list/preview parsers, structured config_e
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", root.clone(), "preview", "pay", "--work-key", "pay:wrong", "--json", "{\"amount\":100,\"currency\":\"usd\",\"order_id\":\"ord-1\"}"]) == 1u8
         let prev_mm: str = std.sys.Stdio.Capture.stdout_text()?
-        assert prev_mm.contains("\"status\":\"work_key_mismatch\"")
+        assert prev_mm.contains("\"code\":\"work_key_mismatch\"")
         assert prev_mm.contains("\"route\":\"pay\"")
 
         // Out of bounds amount -> exit 1 body_bound_violation
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", root.clone(), "preview", "pay", "--work-key", "pay:ord-1", "--json", "{\"amount\":2000,\"currency\":\"usd\",\"order_id\":\"ord-1\"}"]) == 1u8
         let prev_bb: str = std.sys.Stdio.Capture.stdout_text()?
-        assert prev_bb.contains("\"status\":\"body_bound_violation\"")
+        assert prev_bb.contains("\"code\":\"body_bound_violation\"")
 
         // --work-key on read route rejected -> exit 1
         std.sys.Stdio.Capture.clear_stdout()
         assert bspent.cli.run_cli(["--root", root.clone(), "preview", "get_pay", "--work-key", "k1"]) == 1u8
-        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"status\":\"invalid_arguments\"")
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("\"code\":\"invalid_arguments\"")
 
         // 4. Single-UID 0700 root with [routes.pay.approval] MUST fail closed on BOTH check and init
         //    with ZERO DB files created on refused init!
@@ -423,5 +446,147 @@ test "cli v0.0.3: approve/deny/inspect/list/preview parsers, structured config_e
         assert bspent.cli.run_cli(["--root", root.clone(), "init"]) == 1u8
         assert std.sys.Stdio.Capture.stdout_text()?.contains("approval_requires_distinct_agent_uid")
         assert !(std.sys.Fs.exists("${root}/effects.sqlite3")?)
+    }
+}
+
+priv fn read_cli_fixture_obj(rel_path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, bspent.core.json_strict.JsonStrictError } {
+    let raw: Vec<u8> = match try std.sys.Fs.read(rel_path) {
+        .Ok(b) => b,
+        .Err(_) => std.sys.Fs.read("../${rel_path}")?,
+    }
+    let txt: str = std.text.from_utf8_slice(raw.view_of())?
+    bspent.core.json_strict.parse_strict_object(txt)?
+}
+
+priv fn check_v1_envelope_hygiene(raw_out: str) fails { bspent.core.json_strict.JsonStrictError } {
+    let doc = bspent.core.json_strict.parse_strict_object(raw_out)?
+    let std.json.Value.Object { keys, .. } = doc else { assert false; return }
+    assert doc.get_view("contract_version") is .Some(_)
+    assert doc.get_view("exit_code") is .Some(_)
+    assert doc.get_view("next") is .Some(_)
+    for i in 0u64..keys.len() {
+        let k: str = keys[i]
+        assert k != "ok" && k != "status" && k != "replayed"
+    }
+}
+
+test "golden fixture: contract_v1.json (17 accepted + 14 rejected CLI grammar vectors, vocabularies & version boundaries)" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Dns.Live,
+        std.sys.Env.Test,
+        std.sys.SystemFs,
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.SystemProcess,
+        std.sys.Random.Live,
+        std.sys.Signals.Live,
+        std.sys.Stdio.Capture,
+        std.sys.TlsRoots.Live,
+        std.sys.Unix.Live,
+        std.tasks.PoolTasks,
+        bspent.runtime.os.PosixSys,
+        std.os.Libc,
+    } {
+        let doc = read_cli_fixture_obj("tests/fixtures/contract_v1.json")?
+        let .Some(vb) = doc.get_view("version_boundaries") else { assert false; return }
+        let .Some(blood_vb) = vb.to_owned().get_view("blood") else { assert false; return }
+        let bvb = blood_vb.to_owned()
+        assert bvb.get_view("sqlite_application_id") == .Some(.Str { value: "WFEX" })
+        assert bspent.core.json_strict.strict_i64(bvb.get_view("sqlite_user_version").get()?.to_owned()) == .Some(3i64)
+        assert bvb.get_view("witness_header") == .Some(.Str { value: "WF-WITNESS-3\n" })
+        assert bvb.get_view("ipc_preface_magic") == .Some(.Str { value: "WFNT" })
+        assert bspent.core.json_strict.strict_i64(bvb.get_view("ipc_protocol_version").get()?.to_owned()) == .Some(4i64)
+        assert bspent.runtime.ipc.CONTRACT_VERSION == 1u8
+
+        // Verify vocabularies match core enums identically
+        let .Some(voc_v) = doc.get_view("vocabularies") else { assert false; return }
+        let voc = voc_v.to_owned()
+        if voc.get_view("attempt_states") is .Some(av) {
+            let std.json.Value.List { items } = av.to_owned() else { assert false; return }
+            assert items.len() == 8u64
+            for i in 0u64..items.len() {
+                let std.json.Value.Str { value: s } = items[i] else { assert false; return }
+                assert bspent.core.work.AttemptStateKind.parse(s) is .Some(_)
+            }
+        } else { assert false }
+        if voc.get_view("work_dispositions") is .Some(dv) {
+            let std.json.Value.List { items } = dv.to_owned() else { assert false; return }
+            assert items.len() == 11u64
+            for i in 0u64..items.len() {
+                let std.json.Value.Str { value: s } = items[i] else { assert false; return }
+                assert bspent.core.work.WorkDisposition.parse(s) is .Some(_)
+            }
+        } else { assert false }
+        if voc.get_view("next_actions") is .Some(nv) {
+            let std.json.Value.List { items } = nv.to_owned() else { assert false; return }
+            assert items.len() == 5u64
+            for i in 0u64..items.len() {
+                let std.json.Value.Str { value: s } = items[i] else { assert false; return }
+                assert bspent.core.work.NextAction.parse(s) is .Some(_)
+            }
+        } else { assert false }
+        if voc.get_view("action_basis_states") is .Some(bv) {
+            let std.json.Value.List { items } = bv.to_owned() else { assert false; return }
+            assert items.len() == 5u64
+            for i in 0u64..items.len() {
+                let std.json.Value.Str { value: s } = items[i] else { assert false; return }
+                assert bspent.core.work.ActionBasis.parse(s) is .Some(_)
+            }
+        } else { assert false }
+
+        // Test all 17 accepted and 14 rejected CLI grammar vectors through real run_cli!
+        let (root, anchor) = make_tmp_root("contract_v1_cli")?
+        defer {
+            if (try std.sys.Fs.remove_tree(root)) is .Err(_) { () }
+            if (try std.sys.Fs.remove_tree(anchor)) is .Err(_) { () }
+        }
+        let .Some(gram_v) = doc.get_view("cli_grammar_cases") else { assert false; return }
+        let gram = gram_v.to_owned()
+
+        let .Some(acc_v) = gram.get_view("accepted") else { assert false; return }
+        let std.json.Value.List { items: acc_items } = acc_v.to_owned() else { assert false; return }
+        assert acc_items.len() == 17u64
+        for i in 0u64..acc_items.len() {
+            let std.json.Value.List { items: raw_argv } = acc_items[i] else { assert false; return }
+            let argv: Vec<str> = ["--root", root.clone()]
+            let uses_stdin: bool = false
+            for j in 0u64..raw_argv.len() {
+                let std.json.Value.Str { value: tok } = raw_argv[j] else { assert false; return }
+                if tok == "--stdin" { uses_stdin = true }
+                argv.push(tok.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            if uses_stdin {
+                std.sys.Stdio.Capture.feed_text("{\"amount\":100}")
+            }
+            let code: u8 = bspent.cli.run_cli(argv.view_of())
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            check_v1_envelope_hygiene(out)?
+            // Must pass grammar parsing completely and proceed to socket connect (exit 2 daemon_unavailable, NEVER exit 1 invalid_arguments)!
+            assert code == 2u8
+            assert out.contains("\"code\":\"daemon_unavailable\"")
+        }
+
+        let .Some(rej_v) = gram.get_view("rejected") else { assert false; return }
+        let std.json.Value.List { items: rej_items } = rej_v.to_owned() else { assert false; return }
+        assert rej_items.len() == 14u64
+        for i in 0u64..rej_items.len() {
+            let entry = rej_items[i]
+            let .Some(raw_v) = entry.get_view("argv") else { assert false; return }
+            let std.json.Value.List { items: raw_argv } = raw_v.to_owned() else { assert false; return }
+            let argv: Vec<str> = ["--root", root.clone()]
+            for j in 0u64..raw_argv.len() {
+                let std.json.Value.Str { value: tok } = raw_argv[j] else { assert false; return }
+                argv.push(tok.clone())
+            }
+            std.sys.Stdio.Capture.clear_stdout()
+            let code: u8 = bspent.cli.run_cli(argv.view_of())
+            let out: str = std.sys.Stdio.Capture.stdout_text()?
+            check_v1_envelope_hygiene(out)?
+            assert code == 1u8
+            assert out.contains("\"code\":\"invalid_arguments\"")
+            assert out.contains("\"next\":\"fix_input\"")
+        }
     }
 }

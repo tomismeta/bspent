@@ -1,0 +1,260 @@
+namespace bspent.core.cursor
+
+pub const CURSOR_VERSION: u8 = 1u8
+pub const MAX_CURSOR_BYTES: u64 = 2048u64
+
+@derive(Eq, Show)
+pub struct ListCursorKey {
+    pub kind_rank: u8,
+    pub updated_at_unix: i64,
+    pub item_id: str,
+}
+
+@derive(Eq, Show)
+pub struct ListCursorPayload {
+    pub v: u8 = CURSOR_VERSION,
+    pub authority_uuid: str,
+    pub mode: str,
+    pub viewer_is_admin: bool,
+    pub viewer_uid: u32,
+    pub route_filter: Option<str>,
+    pub since_unix: Option<i64>,
+    pub last_key: ListCursorKey,
+}
+
+@derive(Eq, Show)
+pub struct ListCursorExpected {
+    pub authority_uuid: str,
+    pub mode: str,
+    pub viewer_is_admin: bool,
+    pub viewer_uid: u32,
+    pub route_filter: Option<str>,
+    pub since_unix: Option<i64>,
+}
+
+@derive(Eq, Show)
+pub struct InspectCursorPayload {
+    pub v: u8 = CURSOR_VERSION,
+    pub authority_uuid: str,
+    pub viewer_uid: u32,
+    pub work_key: str,
+    pub work_id: str,
+    pub last_evidence_id: i64,
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, opt: Option<str>) {
+    match opt {
+        .Some(s) => std.json.push_str(mut out, s),
+        .None => out.push_str("null"),
+    }
+}
+
+priv fn push_opt_i64_json(mut out: std.bytes.Bytes, opt: Option<i64>) {
+    match opt {
+        .Some(n) => out.push_i64(n),
+        .None => out.push_str("null"),
+    }
+}
+
+pub fn encode_list_cursor(payload: ListCursorPayload) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"authority_uuid\":")
+    std.json.push_str(mut out, payload.authority_uuid)
+    out.push_str(",\"last_key\":{\"item_id\":")
+    std.json.push_str(mut out, payload.last_key.item_id)
+    out.push_str(",\"kind_rank\":")
+    out.push_u64(payload.last_key.kind_rank.to_u64())
+    out.push_str(",\"updated_at_unix\":")
+    out.push_i64(payload.last_key.updated_at_unix)
+    out.push_str("},\"mode\":")
+    std.json.push_str(mut out, payload.mode)
+    out.push_str(",\"route_filter\":")
+    push_opt_str_json(mut out, payload.route_filter)
+    out.push_str(",\"since_unix\":")
+    push_opt_i64_json(mut out, payload.since_unix)
+    out.push_str(",\"v\":")
+    out.push_u64(payload.v.to_u64())
+    out.push_str(",\"viewer_is_admin\":")
+    out.push_str(if payload.viewer_is_admin { "true" } else { "false" })
+    out.push_str(",\"viewer_uid\":")
+    out.push_u64(payload.viewer_uid.to_u64())
+    out.push_byte('}')
+    let encoded: str = std.enc.base64_str(out.view_of(), .UrlNoPad)
+    if encoded.len() > MAX_CURSOR_BYTES {
+        return .Err("encoded cursor exceeds maximum size")
+    }
+    .Ok(encoded)
+}
+
+priv fn req_str(obj: std.json.Value, key: str) -> Result<str, str> {
+    let .Some(v) = obj.get_view(key) else { return .Err("invalid cursor structure") }
+    let std.json.Value.Str { value } = v.to_owned() else { return .Err("invalid cursor structure") }
+    .Ok(value)
+}
+
+priv fn opt_str(obj: std.json.Value, key: str) -> Result<Option<str>, str> {
+    let .Some(v) = obj.get_view(key) else { return .Err("invalid cursor structure") }
+    match v.to_owned() {
+        std.json.Value.Null => .Ok(.None),
+        std.json.Value.Str { value } => .Ok(.Some(value)),
+        _ => .Err("invalid cursor structure"),
+    }
+}
+
+priv fn req_i64(obj: std.json.Value, key: str) -> Result<i64, str> {
+    let .Some(v) = obj.get_view(key) else { return .Err("invalid cursor structure") }
+    match bspent.core.json_strict.strict_i64(v.to_owned()) {
+        .Some(n) => .Ok(n),
+        .None => .Err("invalid cursor structure"),
+    }
+}
+
+priv fn opt_i64(obj: std.json.Value, key: str) -> Result<Option<i64>, str> {
+    let .Some(v) = obj.get_view(key) else { return .Err("invalid cursor structure") }
+    match v.to_owned() {
+        std.json.Value.Null => .Ok(.None),
+        other => match bspent.core.json_strict.strict_i64(other) {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err("invalid cursor structure"),
+        },
+    }
+}
+
+priv fn req_bool(obj: std.json.Value, key: str) -> Result<bool, str> {
+    let .Some(v) = obj.get_view(key) else { return .Err("invalid cursor structure") }
+    let std.json.Value.Bool { value } = v.to_owned() else { return .Err("invalid cursor structure") }
+    .Ok(value)
+}
+
+priv fn decode_b64_strict_obj(raw_cursor: str) -> Result<std.json.Value, str> {
+    if raw_cursor.len() == 0u64 || raw_cursor.len() > MAX_CURSOR_BYTES {
+        return .Err("invalid cursor length")
+    }
+    let rb: [u8] = raw_cursor
+    let decoded: Vec<u8> = match try std.enc.base64_decode_vec(rb, .UrlNoPad) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("invalid cursor encoding"),
+    }
+    let txt: str = match try std.text.from_utf8_slice(decoded.view_of()) {
+        .Ok(s) => s,
+        .Err(_) => return .Err("invalid cursor payload"),
+    }
+    match try bspent.core.json_strict.parse_strict_object(txt) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid cursor payload"),
+    }
+}
+
+pub fn decode_list_cursor(raw_cursor: str, expected: ListCursorExpected) -> Result<ListCursorKey, str> {
+    let obj = decode_b64_strict_obj(raw_cursor)?
+    let std.json.Value.Object { keys, .. } = obj else {
+        return .Err("invalid cursor structure")
+    }
+    if keys.len() != 8u64 {
+        return .Err("invalid cursor structure")
+    }
+    let v_i: i64 = req_i64(obj, "v")?
+    let auth_uuid: str = req_str(obj, "authority_uuid")?
+    let mode: str = req_str(obj, "mode")?
+    let viewer_is_admin: bool = req_bool(obj, "viewer_is_admin")?
+    let uid_i: i64 = req_i64(obj, "viewer_uid")?
+    if uid_i < 0i64 || uid_i > 4_294_967_295i64 {
+        return .Err("invalid cursor structure")
+    }
+    let viewer_uid: u32 = uid_i.to_u32()
+    let route_filter: Option<str> = opt_str(obj, "route_filter")?
+    let since_unix: Option<i64> = opt_i64(obj, "since_unix")?
+
+    let .Some(lk_view) = obj.get_view("last_key") else { return .Err("invalid cursor structure") }
+    let lk_obj = lk_view.to_owned()
+    let std.json.Value.Object { keys: lk_keys, .. } = lk_obj else {
+        return .Err("invalid cursor structure")
+    }
+    if lk_keys.len() != 3u64 {
+        return .Err("invalid cursor structure")
+    }
+    let rank_i: i64 = req_i64(lk_obj, "kind_rank")?
+    let updated_at_unix: i64 = req_i64(lk_obj, "updated_at_unix")?
+    let item_id: str = req_str(lk_obj, "item_id")?
+
+    if v_i != CURSOR_VERSION.to_i64()
+        || auth_uuid != expected.authority_uuid
+        || mode != expected.mode
+        || viewer_is_admin != expected.viewer_is_admin
+        || viewer_uid != expected.viewer_uid
+        || route_filter != expected.route_filter
+        || since_unix != expected.since_unix
+        || rank_i < 0i64 || rank_i > 1i64
+        || item_id.len() == 0u64
+    {
+        return .Err("cursor does not match active authority, viewer, or filters")
+    }
+    .Ok(ListCursorKey {
+        kind_rank: rank_i.to_u8(),
+        updated_at_unix,
+        item_id,
+    })
+}
+
+pub fn encode_inspect_cursor(payload: InspectCursorPayload) -> Result<str, str> {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"authority_uuid\":")
+    std.json.push_str(mut out, payload.authority_uuid)
+    out.push_str(",\"last_evidence_id\":")
+    out.push_i64(payload.last_evidence_id)
+    out.push_str(",\"v\":")
+    out.push_u64(payload.v.to_u64())
+    out.push_str(",\"viewer_uid\":")
+    out.push_u64(payload.viewer_uid.to_u64())
+    out.push_str(",\"work_id\":")
+    std.json.push_str(mut out, payload.work_id)
+    out.push_str(",\"work_key\":")
+    std.json.push_str(mut out, payload.work_key)
+    out.push_byte('}')
+    let encoded: str = std.enc.base64_str(out.view_of(), .UrlNoPad)
+    if encoded.len() > MAX_CURSOR_BYTES {
+        return .Err("encoded inspect cursor exceeds maximum size")
+    }
+    .Ok(encoded)
+}
+
+@derive(Eq, Show)
+pub struct InspectCursorExpected {
+    pub authority_uuid: str,
+    pub viewer_uid: u32,
+    pub work_key: str,
+    pub work_id: str,
+}
+
+pub fn decode_inspect_cursor(
+    raw_cursor: str,
+    expected: InspectCursorExpected,
+) -> Result<i64, str> {
+    let obj = decode_b64_strict_obj(raw_cursor)?
+    let std.json.Value.Object { keys, .. } = obj else {
+        return .Err("invalid cursor structure")
+    }
+    if keys.len() != 6u64 {
+        return .Err("invalid cursor structure")
+    }
+    let v_i: i64 = req_i64(obj, "v")?
+    let auth_u: str = req_str(obj, "authority_uuid")?
+    let uid_i: i64 = req_i64(obj, "viewer_uid")?
+    if uid_i < 0i64 || uid_i > 4_294_967_295i64 {
+        return .Err("invalid cursor structure")
+    }
+    let viewer_uid: u32 = uid_i.to_u32()
+    let wk: str = req_str(obj, "work_key")?
+    let wid: str = req_str(obj, "work_id")?
+    let last_ev: i64 = req_i64(obj, "last_evidence_id")?
+    if v_i != CURSOR_VERSION.to_i64()
+        || auth_u != expected.authority_uuid
+        || viewer_uid != expected.viewer_uid
+        || wk != expected.work_key
+        || wid != expected.work_id
+        || last_ev < 0i64
+    {
+        return .Err("cursor does not match active authority, viewer, or work")
+    }
+    .Ok(last_ev)
+}

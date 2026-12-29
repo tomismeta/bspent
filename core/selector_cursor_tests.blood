@@ -1,0 +1,224 @@
+namespace bspent.core.selector_cursor_tests
+
+test "strict JSON: depth-32/33 boundaries, duplicate unicode keys, trailing bytes, integer bounds, and strict_i64" {
+    // 32 nested arrays ok, 33 rejected (both populated and empty)
+    let a32: str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    let a33: str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    let e33: str = "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"
+    assert (try bspent.core.json_strict.parse_strict(a32)) is .Ok(_)
+    assert (try bspent.core.json_strict.parse_strict(a33)) is .Err(.DepthExceeded { .. })
+    assert (try bspent.core.json_strict.parse_strict(e33)) is .Err(.DepthExceeded { .. })
+
+    let o32: str = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+    let o33: str = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}}"
+    assert (try bspent.core.json_strict.parse_strict(o32)) is .Ok(_)
+    assert (try bspent.core.json_strict.parse_strict(o33)) is .Err(.DepthExceeded { .. })
+
+    // Duplicate escaped unicode key rejected
+    assert (try bspent.core.json_strict.parse_strict("{\"a\":1,\"\\u0061\":2}")) is .Err(.DuplicateKey)
+    // Trailing tokens / garbage rejected
+    assert (try bspent.core.json_strict.parse_strict("{\"a\":1} {\"b\":2}")) is .Err(_)
+    assert (try bspent.core.json_strict.parse_strict("{\"a\":1}x")) is .Err(_)
+    // Integer bounds
+    assert (try bspent.core.json_strict.parse_strict("{\"v\":9223372036854775807}")) is .Ok(_)
+    assert (try bspent.core.json_strict.parse_strict("{\"v\":-9223372036854775808}")) is .Ok(_)
+    assert (try bspent.core.json_strict.parse_strict("{\"v\":18446744073709551616}")) is .Err(_)
+    assert (try bspent.core.json_strict.parse_strict("{\"v\":-9223372036854775809}")) is .Err(_)
+
+    // strict_i64 12 golden vectors
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("0")?) == .Some(0i64)
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("42")?) == .Some(42i64)
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("9223372036854775807")?) == .Some(9223372036854775807i64)
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("-9223372036854775808")?) == .Some(-9223372036854775808i64)
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("-0")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("1.0")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("-0.0")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("1e2")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("9223372036854775808")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("\"42\"")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("true")?) is .None
+    assert bspent.core.json_strict.strict_i64(bspent.core.json_strict.parse_strict("null")?) is .None
+}
+
+test "selector: RFC 6901 pointer compile, closed nested object ownership, structured params, 402 refusal, and header warnings" {
+    // 9 pointer compile vectors
+    let p1 = bspent.core.selector.CompiledPointer.compile("/amount/value")?
+    assert p1.tokens == ["amount", "value"]
+    let p2 = bspent.core.selector.CompiledPointer.compile("/a~1b/c~0d")?
+    assert p2.tokens == ["a/b", "c~d"]
+    let p3 = bspent.core.selector.CompiledPointer.compile("/~1slash_key")?
+    assert p3.tokens == ["/slash_key"]
+    let p4 = bspent.core.selector.CompiledPointer.compile("/~01")?
+    assert p4.tokens == ["~1"]
+    let p5 = bspent.core.selector.CompiledPointer.compile("/items/*")?
+    assert p5.tokens == ["items", "*"]
+    assert (try bspent.core.selector.CompiledPointer.compile("")) is .Err(.Empty)
+    assert (try bspent.core.selector.CompiledPointer.compile("amount/value")) is .Err(.MissingLeadingSlash)
+    assert (try bspent.core.selector.CompiledPointer.compile("/bad~")) is .Err(.InvalidEscape(_))
+    assert (try bspent.core.selector.CompiledPointer.compile("/bad~2escape")) is .Err(.InvalidEscape(_))
+
+    // Closed nested object ownership (9 vectors)
+    let allowed: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let _ = allowed.insert("amount")
+    let _ = allowed.insert("description")
+    let empty_static: std.BTreeSet<str> = std.BTreeSet.new<str>()
+
+    let tree = bspent.core.selector.CompiledObjectTree.compile(
+        [
+            bspent.core.selector.SelectorSpec { raw: "/amount/value", required: true, reject_duplicate: true },
+            bspent.core.selector.SelectorSpec { raw: "/amount/currency", required: false, reject_duplicate: true },
+            bspent.core.selector.SelectorSpec { raw: "description", required: false, reject_duplicate: true },
+        ],
+        allowed,
+        empty_static,
+        false,
+    )?
+    assert tree.owns_nested_root("amount") && !tree.owns_nested_root("description")
+
+    let ok_doc = bspent.core.json_strict.parse_strict_object("{\"amount\":{\"value\":150,\"currency\":\"USD\"},\"description\":\"order\"}")?
+    let extracted = tree.validate_and_extract(ok_doc)?
+    assert extracted.len() == 3u64
+
+    // Reject undeclared sibling injection inside owned object
+    let sib_doc = bspent.core.json_strict.parse_strict_object("{\"amount\":{\"value\":150,\"currency\":\"USD\",\"override_amount\":90000}}")?
+    assert (try tree.validate_and_extract(sib_doc)) is .Err(.UndeclaredField { .. })
+
+    // Reject scalar or array for owned object
+    let sc_doc = bspent.core.json_strict.parse_strict_object("{\"amount\":150}")?
+    assert (try tree.validate_and_extract(sc_doc)) is .Err(.ExpectedObject { .. })
+    let ar_doc = bspent.core.json_strict.parse_strict_object("{\"amount\":[150]}")?
+    assert (try tree.validate_and_extract(ar_doc)) is .Err(.ExpectedObject { .. })
+
+    // Reject missing required spending leaf
+    let miss_doc = bspent.core.json_strict.parse_strict_object("{\"amount\":{\"currency\":\"USD\"}}")?
+    assert (try tree.validate_and_extract(miss_doc)) is .Err(.MissingRequiredLeaf { .. })
+
+    // Reject parent/leaf collision, duplicate flat/pointer, form nested, static_body overlap
+    assert (try bspent.core.selector.CompiledObjectTree.compile(
+        [
+            bspent.core.selector.SelectorSpec { raw: "/amount", required: false, reject_duplicate: true },
+            bspent.core.selector.SelectorSpec { raw: "/amount/value", required: false, reject_duplicate: true },
+        ],
+        allowed, empty_static, false,
+    )) is .Err(.ParentLeafCollision { .. })
+    assert (try bspent.core.selector.CompiledObjectTree.compile(
+        [
+            bspent.core.selector.SelectorSpec { raw: "amount", required: false, reject_duplicate: true },
+            bspent.core.selector.SelectorSpec { raw: "/amount", required: false, reject_duplicate: true },
+        ],
+        allowed, empty_static, false,
+    )) is .Err(.DuplicateSelector { .. })
+    assert (try bspent.core.selector.CompiledObjectTree.compile(
+        [bspent.core.selector.SelectorSpec { raw: "/amount/value", required: false, reject_duplicate: true }],
+        allowed, empty_static, true,
+    )) is .Err(.NestedForbiddenOnForm { .. })
+    let static_roots: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let _ = static_roots.insert("amount")
+    assert (try bspent.core.selector.CompiledObjectTree.compile(
+        [bspent.core.selector.SelectorSpec { raw: "/amount/value", required: false, reject_duplicate: true }],
+        allowed, static_roots, false,
+    )) is .Err(.StaticBodyOverlap { .. })
+
+    // Structured params + path placeholders + collisions
+    let ok_params: Vec<str> = ["limit", "created[gte]", "metadata[order_id]", "filter[a][b]", "page.size", "expand[]"]
+    for nm in ok_params {
+        assert bspent.core.selector.parse_structured_param_name(nm) is .Ok(_)
+    }
+    let bad_params: Vec<str> = ["items[][id]", "a..b", ".leading", "trailing.", "unbalanced[key", "bad space", "a[b].c"]
+    for nm in bad_params {
+        assert bspent.core.selector.parse_structured_param_name(nm) is .Err(_)
+    }
+    assert bspent.core.selector.validate_path_placeholder_name("order_id") is .Ok(())
+    assert bspent.core.selector.validate_path_placeholder_name("flight-orderId") is .Ok(())
+    for bad_p in ["-leading", "trailing-", "double--hyphen", "has.dot", "has[bracket]"] {
+        assert bspent.core.selector.validate_path_placeholder_name(bad_p) is .Err(_)
+    }
+    let .Ok(p_c1a) = bspent.core.selector.parse_structured_param_name("created") else { assert false; return }
+    let .Ok(p_c1b) = bspent.core.selector.parse_structured_param_name("created[gte]") else { assert false; return }
+    let c1: Vec<bspent.core.selector.ParsedParamName> = [p_c1a, p_c1b]
+    assert bspent.core.selector.check_structured_param_collisions(c1.view_of(), .None) is .Err(_)
+    let .Ok(p_c2a) = bspent.core.selector.parse_structured_param_name("api_key[v]") else { assert false; return }
+    let c2: Vec<bspent.core.selector.ParsedParamName> = [p_c2a]
+    assert bspent.core.selector.check_structured_param_collisions(c2.view_of(), .Some("api_key")) is .Err(_)
+    let .Ok(p_c3a) = bspent.core.selector.parse_structured_param_name("page.size") else { assert false; return }
+    let .Ok(p_c3b) = bspent.core.selector.parse_structured_param_name("page_size") else { assert false; return }
+    let c3: Vec<bspent.core.selector.ParsedParamName> = [p_c3a, p_c3b]
+    assert bspent.core.selector.check_form_param_collisions(c3.view_of()) is .Err(_)
+
+    // 402 refusal contract (only 402 permitted)
+    let forbidden_codes: Vec<u16> = [200u16, 201u16, 400u16, 401u16, 403u16, 404u16, 408u16, 409u16, 422u16, 429u16, 500u16, 502u16, 503u16]
+    let sample_asserts: Vec<(str, std.json.Value)> = [
+        ("/error/type", std.json.Value.Str { value: "card_error" }),
+        ("/error/payment_intent/status", std.json.Value.Str { value: "requires_payment_method" }),
+        ("/error/payment_intent/amount_received", bspent.core.json_strict.parse_strict("0")?),
+    ]
+    for code in forbidden_codes {
+        assert bspent.core.selector.CompiledRefusalContract.compile([code], sample_asserts.view_of()) is .Err(_)
+    }
+    let .Ok(contract) = bspent.core.selector.CompiledRefusalContract.compile([402u16], sample_asserts.view_of()) else { assert false; return }
+    let match_body = bspent.core.json_strict.parse_strict_object("{\"error\":{\"type\":\"card_error\",\"code\":\"card_declined\",\"payment_intent\":{\"id\":\"pi_1\",\"status\":\"requires_payment_method\",\"amount_received\":0}}}")?
+    assert contract.matches_response(402u16, match_body)
+    assert !contract.matches_response(200u16, match_body)
+    let nonzero_body = bspent.core.json_strict.parse_strict_object("{\"error\":{\"type\":\"card_error\",\"payment_intent\":{\"status\":\"requires_payment_method\",\"amount_received\":150}}}")?
+    assert !contract.matches_response(402u16, nonzero_body)
+    let challenge_body = bspent.core.json_strict.parse_strict_object("{\"challenge\":\"pay_0x123\",\"amount\":50}")?
+    assert !contract.matches_response(402u16, challenge_body)
+
+    // Credential-shaped static header warnings
+    for h in ["X-Api-Key", "x_api_key", "X-Custom-Token", "app_access_token", "X-Webhook-Secret", "client_secret"] {
+        assert bspent.core.selector.is_credential_shaped_header_name(h)
+    }
+    for h in ["X-Api-Version", "Accept", "X-Idempotency-Key"] {
+        assert !bspent.core.selector.is_credential_shaped_header_name(h)
+    }
+}
+
+test "cursor: URL-safe Base64 keyset cursor roundtrip and strict tamper/mismatch rejection" {
+    let payload = bspent.core.cursor.ListCursorPayload {
+        v: 1u8,
+        authority_uuid: "11111111-1111-4111-8111-111111111111",
+        mode: "needs_action",
+        viewer_is_admin: true,
+        viewer_uid: 501u32,
+        route_filter: .Some("pay"),
+        since_unix: .Some(1_700_000_000i64),
+        last_key: bspent.core.cursor.ListCursorKey {
+            kind_rank: 1u8,
+            updated_at_unix: 1_700_000_123i64,
+            item_id: "wrk-abc",
+        },
+    }
+    let .Ok(tok) = bspent.core.cursor.encode_list_cursor(payload) else { assert false; return }
+    assert !tok.contains("=") && !tok.contains("+") && !tok.contains("/")
+    let exp = bspent.core.cursor.ListCursorExpected {
+        authority_uuid: "11111111-1111-4111-8111-111111111111",
+        mode: "needs_action",
+        viewer_is_admin: true,
+        viewer_uid: 501u32,
+        route_filter: .Some("pay"),
+        since_unix: .Some(1_700_000_000i64),
+    }
+    let .Ok(decoded) = bspent.core.cursor.decode_list_cursor(tok, exp) else { assert false; return }
+    assert decoded.kind_rank == 1u8 && decoded.updated_at_unix == 1_700_000_123i64 && decoded.item_id == "wrk-abc"
+
+    // Mismatched authority, viewer, mode, route, or since rejected
+    assert bspent.core.cursor.decode_list_cursor(tok, bspent.core.cursor.ListCursorExpected { authority_uuid: "22222222-2222-4222-8222-222222222222", ..exp.clone() }) is .Err(_)
+    assert bspent.core.cursor.decode_list_cursor(tok, bspent.core.cursor.ListCursorExpected { viewer_uid: 502u32, ..exp.clone() }) is .Err(_)
+    assert bspent.core.cursor.decode_list_cursor(tok, bspent.core.cursor.ListCursorExpected { mode: "unresolved", ..exp.clone() }) is .Err(_)
+    assert bspent.core.cursor.decode_list_cursor(tok, bspent.core.cursor.ListCursorExpected { route_filter: .None, ..exp.clone() }) is .Err(_)
+    assert bspent.core.cursor.decode_list_cursor("not-valid-cursor!", exp) is .Err(_)
+
+    // Inspect cursor roundtrip + mismatch rejection
+    let .Ok(itok) = bspent.core.cursor.encode_inspect_cursor(bspent.core.cursor.InspectCursorPayload {
+        v: 1u8,
+        authority_uuid: "11111111-1111-4111-8111-111111111111",
+        viewer_uid: 501u32,
+        work_key: "ord:1",
+        work_id: "wrk-1",
+        last_evidence_id: 42i64,
+    }) else { assert false; return }
+    assert bspent.core.cursor.decode_inspect_cursor(itok, bspent.core.cursor.InspectCursorExpected { authority_uuid: "11111111-1111-4111-8111-111111111111", viewer_uid: 501u32, work_key: "ord:1", work_id: "wrk-1" }) == .Ok(42i64)
+    assert bspent.core.cursor.decode_inspect_cursor(itok, bspent.core.cursor.InspectCursorExpected { authority_uuid: "11111111-1111-4111-8111-111111111111", viewer_uid: 502u32, work_key: "ord:1", work_id: "wrk-1" }) is .Err(_)
+    assert bspent.core.cursor.decode_inspect_cursor(itok, bspent.core.cursor.InspectCursorExpected { authority_uuid: "11111111-1111-4111-8111-111111111111", viewer_uid: 501u32, work_key: "ord:2", work_id: "wrk-1" }) is .Err(_)
+    assert bspent.core.cursor.decode_inspect_cursor(itok, bspent.core.cursor.InspectCursorExpected { authority_uuid: "11111111-1111-4111-8111-111111111111", viewer_uid: 501u32, work_key: "ord:1", work_id: "wrk-2" }) is .Err(_)
+}

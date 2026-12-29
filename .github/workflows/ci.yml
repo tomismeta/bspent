@@ -14,9 +14,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: '0.0.23'
-  BLOOD_SHA256_LINUX_X64: '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'
-  BLOOD_SHA256_MACOS_ARM64: 'f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355'
+  BLOOD_VERSION: '0.0.26'
+  BLOOD_SHA256_LINUX_X64: '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6'
+  BLOOD_SHA256_MACOS_ARM64: 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028'
   BLOOD_TOOLCHAIN_AUTO: '0'
 
 jobs:
@@ -34,7 +34,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
 
-      - name: Install SHA-verified Blood 0.0.23
+      - name: Install SHA-verified Blood 0.0.26
         run: |
           VER="$BLOOD_VERSION"
           URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
@@ -79,7 +79,7 @@ jobs:
         run: |
           set -o pipefail
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
-          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          grep -Fq "executed=84 passed=84 failed=0 skipped=0 refused=0" /tmp/blood-test.log
           blood test -k "fuzz:" --seeds 0:250
           blood test --guard=underflow --timeout 180
 
@@ -109,7 +109,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
 
-      - name: Install SHA-verified Blood 0.0.23
+      - name: Install SHA-verified Blood 0.0.26
         run: |
           VER="$BLOOD_VERSION"
           URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
@@ -145,7 +145,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install SHA-verified Blood 0.0.23
+      - name: Install SHA-verified Blood 0.0.26
         run: |
           VER="$BLOOD_VERSION"
           URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-macos-arm64.tar.gz"
@@ -172,7 +172,7 @@ jobs:
           blood check --all-errors
           blood lint core/ config/ runtime/ cli/
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test-macos.log
-          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test-macos.log
+          grep -Fq "executed=84 passed=84 failed=0 skipped=0 refused=0" /tmp/blood-test-macos.log
           blood build bspent.cli.main --opt z --lto full -o ./bspent
           ./bspent --version
           test "$(lipo -archs ./bspent)" = "arm64"

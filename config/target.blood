@@ -147,9 +147,15 @@ pub struct PositiveLookupConfig {
     pub query: Vec<(str, str)>,
     pub correlation_header: str,
     pub match_attempt_ref_pointer: str,
-    pub acceptance_id_pointer: str,
+    pub execution_id_pointer: str,
     pub receipt_pointer: Option<str>,
     pub max_lookups: u32,
+}
+
+@derive(Eq, Show)
+pub struct RouteRefusalConfig {
+    pub statuses: Vec<u16>,
+    pub assert_json: Vec<JsonAssertion>,
 }
 
 @derive(Eq, Hash, Show)
@@ -286,6 +292,7 @@ pub enum TemplatePart {
 @derive(Eq, Show)
 pub struct FieldThreshold {
     pub field: str,
+    pub compiled_ptr: bspent.core.selector.CompiledPointer,
     pub value: i64,
 }
 
@@ -301,11 +308,45 @@ pub struct AdmissionsAllowanceConfig {
 }
 
 @derive(Eq, Show)
+pub enum SumDomainSpec {
+    BodyField {
+        field: str,
+        unit_field: str,
+        unit_value: str,
+    },
+    Implicit {
+        field: str,
+        unit_value: str,
+    },
+}
+
+@derive(Eq, Show)
 pub struct SumAllowanceConfig {
     pub field: str,
-    pub unit_field: str,
-    pub unit_value: str,
+    pub field_ptr: bspent.core.selector.CompiledPointer,
+    pub unit_field: Option<str> = .None,
+    pub unit_field_ptr: Option<bspent.core.selector.CompiledPointer> = .None,
+    pub unit_value: Option<str> = .None,
+    pub implicit_unit: Option<str> = .None,
     pub limit: i64,
+}
+
+pub fn SumAllowanceConfig.effective_unit_value(s: SumAllowanceConfig) -> str {
+    match s.implicit_unit {
+        .Some(v) => v.clone(),
+        .None => match s.unit_value {
+            .Some(v) => v.clone(),
+            .None => "",
+        },
+    }
+}
+
+pub fn SumAllowanceConfig.unit_mode(s: SumAllowanceConfig) -> bspent.core.policy.SumUnitModeCore {
+    if s.implicit_unit is .Some(_) { .Implicit } else { .BodyField }
+}
+
+pub fn SumAllowanceConfig.unit_mode_str(s: SumAllowanceConfig) -> str {
+    s.unit_mode().as_str()
 }
 
 @derive(Eq, Show)
@@ -330,6 +371,8 @@ pub struct RouteConfig {
     pub body_allowed: Vec<str>,
     pub body_allowed_set: std.BTreeSet<str>,
     pub body_bounds: Vec<(str, BodyBound)>,
+    pub compiled_body_bound_ptrs: Vec<bspent.core.selector.CompiledPointer>,
+    pub compiled_object_tree: bspent.core.selector.CompiledObjectTree,
     pub static_body_json: Option<str> = .None,
     pub static_body_entries: Vec<(str, std.json.Value)> = [],
     pub idempotency_key_header: Option<str>,
@@ -337,6 +380,8 @@ pub struct RouteConfig {
     pub response: ResponseKind,
     pub assert_json: Vec<JsonAssertion>,
     pub receipt_pointer: Option<str>,
+    pub refusal: Option<RouteRefusalConfig> = .None,
+    pub compiled_refusal: Option<bspent.core.selector.CompiledRefusalContract> = .None,
     pub lookup: Option<PositiveLookupConfig>,
     pub historical_contract_json: str = "",
     pub work_key_template: Option<str> = .None,
@@ -346,9 +391,9 @@ pub struct RouteConfig {
     pub example: Option<str>,
 }
 
-pub fn RouteConfig.find_body_bound(r: RouteConfig, key: str) -> Option<BodyBound> {
-    for i in 0u64..r.body_bounds.len() {
-        if r.body_bounds[i].0 == key {
+pub fn RouteConfig.find_body_bound_by_canonical(r: RouteConfig, canonical_ptr: str) -> Option<BodyBound> {
+    for i in 0u64..r.compiled_body_bound_ptrs.len() {
+        if r.compiled_body_bound_ptrs[i].canonical == canonical_ptr {
             return .Some(r.body_bounds[i].1.clone())
         }
     }
@@ -778,19 +823,8 @@ priv fn extract_path_placeholders(field: str, path: str) -> Vec<str> fails { Con
                 fail cfg_err(field, "invalid_path", "unclosed path placeholder in ${path}")
             }
             let name: str = path[start..j].clone()
-            let nb: [u8] = name
-            if nb.len() == 0u64 {
-                fail cfg_err(field, "invalid_path", "empty placeholder '{}' in ${path}")
-            }
-            for k in 0u64..nb.len() {
-                let b: u8 = nb[k]
-                let ok: bool = (b >= 'A' && b <= 'Z')
-                    || (b >= 'a' && b <= 'z')
-                    || (b >= '0' && b <= '9')
-                    || b == '_'
-                if !ok {
-                    fail cfg_err(field, "invalid_path", "invalid placeholder name '{${name}}'")
-                }
+            if bspent.core.selector.validate_path_placeholder_name(name) is .Err(why) {
+                fail cfg_err(field, "invalid_path", "invalid placeholder '{${name}}': ${why}")
             }
             if !seen.insert(name.clone()) {
                 fail cfg_err(field, "invalid_path", "repeated placeholder '{${name}}' in ${path}")
@@ -804,86 +838,16 @@ priv fn extract_path_placeholders(field: str, path: str) -> Vec<str> fails { Con
     out
 }
 
-priv fn parse_form_key_segments(field: str, key: str) -> Vec<str> fails { ConfigError } {
-    if key.len() == 0u64 || key.len() > 128u64 {
-        fail cfg_err(field, "invalid_form_keys", "invalid form_urlencoded field name '${key}'")
-    }
-    let bs: [u8] = key
-    let first_br: Option<u64> = for i in 0u64..bs.len() {
-        if bs[i] == '[' { break .Some(i) }
-    } else {
-        .None
-    }
-    let .Some(fb) = first_br else {
-        if key.contains("]") {
-            fail cfg_err(field, "invalid_form_keys", "malformed bracket in form_urlencoded field '${key}'")
-        }
-        validate_query_name(field, key)?
-        return [key.clone()]
-    }
-    let base: str = key[0u64..fb].clone()
-    validate_query_name(field, base)?
-    let segs: Vec<str> = [base]
-    let pos: u64 = fb
-    while pos < bs.len() {
-        if bs[pos] != '[' {
-            fail cfg_err(field, "invalid_form_keys", "malformed bracket syntax in form_urlencoded field '${key}'")
-        }
-        let close_opt: Option<u64> = for j in (pos + 1u64)..bs.len() {
-            if bs[j] == ']' { break .Some(j) }
-        } else {
-            .None
-        }
-        let .Some(ci) = close_opt else {
-            fail cfg_err(field, "invalid_form_keys", "unclosed bracket in form_urlencoded field '${key}'")
-        }
-        let seg: str = key[(pos + 1u64)..ci].clone()
-        let sb: [u8] = seg
-        if sb.len() == 0u64 || sb.len() > 64u64 {
-            fail cfg_err(field, "invalid_form_keys", "invalid bracket segment '[${seg}]' in form_urlencoded field '${key}'")
-        }
-        for k in 0u64..sb.len() {
-            let b: u8 = sb[k]
-            let ok: bool = (b >= 'A' && b <= 'Z')
-                || (b >= 'a' && b <= 'z')
-                || (b >= '0' && b <= '9')
-                || b == '_' || b == '-'
-            if !ok {
-                fail cfg_err(field, "invalid_form_keys", "invalid bracket segment '[${seg}]' in form_urlencoded field '${key}'")
-            }
-        }
-        segs.push(seg)
-        pos = ci + 1u64
-    }
-    segs
-}
-
 priv fn validate_form_keys(field: str, keys: [str]) fails { ConfigError } {
-    let parsed: Vec<(str, Vec<str>)> = Vec.with_capacity(keys.len())
+    let parsed: Vec<bspent.core.selector.ParsedParamName> = Vec.with_capacity(keys.len())
     for i in 0u64..keys.len() {
-        let segs = parse_form_key_segments(field, keys[i])?
-        parsed.push((keys[i].clone(), segs))
-    }
-    for i in 0u64..parsed.len() {
-        for j in 0u64..parsed.len() {
-            if i == j { continue }
-            let a = parsed[i].1.view_of()
-            let b = parsed[j].1.view_of()
-            if a.len() < b.len() {
-                let prefix_eq: bool = for k in 0u64..a.len() {
-                    if a[k] != b[k] { break false }
-                } else {
-                    true
-                }
-                if prefix_eq {
-                    fail cfg_err(
-                        field,
-                        "invalid_form_keys",
-                        "conflicting form_urlencoded scalar/container fields '${parsed[i].0}' and '${parsed[j].0}'",
-                    )
-                }
-            }
+        match bspent.core.selector.parse_structured_param_name(keys[i]) {
+            .Ok(p) => parsed.push(p),
+            .Err(why) => fail cfg_err(field, "invalid_form_keys", why),
         }
+    }
+    if bspent.core.selector.check_form_param_collisions(parsed.view_of()) is .Err(why) {
+        fail cfg_err(field, "invalid_form_keys", why)
     }
 }
 
@@ -922,14 +886,23 @@ priv fn parse_str_array(field: str, arr: Vec<toml.Value>) -> Vec<str> fails { Co
     out
 }
 
-priv fn parse_query_rule_map(sec: str, tbl: toml.Value, query_auth_name: Option<str>) -> Vec<(str, QueryRule)> fails { ConfigError } {
+priv fn parse_query_rule_map(
+    sec: str,
+    tbl: toml.Value,
+    query_auth_name: Option<str>,
+    mut parsed_names: Vec<bspent.core.selector.ParsedParamName>,
+) -> Vec<(str, QueryRule)> fails { ConfigError } {
     let toml.Value.Table { entries } = tbl else {
         fail cfg_err(sec, "invalid_type", "query_params must be a table")
     }
     let out: Vec<(str, QueryRule)> = []
     for i in 0u64..entries.len() {
         let k: str = entries[i].key.clone()
-        validate_query_name(sec, k)?
+        let parsed = match bspent.core.selector.parse_structured_param_name(k) {
+            .Ok(p) => p,
+            .Err(why) => fail cfg_err(sec, "invalid_query_param", why),
+        }
+        parsed_names.push(parsed)
         if query_auth_name is .Some(qa) {
             if ascii_lower(k) == ascii_lower(qa) {
                 fail cfg_err(sec, "query_auth_collision", "query_params '${k}' collides with target.auth.query_param_name")
@@ -1077,10 +1050,14 @@ pub fn validate_positive_lookup_config(sec: str, lk: PositiveLookupConfig) fails
         has_ref_in_path = true
     }
     let has_ref_in_query: bool = false
+    let lk_parsed_names: Vec<bspent.core.selector.ParsedParamName> = []
     for i in 0u64..lk.query.len() {
         let k: str = lk.query[i].0
         let v: str = lk.query[i].1
-        validate_query_name("${sec}.query", k)?
+        match bspent.core.selector.parse_structured_param_name(k) {
+            .Ok(p) => lk_parsed_names.push(p),
+            .Err(why) => fail cfg_err("${sec}.query", "invalid_lookup_query", why),
+        }
         if v == "{attempt_ref}" {
             has_ref_in_query = true
         } else {
@@ -1092,6 +1069,9 @@ pub fn validate_positive_lookup_config(sec: str, lk: PositiveLookupConfig) fails
             }
         }
     }
+    if bspent.core.selector.check_structured_param_collisions(lk_parsed_names.view_of(), .None) is .Err(why) {
+        fail cfg_err("${sec}.query", "query_param_collision", why)
+    }
     if !has_ref_in_path && !has_ref_in_query {
         fail cfg_err("${sec}.path", "invalid_lookup_path", "lookup must reference '{attempt_ref}' in path or query")
     }
@@ -1099,15 +1079,15 @@ pub fn validate_positive_lookup_config(sec: str, lk: PositiveLookupConfig) fails
     if is_reserved_custom_header(ascii_lower(lk.correlation_header)) {
         fail cfg_err("${sec}.correlation_header", "invalid_header", "${sec}.correlation_header cannot use reserved header '${lk.correlation_header}'")
     }
-    if !lk.match_attempt_ref_pointer.starts_with("/") {
-        fail cfg_err("${sec}.match_attempt_ref_pointer", "invalid_json_pointer", "${sec}.match_attempt_ref_pointer must start with '/'")
+    if (try bspent.core.selector.CompiledPointer.compile(lk.match_attempt_ref_pointer)) is .Err(_) {
+        fail cfg_err("${sec}.match_attempt_ref_pointer", "invalid_json_pointer", "${sec}.match_attempt_ref_pointer must be a valid RFC 6901 pointer")
     }
-    if !lk.acceptance_id_pointer.starts_with("/") {
-        fail cfg_err("${sec}.acceptance_id_pointer", "invalid_json_pointer", "${sec}.acceptance_id_pointer must start with '/'")
+    if (try bspent.core.selector.CompiledPointer.compile(lk.execution_id_pointer)) is .Err(_) {
+        fail cfg_err("${sec}.execution_id_pointer", "invalid_json_pointer", "${sec}.execution_id_pointer must be a valid RFC 6901 pointer")
     }
     if lk.receipt_pointer is .Some(rp) {
-        if !rp.starts_with("/") {
-            fail cfg_err("${sec}.receipt_pointer", "invalid_json_pointer", "${sec}.receipt_pointer must start with '/'")
+        if (try bspent.core.selector.CompiledPointer.compile(rp)) is .Err(_) {
+            fail cfg_err("${sec}.receipt_pointer", "invalid_json_pointer", "${sec}.receipt_pointer must be a valid RFC 6901 pointer")
         }
     }
     if lk.max_lookups < 1u32 || lk.max_lookups > 10u32 {
@@ -1122,7 +1102,7 @@ priv fn parse_lookup(route_name: str, val: toml.Value, query_auth_name: Option<s
         "query",
         "correlation_header",
         "match_attempt_ref_pointer",
-        "acceptance_id_pointer",
+        "execution_id_pointer",
         "receipt_pointer",
         "max_lookups",
     ])?
@@ -1132,16 +1112,20 @@ priv fn parse_lookup(route_name: str, val: toml.Value, query_auth_name: Option<s
         .None => [],
     }
     if query_auth_name is .Some(qa) {
-        let qa_low: str = ascii_lower(qa)
+        let lk_parsed: Vec<bspent.core.selector.ParsedParamName> = []
         for i in 0u64..query.len() {
-            if ascii_lower(query[i].0) == qa_low {
-                fail cfg_err("${sec}.query", "query_auth_collision", "lookup.query '${query[i].0}' collides with target.auth.query_param_name")
+            match bspent.core.selector.parse_structured_param_name(query[i].0) {
+                .Ok(p) => lk_parsed.push(p),
+                .Err(why) => fail cfg_err("${sec}.query", "invalid_lookup_query", why),
             }
+        }
+        if bspent.core.selector.check_structured_param_collisions(lk_parsed.view_of(), .Some(qa.clone())) is .Err(why) {
+            fail cfg_err("${sec}.query", "query_auth_collision", why)
         }
     }
     let corr_hdr: str = req_str_field(sec, val, "correlation_header")?
     let match_ptr: str = req_str_field(sec, val, "match_attempt_ref_pointer")?
-    let acc_ptr: str = req_str_field(sec, val, "acceptance_id_pointer")?
+    let exec_ptr: str = req_str_field(sec, val, "execution_id_pointer")?
     let rec_ptr: Option<str> = opt_str_field(sec, val, "receipt_pointer")?
     let max_lookups: u32 = opt_bounded_u32(sec, val, "max_lookups", 1i64, 10i64, DEFAULT_MAX_LOOKUPS)?
     let lk = PositiveLookupConfig {
@@ -1149,7 +1133,7 @@ priv fn parse_lookup(route_name: str, val: toml.Value, query_auth_name: Option<s
         query,
         correlation_header: corr_hdr,
         match_attempt_ref_pointer: match_ptr,
-        acceptance_id_pointer: acc_ptr,
+        execution_id_pointer: exec_ptr,
         receipt_pointer: rec_ptr,
         max_lookups,
     }
@@ -1298,13 +1282,6 @@ priv fn lookup_query_rule(list: [(str, QueryRule)], key: str) -> Option<QueryRul
     .None
 }
 
-priv fn lookup_body_bound(list: [(str, BodyBound)], key: str) -> Option<BodyBound> {
-    for i in 0u64..list.len() {
-        if list[i].0 == key { return .Some(list[i].1.clone()) }
-    }
-    .None
-}
-
 priv fn pair_str_contains_key(list: [(str, str)], key: str) -> bool {
     for i in 0u64..list.len() {
         if list[i].0 == key { return true }
@@ -1327,6 +1304,19 @@ priv fn bytes_contains_u8(s: str, needle: u8) -> bool {
     false
 }
 
+priv fn lookup_body_bound_by_canonical(
+    ptrs: [bspent.core.selector.CompiledPointer],
+    bounds: [(str, BodyBound)],
+    canonical_ptr: str,
+) -> Option<BodyBound> {
+    for i in 0u64..ptrs.len() {
+        if ptrs[i].canonical == canonical_ptr {
+            return .Some(bounds[i].1.clone())
+        }
+    }
+    .None
+}
+
 priv fn validate_work_key_template_static(
     route_name: str,
     tpl: str,
@@ -1337,66 +1327,77 @@ priv fn validate_work_key_template_static(
     body_required: [str],
     body_allowed_set: std.BTreeSet<str>,
     body_bounds: [(str, BodyBound)],
+    compiled_bound_ptrs: [bspent.core.selector.CompiledPointer],
     static_body_entries: [(str, std.json.Value)],
 ) -> Vec<TemplatePart> fails { ConfigError } {
     let field: str = "routes.${route_name}.work_key_template"
     let parts = parse_work_key_template_parts(field, tpl)?
     let seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
-    let max_bytes: u64 = 0u64
+    let min_bytes: u64 = 0u64
 
     for idx in 0u64..parts.len() {
         match parts[idx] {
             .Literal(lit) => {
-                max_bytes = if max_bytes > std.u64.MAX - lit.len() { std.u64.MAX } else { max_bytes + lit.len() }
+                min_bytes = if min_bytes > std.u64.MAX - lit.len() { std.u64.MAX } else { min_bytes + lit.len() }
             },
             .Placeholder { name, terminator } => {
                 if !seen.insert(name.clone()) {
                     fail cfg_err(field, "duplicate_placeholder", "route '${route_name}': duplicate placeholder '{${name}}' in work_key_template")
                 }
                 let in_path = lookup_path_param(path_params, name)
+                let in_query_any: bool = lookup_query_rule(query_params, name) is .Some(_)
                 let in_query: Option<QueryRule> = if str_vec_contains(query_required, name) {
                     lookup_query_rule(query_params, name)
                 } else {
                     .None
                 }
-                let in_body: Option<BodyBound> = if str_vec_contains(body_required, name) {
-                    lookup_body_bound(body_bounds, name)
-                } else {
-                    .None
+                let body_ptr_opt: Option<bspent.core.selector.CompiledPointer> = match try bspent.core.selector.CompiledPointer.compile_request_selector(name) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
                 }
+                let root_name: str = match body_ptr_opt {
+                    .Some(bp) => bp.root_key(),
+                    .None => name.clone(),
+                }
+                let in_body_any: bool = (body_ptr_opt is .Some(_)) && body_allowed_set.contains(root_name)
+                let in_body: Option<BodyBound> = match body_ptr_opt {
+                    .Some(bp) if str_vec_contains(body_required, root_name) =>
+                        lookup_body_bound_by_canonical(compiled_bound_ptrs, body_bounds, bp.canonical),
+                    _ => .None,
+                }
+                let any_hits: u64 = (if in_path is .Some(_) { 1u64 } else { 0u64 })
+                    + (if in_query_any { 1u64 } else { 0u64 })
+                    + (if in_body_any { 1u64 } else { 0u64 })
                 let hits: u64 = (if in_path is .Some(_) { 1u64 } else { 0u64 })
                     + (if in_query is .Some(_) { 1u64 } else { 0u64 })
                     + (if in_body is .Some(_) { 1u64 } else { 0u64 })
-                if hits > 1u64 {
+                if any_hits > 1u64 || hits > 1u64 {
                     fail cfg_err(field, "ambiguous_placeholder", "route '${route_name}': placeholder '{${name}}' matches multiple namespaces")
                 }
                 if hits == 0u64 {
-                    if pair_str_contains_key(static_query, name) || static_entries_contains_key(static_body_entries, name) {
+                    if pair_str_contains_key(static_query, name) || static_entries_contains_key(static_body_entries, root_name) {
                         fail cfg_err(field, "static_placeholder", "route '${route_name}': placeholder '{${name}}' cannot reference a static field")
                     }
-                    if (lookup_query_rule(query_params, name) is .Some(_))
-                        || (body_allowed_set.contains(name) && !str_vec_contains(body_required, name))
-                    {
+                    if in_query_any || (body_allowed_set.contains(root_name) && !str_vec_contains(body_required, root_name)) {
                         fail cfg_err(field, "optional_placeholder", "route '${route_name}': placeholder '{${name}}' must be a required parameter")
                     }
-                    if str_vec_contains(body_required, name) {
+                    if str_vec_contains(body_required, root_name) {
                         fail cfg_err(field, "unbounded_placeholder", "route '${route_name}': placeholder '{${name}}' must have an explicit finite scalar bound in body_bounds")
                     }
                     fail cfg_err(field, "unknown_placeholder", "route '${route_name}': unknown placeholder '{${name}}' in work_key_template")
                 }
 
-                let p_max: u64 = if in_path is .Some(ptype) {
+                let p_min: u64 = if in_path is .Some(ptype) {
                     match ptype {
-                        .PositiveInteger => 20u64,
-                        .SafeSegment | .WorkflowFilename => 128u64,
+                        .PositiveInteger | .SafeSegment => 1u64,
+                        .WorkflowFilename => 5u64,
                     }
                 } else if in_query is .Some(qrule) {
                     match qrule {
-                        .PositiveInteger => 20u64,
-                        .Boolean => 5u64,
-                        .SafeSegment => 128u64,
+                        .PositiveInteger | .SafeSegment => 1u64,
+                        .Boolean => 4u64,
                         .Enum(choices) => {
-                            let longest: u64 = 0u64
+                            let shortest: u64 = std.u64.MAX
                             for ci in 0u64..choices.len() {
                                 let c: str = choices[ci]
                                 if c.len() == 0u64 {
@@ -1405,9 +1406,9 @@ priv fn validate_work_key_template_static(
                                 if (terminator is .Some(t)) && bytes_contains_u8(c, t) {
                                     fail cfg_err(field, "terminator_in_enum", "route '${route_name}': query enum '${name}' contains placeholder terminator")
                                 }
-                                if c.len() > longest { longest = c.len() }
+                                if c.len() < shortest { shortest = c.len() }
                             }
-                            longest
+                            if shortest == std.u64.MAX { 1u64 } else { shortest }
                         },
                     }
                 } else if in_body is .Some(bound) {
@@ -1415,6 +1416,7 @@ priv fn validate_work_key_template_static(
                         fail cfg_err(field, "unbounded_placeholder", "route '${route_name}': placeholder '{${name}}' lacks a valid scalar bound")
                     }
                     if bound.enum_values is .Some(vals) {
+                        let shortest: u64 = std.u64.MAX
                         for vi in 0u64..vals.len() {
                             let rendered: str = vals[vi].render_template_str()
                             if rendered.len() == 0u64 || has_ctrl_byte(rendered) {
@@ -1423,43 +1425,44 @@ priv fn validate_work_key_template_static(
                             if (terminator is .Some(t)) && bytes_contains_u8(rendered, t) {
                                 fail cfg_err(field, "terminator_in_enum", "route '${route_name}': body_bounds enum '${name}' contains placeholder terminator")
                             }
+                            if rendered.len() < shortest { shortest = rendered.len() }
                         }
-                    } else if (kind is .Integer) && terminator == .Some('-') {
-                        let neg_ok: bool = match bound.min_int {
-                            .Some(lo) => lo >= 0i64,
-                            .None => false,
+                        if shortest == std.u64.MAX { 1u64 } else { shortest }
+                    } else {
+                        if (kind is .Integer) && terminator == .Some('-') {
+                            let neg_ok: bool = match bound.min_int {
+                                .Some(lo) => lo >= 0i64,
+                                .None => false,
+                            }
+                            if !neg_ok {
+                                fail cfg_err(field, "terminator_conflicts_with_negative_int", "route '${route_name}': integer placeholder '{${name}}' with '-' terminator requires min_int >= 0")
+                            }
                         }
-                        if !neg_ok {
-                            fail cfg_err(field, "terminator_conflicts_with_negative_int", "route '${route_name}': integer placeholder '{${name}}' with '-' terminator requires min_int >= 0")
-                        }
-                    }
-                    match kind {
-                        .Integer => 20u64,
-                        .Boolean => 5u64,
-                        .String => match bound.max_bytes {
-                            .Some(mb) => mb,
-                            .None => match bound.enum_values {
-                                .Some(vals) => {
-                                    let longest: u64 = 0u64
-                                    for vi in 0u64..vals.len() {
-                                        let rlen: u64 = vals[vi].render_template_str().len()
-                                        if rlen > longest { longest = rlen }
-                                    }
-                                    longest
-                                },
-                                .None => 0u64,
+                        match kind {
+                            .Integer => {
+                                let lo: i64 = bound.min_int ?? std.i64.MIN
+                                let hi: i64 = bound.max_int ?? std.i64.MAX
+                                if lo <= 0i64 && hi >= 0i64 {
+                                    1u64
+                                } else if lo > 0i64 {
+                                    "${lo}".len()
+                                } else {
+                                    "${hi}".len()
+                                }
                             },
-                        },
+                            .Boolean => 4u64,
+                            .String => 1u64,
+                        }
                     }
                 } else {
-                    0u64
+                    1u64
                 }
-                max_bytes = if max_bytes > std.u64.MAX - p_max { std.u64.MAX } else { max_bytes + p_max }
+                min_bytes = if min_bytes > std.u64.MAX - p_min { std.u64.MAX } else { min_bytes + p_min }
             },
         }
     }
-    if max_bytes > MAX_WORK_KEY_BYTES {
-        fail cfg_err(field, "work_key_template_too_long", "route '${route_name}': work_key_template conservative max rendered length (${max_bytes} bytes) exceeds ${MAX_WORK_KEY_BYTES}")
+    if min_bytes > MAX_WORK_KEY_BYTES {
+        fail cfg_err(field, "work_key_template_too_long", "route '${route_name}': work_key_template minimum rendered length (${min_bytes} bytes) exceeds ${MAX_WORK_KEY_BYTES}")
     }
     parts
 }
@@ -1520,24 +1523,68 @@ priv fn parse_allowance_section(tbl: toml.Value) -> AllowanceConfig fails { Conf
     let sum: Option<SumAllowanceConfig> = match opt_table_field(sec, tbl, "sum")? {
         .None => .None,
         .Some(st) => {
-            check_allowed_keys("allowance.sum", st, ["field", "unit_field", "unit_value", "limit"])?
+            check_allowed_keys("allowance.sum", st, ["field", "unit_field", "unit_value", "implicit_unit", "limit"])?
             let field: str = req_str_field("allowance.sum", st, "field")?
-            let unit_field: str = req_str_field("allowance.sum", st, "unit_field")?
-            let unit_value: str = req_str_field("allowance.sum", st, "unit_value")?
+            let unit_field: Option<str> = opt_str_field("allowance.sum", st, "unit_field")?
+            let unit_value: Option<str> = opt_str_field("allowance.sum", st, "unit_value")?
+            let implicit_unit: Option<str> = opt_str_field("allowance.sum", st, "implicit_unit")?
             let lim: i64 = req_int_field("allowance.sum", st, "limit")?
             if field.trim().len() == 0u64 || has_ctrl_byte(field) {
                 fail cfg_err("allowance.sum.field", "invalid_sum_field", "allowance.sum.field must be non-empty")
             }
-            if unit_field.trim().len() == 0u64 || has_ctrl_byte(unit_field) || unit_field == field {
-                fail cfg_err("allowance.sum.unit_field", "invalid_sum_unit_field", "allowance.sum.unit_field must be non-empty and distinct from allowance.sum.field")
+            let field_ptr: bspent.core.selector.CompiledPointer = try {
+                bspent.core.selector.CompiledPointer.compile_request_selector(field)?
+            } catch {
+                e => fail cfg_err("allowance.sum.field", "invalid_sum_field", "allowance.sum.field invalid selector '${field}': ${e}"),
             }
-            if unit_value.len() == 0u64 || has_ctrl_byte(unit_value) {
-                fail cfg_err("allowance.sum.unit_value", "invalid_sum_unit_value", "allowance.sum.unit_value must be non-empty")
+            let unit_field_ptr: Option<bspent.core.selector.CompiledPointer> = match unit_field {
+                .Some(uf) => {
+                    if uf.trim().len() == 0u64 || has_ctrl_byte(uf) {
+                        fail cfg_err("allowance.sum.unit_field", "invalid_sum_unit_field", "allowance.sum.unit_field must be non-empty")
+                    }
+                    let up = try {
+                        bspent.core.selector.CompiledPointer.compile_request_selector(uf)?
+                    } catch {
+                        e => fail cfg_err("allowance.sum.unit_field", "invalid_sum_unit_field", "allowance.sum.unit_field invalid selector '${uf}': ${e}"),
+                    }
+                    .Some(up)
+                },
+                .None => .None,
+            }
+            let eq_field: bool = match unit_field_ptr {
+                .Some(up) => up.canonical == field_ptr.canonical,
+                .None => false,
+            }
+            if bspent.core.policy.validate_sum_unit_config_core(bspent.core.policy.SumUnitConfigInputCore {
+                has_unit_field: unit_field is .Some(_),
+                has_unit_value: unit_value is .Some(_),
+                has_implicit_unit: implicit_unit is .Some(_),
+                field_equals_unit_field: eq_field,
+            }) is .Err(reason) {
+                if eq_field {
+                    fail cfg_err("allowance.sum.unit_field", "invalid_sum_unit_field", "allowance.sum.unit_field must be distinct from allowance.sum.field")
+                }
+                fail cfg_err("allowance.sum", "invalid_sum_unit_mode", "allowance.sum must specify either (unit_field + unit_value) or implicit_unit (${reason})")
+            }
+            let eff_uv: str = match implicit_unit {
+                .Some(v) => v.clone(),
+                .None => match unit_value { .Some(v) => v.clone(), .None => "" },
+            }
+            if eff_uv.len() == 0u64 || has_ctrl_byte(eff_uv) {
+                fail cfg_err("allowance.sum.unit_value", "invalid_sum_unit_value", "allowance.sum unit value must be non-empty without control characters")
             }
             if lim < 0i64 {
                 fail cfg_err("allowance.sum.limit", "invalid_allowance_limit", "allowance.sum.limit must be in 0..=i64::MAX")
             }
-            .Some(SumAllowanceConfig { field, unit_field, unit_value, limit: lim })
+            .Some(SumAllowanceConfig {
+                field,
+                field_ptr,
+                unit_field,
+                unit_field_ptr,
+                unit_value,
+                implicit_unit,
+                limit: lim,
+            })
         },
     }
     if (admissions is .None) && (sum is .None) {
@@ -1546,7 +1593,12 @@ priv fn parse_allowance_section(tbl: toml.Value) -> AllowanceConfig fails { Conf
     AllowanceConfig { admissions, sum }
 }
 
-priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) -> RouteConfig fails { ConfigError } {
+priv fn parse_route(
+    name: str,
+    val: toml.Value,
+    query_auth_name: Option<str>,
+    allowance: Option<AllowanceConfig>,
+) -> RouteConfig fails { ConfigError } {
     let sec: str = "routes.${name}"
     check_allowed_keys(sec, val, [
         "kind",
@@ -1567,6 +1619,7 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         "response",
         "assert_json",
         "receipt_pointer",
+        "refusal",
         "lookup",
         "work_key_template",
         "approval",
@@ -1591,6 +1644,7 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
     let has_static_body_key: bool = table_lookup_raw(val, "static_body") is .Some(_)
     let has_wkt_key: bool = table_lookup_raw(val, "work_key_template") is .Some(_)
     let has_approval_key: bool = table_lookup_raw(val, "approval") is .Some(_)
+    let has_refusal_key: bool = table_lookup_raw(val, "refusal") is .Some(_)
 
     match kind {
         .Read => {
@@ -1608,6 +1662,9 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
             }
             if has_body_bounds_key {
                 fail cfg_err("${sec}.body_bounds", "body_bounds_not_allowed", "route '${name}': read routes cannot configure body_bounds")
+            }
+            if has_refusal_key {
+                fail cfg_err("${sec}.refusal", "refusal_on_read", "route '${name}': read routes cannot configure refusal")
             }
         },
         .Mutation => {
@@ -1658,8 +1715,9 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         fail cfg_err("${sec}.path_params", "path_params_mismatch", "route '${name}': path placeholders and path_params keys must match exactly")
     }
 
+    let parsed_query_names: Vec<bspent.core.selector.ParsedParamName> = []
     let query_params: Vec<(str, QueryRule)> = match opt_table_field(sec, val, "query_params")? {
-        .Some(t) => parse_query_rule_map("${sec}.query_params", t, query_auth_name)?,
+        .Some(t) => parse_query_rule_map("${sec}.query_params", t, query_auth_name, mut parsed_query_names)?,
         .None => [],
     }
     let query_required: Vec<str> = match opt_array_field(sec, val, "query_required")? {
@@ -1682,7 +1740,11 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         .None => [],
     }
     for i in 0u64..static_query.len() {
-        validate_query_name("${sec}.static_query", static_query[i].0)?
+        let parsed_sq = match bspent.core.selector.parse_structured_param_name(static_query[i].0) {
+            .Ok(p) => p,
+            .Err(why) => fail cfg_err("${sec}.static_query", "invalid_static_query", why),
+        }
+        parsed_query_names.push(parsed_sq)
         if query_auth_name is .Some(qa) {
             if ascii_lower(static_query[i].0) == ascii_lower(qa) {
                 fail cfg_err("${sec}.static_query", "query_auth_collision", "route '${name}': static_query '${static_query[i].0}' collides with target.auth.query_param_name")
@@ -1691,6 +1753,9 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         if has_ctrl_byte(static_query[i].1) {
             fail cfg_err("${sec}.static_query", "invalid_static_query", "route '${name}': static_query '${static_query[i].0}' contains forbidden control characters")
         }
+    }
+    if bspent.core.selector.check_structured_param_collisions(parsed_query_names.view_of(), query_auth_name) is .Err(why) {
+        fail cfg_err("${sec}.query_params", "query_param_collision", "route '${name}': ${why}")
     }
 
     let body_allowed: Vec<str> = match opt_array_field(sec, val, "body_allowed")? {
@@ -1771,27 +1836,43 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         validate_form_keys("${sec}.body_allowed", form_keys.view_of())?
     }
 
-    // Parse & validate C1 body_bounds
+    // Parse & validate C1 / #25 body_bounds with compiled RFC 6901 selectors
     let body_bounds: Vec<(str, BodyBound)> = []
+    let compiled_body_bound_ptrs: Vec<bspent.core.selector.CompiledPointer> = []
+    let is_form: bool = body_encoding is .FormUrlencoded
     if opt_table_field(sec, val, "body_bounds")? is .Some(bb_tbl) {
         let toml.Value.Table { entries: bb_entries } = bb_tbl else {
             fail cfg_err("${sec}.body_bounds", "invalid_type", "body_bounds must be a table")
         }
+        let sorted_bb: Vec<(str, bspent.core.selector.CompiledPointer, BodyBound)> = []
         for i in 0u64..bb_entries.len() {
             let bk: str = bb_entries[i].key.clone()
             let bpath: str = "${sec}.body_bounds.${bk}"
-            if !body_allowed_set.contains(bk) || static_entries_contains_key(static_body_entries.view_of(), bk) {
-                fail cfg_err(bpath, "body_bound_field_not_allowed", "route '${name}': body_bounds field '${bk}' must appear in body_allowed and not static_body")
+            let ptr: bspent.core.selector.CompiledPointer = try {
+                bspent.core.selector.CompiledPointer.compile_request_selector(bk)?
+            } catch {
+                e => fail cfg_err(bpath, "invalid_json_pointer", "route '${name}': invalid body_bounds selector '${bk}': ${e}"),
+            }
+            if is_form && ptr.is_nested() {
+                fail cfg_err(bpath, "nested_selector_forbidden_on_form", "route '${name}': nested selector '${bk}' is forbidden on form_urlencoded routes")
+            }
+            let root: str = ptr.root_key()
+            if !body_allowed_set.contains(root) || static_entries_contains_key(static_body_entries.view_of(), root) {
+                fail cfg_err(bpath, "body_bound_field_not_allowed", "route '${name}': body_bounds selector '${bk}' root '${root}' must appear in body_allowed and not static_body")
             }
             let bound = parse_body_bound(bpath, bb_entries[i].value)?
-            body_bounds.push((bk, bound))
+            sorted_bb.push((bk, ptr, bound))
         }
-        if body_bounds.len() > 1u64 {
-            std.sort.sort_by_key(mut body_bounds.items.slice_mut(0u64, body_bounds.len()), |p| p.0.clone())
+        if sorted_bb.len() > 1u64 {
+            std.sort.sort_by_key(mut sorted_bb.items.slice_mut(0u64, sorted_bb.len()), |p| p.0.clone())
+        }
+        for i in 0u64..sorted_bb.len() {
+            body_bounds.push((sorted_bb[i].0.clone(), sorted_bb[i].2.clone()))
+            compiled_body_bound_ptrs.push(sorted_bb[i].1.clone())
         }
     }
 
-    // Parse & validate C2 work_key_template
+    // Parse & validate C2 / #21a work_key_template
     let work_key_template: Option<str> = opt_str_field(sec, val, "work_key_template")?
     let compiled_work_key_template: Option<Vec<TemplatePart>> = match work_key_template {
         .None => .None,
@@ -1805,11 +1886,12 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
             body_required.view_of(),
             body_allowed_set,
             body_bounds.view_of(),
+            compiled_body_bound_ptrs.view_of(),
             static_body_entries.view_of(),
         )?),
     }
 
-    // Parse & validate C4 approval
+    // Parse & validate C4 approval (supporting RFC 6901 selectors for approval.above.field)
     let approval: Option<RouteApprovalConfig> = match opt_table_field(sec, val, "approval")? {
         .None => .None,
         .Some(at) => {
@@ -1828,9 +1910,18 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
                     check_allowed_keys("${asec}.above", ab_tbl, ["field", "value"])?
                     let f: str = req_str_field("${asec}.above", ab_tbl, "field")?
                     let v: i64 = req_int_field("${asec}.above", ab_tbl, "value")?
-                    let bound_ok: bool = body_allowed_set.contains(f)
-                        && body_req_set.contains(f)
-                        && match lookup_body_bound(body_bounds.view_of(), f) {
+                    let f_ptr: bspent.core.selector.CompiledPointer = try {
+                        bspent.core.selector.CompiledPointer.compile_request_selector(f)?
+                    } catch {
+                        e => fail cfg_err("${asec}.above.field", "invalid_approval_threshold", "route '${name}': invalid approval.above.field selector '${f}': ${e}"),
+                    }
+                    if is_form && f_ptr.is_nested() {
+                        fail cfg_err("${asec}.above.field", "nested_selector_forbidden_on_form", "route '${name}': nested approval.above.field is forbidden on form_urlencoded routes")
+                    }
+                    let f_root: str = f_ptr.root_key()
+                    let bound_ok: bool = body_allowed_set.contains(f_root)
+                        && body_req_set.contains(f_root)
+                        && match lookup_body_bound_by_canonical(compiled_body_bound_ptrs.view_of(), body_bounds.view_of(), f_ptr.canonical) {
                             .Some(b) => (b.scalar_kind() is .Some(.Integer))
                                 && match (b.min_int, b.max_int) {
                                     (.Some(lo), .Some(hi)) => lo <= v && v < hi,
@@ -1839,13 +1930,59 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
                             .None => false,
                         }
                     if !bound_ok {
-                        fail cfg_err("${asec}.above", "invalid_approval_threshold", "route '${name}': approval.above field '${f}' must be a body_required integer field in body_bounds with min_int <= value < max_int")
+                        fail cfg_err("${asec}.above", "invalid_approval_threshold", "route '${name}': approval.above field '${f}' must be a body_required integer selector in body_bounds with min_int <= value < max_int")
                     }
-                    .Some(FieldThreshold { field: f, value: v })
+                    .Some(FieldThreshold { field: f, compiled_ptr: f_ptr, value: v })
                 },
             }
             .Some(RouteApprovalConfig { above, ttl_secs: ttl_i.to_u64() })
         },
+    }
+
+    // Precompile #25 closed nested object selector tree ONCE at config parse time!
+    let compiled_object_tree: bspent.core.selector.CompiledObjectTree = if !(body_encoding is .None) && body_bounds.len() > 0u64 {
+        let static_roots: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        for si in 0u64..static_body_entries.len() { let _ = static_roots.insert(static_body_entries[si].0.clone()) }
+        let req_canons: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        if approval is .Some(app) {
+            if app.above is .Some(ab) { let _ = req_canons.insert(ab.compiled_ptr.canonical.clone()) }
+        }
+        if compiled_work_key_template is .Some(parts) {
+            for pi in 0u64..parts.len() {
+                if parts[pi] is .Placeholder { name: pn, .. } {
+                    if (try bspent.core.selector.CompiledPointer.compile_request_selector(pn)) is .Ok(pp) {
+                        let _ = req_canons.insert(pp.canonical)
+                    }
+                }
+            }
+        }
+        if (kind is .Mutation) && (allowance is .Some(al)) {
+            if al.sum is .Some(sum) {
+                let _ = req_canons.insert(sum.field_ptr.canonical.clone())
+                if sum.unit_field_ptr is .Some(up) { let _ = req_canons.insert(up.canonical.clone()) }
+            }
+        }
+        let specs: Vec<bspent.core.selector.SelectorSpec> = Vec.with_capacity(body_bounds.len())
+        for bi in 0u64..body_bounds.len() {
+            let rk: str = body_bounds[bi].0
+            let ptr = compiled_body_bound_ptrs[bi]
+            let is_req: bool = body_req_set.contains(rk)
+                || body_req_set.contains(ptr.canonical)
+                || (!ptr.is_nested() && body_req_set.contains(ptr.root_key()))
+                || req_canons.contains(ptr.canonical)
+            specs.push(bspent.core.selector.SelectorSpec {
+                raw: rk.clone(),
+                required: is_req,
+                reject_duplicate: true,
+            })
+        }
+        try {
+            bspent.core.selector.CompiledObjectTree.compile(specs.view_of(), body_allowed_set, static_roots, is_form)?
+        } catch {
+            e => fail cfg_err("${sec}.body_bounds", "invalid_selector_tree", "route '${name}': ${e}"),
+        }
+    } else {
+        bspent.core.selector.CompiledObjectTree.empty()
     }
 
     let idem_hdr: Option<str> = opt_str_field(sec, val, "idempotency_key_header")?
@@ -1902,8 +2039,8 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
             let out: Vec<JsonAssertion> = []
             for i in 0u64..entries.len() {
                 let ptr: str = entries[i].key.clone()
-                if !ptr.starts_with("/") {
-                    fail cfg_err("${sec}.assert_json", "invalid_json_pointer", "route '${name}' assert_json pointer must start with '/'")
+                if (try bspent.core.selector.CompiledPointer.compile(ptr)) is .Err(_) {
+                    fail cfg_err("${sec}.assert_json", "invalid_json_pointer", "route '${name}' assert_json pointer must be a valid RFC 6901 pointer")
                 }
                 let exp: str = toml_val_to_canonical_json("${sec}.assert_json", entries[i].value)?
                 out.push(JsonAssertion { pointer: ptr, expected_canonical: exp })
@@ -1920,9 +2057,58 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         if response is .Empty {
             fail cfg_err("${sec}.response", "invalid_empty_response_route", "route '${name}' response=empty cannot set receipt_pointer")
         }
-        if !rp.starts_with("/") {
-            fail cfg_err("${sec}.receipt_pointer", "invalid_json_pointer", "route '${name}' receipt_pointer must start with '/'")
+        if (try bspent.core.selector.CompiledPointer.compile(rp)) is .Err(_) {
+            fail cfg_err("${sec}.receipt_pointer", "invalid_json_pointer", "route '${name}' receipt_pointer must be a valid RFC 6901 pointer")
         }
+    }
+
+    // Parse & precompile #24 [routes.<name>.refusal] (HTTP 402 only)
+    let (refusal, compiled_refusal): (Option<RouteRefusalConfig>, Option<bspent.core.selector.CompiledRefusalContract>) = match opt_table_field(sec, val, "refusal")? {
+        .None => (.None, .None),
+        .Some(rt) => {
+            if !(response is .Json) {
+                fail cfg_err("${sec}.refusal", "refusal_requires_json_response", "route '${name}': routes declaring [refusal] must use response = \"json\"")
+            }
+            let rsec: str = "${sec}.refusal"
+            check_allowed_keys(rsec, rt, ["statuses", "assert_json"])?
+            let .Some(rs_arr) = opt_array_field(rsec, rt, "statuses")? else {
+                fail cfg_err("${rsec}.statuses", "invalid_refusal_contract", "route '${name}': refusal.statuses is required")
+            }
+            let r_statuses: Vec<u16> = []
+            for i in 0u64..rs_arr.len() {
+                let toml.Value.Int { v: code } = rs_arr[i] else {
+                    fail cfg_err("${rsec}.statuses", "invalid_type", "route '${name}': refusal.statuses must be integers")
+                }
+                if code < 0i64 || code > 65535i64 {
+                    fail cfg_err("${rsec}.statuses", "invalid_refusal_contract", "route '${name}': refusal status out of u16 range")
+                }
+                r_statuses.push(code.to_u16())
+            }
+            let r_asserts: Vec<JsonAssertion> = []
+            let r_raw_asserts: Vec<(str, std.json.Value)> = []
+            if opt_table_field(rsec, rt, "assert_json")? is .Some(ra_tbl) {
+                let toml.Value.Table { entries } = ra_tbl else {
+                    fail cfg_err("${rsec}.assert_json", "invalid_type", "route '${name}': refusal.assert_json must be a table")
+                }
+                for i in 0u64..entries.len() {
+                    let ptr: str = entries[i].key.clone()
+                    let exp_canon: str = toml_val_to_canonical_json("${rsec}.assert_json", entries[i].value)?
+                    let exp_val = try { bspent.core.json_strict.parse_strict(exp_canon)? } catch {
+                        e => fail cfg_err("${rsec}.assert_json", "invalid_refusal_contract", "${e}"),
+                    }
+                    r_asserts.push(JsonAssertion { pointer: ptr.clone(), expected_canonical: exp_canon })
+                    r_raw_asserts.push((ptr, exp_val))
+                }
+                if r_asserts.len() > 1u64 {
+                    std.sort.sort_by_key(mut r_asserts.items.slice_mut(0u64, r_asserts.len()), |a| a.pointer.clone())
+                }
+            }
+            let compiled = match bspent.core.selector.CompiledRefusalContract.compile(r_statuses.view_of(), r_raw_asserts.view_of()) {
+                .Ok(c) => c,
+                .Err(why) => fail cfg_err(rsec, "invalid_refusal_contract", "route '${name}': ${why}"),
+            }
+            (.Some(RouteRefusalConfig { statuses: r_statuses, assert_json: r_asserts }), .Some(compiled))
+        },
     }
 
     let lookup: Option<PositiveLookupConfig> = match opt_table_field(sec, val, "lookup")? {
@@ -1962,6 +2148,8 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         body_allowed,
         body_allowed_set,
         body_bounds,
+        compiled_body_bound_ptrs,
+        compiled_object_tree,
         static_body_json,
         static_body_entries,
         idempotency_key_header: idem_hdr,
@@ -1969,6 +2157,8 @@ priv fn parse_route(name: str, val: toml.Value, query_auth_name: Option<str>) ->
         response,
         assert_json,
         receipt_pointer,
+        refusal,
+        compiled_refusal,
         lookup,
         historical_contract_json,
         work_key_template,
@@ -2003,15 +2193,22 @@ priv fn validate_allowance_against_routes(
         return
     }
     let .Some(sum) = al.sum else { return }
+    let unit_mode = sum.unit_mode()
     for i in 0u64..routes.len() {
         let r = routes[i]
         if !(r.kind is .Mutation) { continue }
         if r.body_encoding is .None {
             fail cfg_err("routes.${r.name}.body_encoding", "sum_allowance_requires_body", "route '${r.name}': [allowance.sum] forbids body_encoding = \"none\" mutation routes")
         }
-        let field_ok: bool = r.body_allowed_set.contains(sum.field)
-            && str_vec_contains(r.body_required.view_of(), sum.field)
-            && match r.find_body_bound(sum.field) {
+        if (r.body_encoding is .FormUrlencoded)
+            && (sum.field_ptr.is_nested() || match sum.unit_field_ptr { .Some(up) => up.is_nested(), .None => false })
+        {
+            fail cfg_err("routes.${r.name}.body_encoding", "nested_selector_forbidden_on_form", "route '${r.name}': nested [allowance.sum] selectors are forbidden on form_urlencoded routes")
+        }
+        let field_root: str = sum.field_ptr.root_key()
+        let field_ok: bool = r.body_allowed_set.contains(field_root)
+            && str_vec_contains(r.body_required.view_of(), field_root)
+            && match r.find_body_bound_by_canonical(sum.field_ptr.canonical) {
                 .Some(b) => (b.scalar_kind() is .Some(.Integer))
                     && match (b.min_int, b.max_int) {
                         (.Some(lo), .Some(_)) => lo >= 0i64,
@@ -2023,24 +2220,30 @@ priv fn validate_allowance_against_routes(
             fail cfg_err(
                 "routes.${r.name}.body_bounds.${sum.field}",
                 "sum_allowance_field_bound_required",
-                "route '${r.name}': [allowance.sum] requires '${sum.field}' in body_allowed, body_required, and body_bounds with min_int >= 0 and finite max_int",
+                "route '${r.name}': [allowance.sum] requires '${sum.field}' root in body_allowed & body_required and selector in body_bounds with min_int >= 0 and finite max_int",
             )
         }
-        let unit_ok: bool = r.body_allowed_set.contains(sum.unit_field)
-            && str_vec_contains(r.body_required.view_of(), sum.unit_field)
-            && match r.find_body_bound(sum.unit_field) {
-                .Some(b) => match b.enum_values {
-                    .Some(vals) => vals.len() == 1u64 && vals[0u64] == BoundScalar.String(sum.unit_value.clone()),
-                    .None => false,
-                },
-                .None => false,
+        if unit_mode is .BodyField {
+            if (sum.unit_field_ptr is .Some(up)) && (sum.unit_value is .Some(uv)) {
+                let uroot: str = up.root_key()
+                let unit_ok: bool = r.body_allowed_set.contains(uroot)
+                    && str_vec_contains(r.body_required.view_of(), uroot)
+                    && match r.find_body_bound_by_canonical(up.canonical) {
+                        .Some(b) => match b.enum_values {
+                            .Some(vals) => vals.len() == 1u64 && vals[0u64] == BoundScalar.String(uv.clone()),
+                            .None => false,
+                        },
+                        .None => false,
+                    }
+                if !unit_ok {
+                    let uf_s: str = sum.unit_field ?? ""
+                    fail cfg_err(
+                        "routes.${r.name}.body_bounds.${uf_s}",
+                        "sum_allowance_unit_bound_required",
+                        "route '${r.name}': [allowance.sum] requires '${uf_s}' root in body_allowed & body_required and selector in body_bounds with singleton string enum [\"${uv}\"]",
+                    )
+                }
             }
-        if !unit_ok {
-            fail cfg_err(
-                "routes.${r.name}.body_bounds.${sum.unit_field}",
-                "sum_allowance_unit_bound_required",
-                "route '${r.name}': [allowance.sum] requires '${sum.unit_field}' in body_allowed, body_required, and body_bounds with singleton string enum [\"${sum.unit_value}\"]",
-            )
         }
     }
 }
@@ -2110,8 +2313,8 @@ pub fn parse_target_toml_with_options(text: str, allow_retired_allowance: bool) 
         }
     }
     if identity_pointer is .Some(ptr) {
-        if !ptr.starts_with("/") {
-            fail cfg_err("target.identity_pointer", "invalid_identity_pointer", "target.identity_pointer must start with '/'")
+        if (try bspent.core.selector.CompiledPointer.compile(ptr)) is .Err(_) {
+            fail cfg_err("target.identity_pointer", "invalid_identity_pointer", "target.identity_pointer must be a valid RFC 6901 pointer")
         }
         if identity_path is .None {
             fail cfg_err("target.identity_path", "missing_identity_path", "target.identity_pointer requires target.identity_path")
@@ -2290,7 +2493,7 @@ pub fn parse_target_toml_with_options(text: str, allow_retired_allowance: bool) 
     }
     let routes: Vec<RouteConfig> = []
     for i in 0u64..route_entries.len() {
-        let rc: RouteConfig = parse_route(route_entries[i].key, route_entries[i].value, query_auth_name)?
+        let rc: RouteConfig = parse_route(route_entries[i].key, route_entries[i].value, query_auth_name, allowance)?
         if rc.idempotency_key_header is .Some(ih) {
             let ih_low: str = ascii_lower(ih)
             if (auth_hdr_lower is .Some(ahl)) && ih_low == ahl {
@@ -2392,10 +2595,27 @@ pub fn TargetConfig.has_mutation_routes(cfg: TargetConfig) -> bool {
     false
 }
 
-pub fn TargetConfig.sum_domain_tuple(cfg: TargetConfig) -> Option<(str, str, str)> {
+pub fn TargetConfig.static_header_warnings(cfg: TargetConfig) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0u64..cfg.headers.len() {
+        let name: str = cfg.headers[i].0
+        if bspent.core.selector.is_credential_shaped_header_name(name) {
+            out.push("static header '${name}' in [target.headers] looks credential-shaped; move secrets to [target.auth] credential_file or systemd_credential")
+        }
+    }
+    out
+}
+
+pub fn TargetConfig.sum_domain_spec(cfg: TargetConfig) -> Option<SumDomainSpec> {
     let .Some(al) = cfg.allowance else { return .None }
     let .Some(sum) = al.sum else { return .None }
-    .Some((sum.field.clone(), sum.unit_field.clone(), sum.unit_value.clone()))
+    match sum.implicit_unit {
+        .Some(imp) => .Some(.Implicit { field: sum.field.clone(), unit_value: imp.clone() }),
+        .None => match (sum.unit_field, sum.unit_value) {
+            (.Some(uf), .Some(uv)) => .Some(.BodyField { field: sum.field.clone(), unit_field: uf.clone(), unit_value: uv.clone() }),
+            _ => .None,
+        },
+    }
 }
 
 pub fn TargetConfig.admissions_limit(cfg: TargetConfig) -> Option<i64> {
@@ -2410,9 +2630,6 @@ pub fn TargetConfig.sum_limit(cfg: TargetConfig) -> Option<i64> {
     .Some(sum.limit)
 }
 
-/// Minimum possible debit across all configured mutation routes (accounting for integer `enum`
-/// minima in addition to `min_int`). Returns `0` when `[allowance.sum]` is absent or no mutation
-/// routes exist.
 pub fn TargetConfig.min_possible_sum_debit(cfg: TargetConfig) -> i64 {
     let .Some(al) = cfg.allowance else { return 0i64 }
     let .Some(sum) = al.sum else { return 0i64 }
@@ -2420,7 +2637,7 @@ pub fn TargetConfig.min_possible_sum_debit(cfg: TargetConfig) -> i64 {
     for i in 0u64..cfg.routes.len() {
         let r = cfg.routes[i]
         if !(r.kind is .Mutation) { continue }
-        let .Some(bound) = r.find_body_bound(sum.field) else { continue }
+        let .Some(bound) = r.find_body_bound_by_canonical(sum.field_ptr.canonical) else { continue }
         let .Some(lo_raw) = bound.min_int else { continue }
         let lo: i64 = lo_raw
         if bound.enum_values is .Some(vals) {
@@ -2550,10 +2767,10 @@ priv fn push_policy_route_canonical(mut out: std.bytes.Bytes, r: RouteConfig) {
     match r.lookup {
         .None => out.push_str("null"),
         .Some(lk) => {
-            out.push_str("{\"acceptance_id_pointer\":")
-            std.json.push_str(mut out, lk.acceptance_id_pointer)
-            out.push_str(",\"correlation_header\":")
+            out.push_str("{\"correlation_header\":")
             std.json.push_str(mut out, lk.correlation_header)
+            out.push_str(",\"execution_id_pointer\":")
+            std.json.push_str(mut out, lk.execution_id_pointer)
             out.push_str(",\"match_attempt_ref_pointer\":")
             std.json.push_str(mut out, lk.match_attempt_ref_pointer)
             out.push_str(",\"max_lookups\":")
@@ -2603,6 +2820,25 @@ priv fn push_policy_route_canonical(mut out: std.bytes.Bytes, r: RouteConfig) {
     push_json_str_array_bytes(mut out, r.query_required.view_of())
     out.push_str(",\"receipt_pointer\":")
     push_json_opt_str_bytes(mut out, r.receipt_pointer)
+    out.push_str(",\"refusal\":")
+    match r.refusal {
+        .None => out.push_str("null"),
+        .Some(rf) => {
+            out.push_str("{\"assert_json\":{")
+            for ri in 0u64..rf.assert_json.len() {
+                if ri > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, rf.assert_json[ri].pointer)
+                out.push_byte(':')
+                out.push_str(rf.assert_json[ri].expected_canonical)
+            }
+            out.push_str("},\"statuses\":[")
+            for si in 0u64..rf.statuses.len() {
+                if si > 0u64 { out.push_byte(',') }
+                out.push_u64(rf.statuses[si].to_u64())
+            }
+            out.push_str("]}")
+        },
+    }
     out.push_str(",\"response\":")
     out.push_str(if r.response is .Empty { "\"empty\"" } else { "\"json\"" })
     out.push_str(",\"safe_read\":")
@@ -2645,17 +2881,22 @@ pub fn TargetConfig.canonical_security_policy_json(cfg: TargetConfig) -> str {
     // allowance_sum, auth, headers, identity_path, identity_pointer, loopback_relay,
     // operator_uid, origin, routes
     out.push_str("{\"allowance_sum\":")
-    match cfg.sum_domain_tuple() {
-        .None => out.push_str("null"),
-        .Some((f, uf, uv)) => {
-            out.push_str("{\"field\":")
-            std.json.push_str(mut out, f)
-            out.push_str(",\"unit_field\":")
-            std.json.push_str(mut out, uf)
-            out.push_str(",\"unit_value\":")
-            std.json.push_str(mut out, uv)
-            out.push_byte('}')
+    match cfg.allowance {
+        .Some(al) => match al.sum {
+            .Some(sum) => {
+                out.push_str("{\"field\":")
+                std.json.push_str(mut out, sum.field)
+                out.push_str(",\"unit_field\":")
+                push_json_opt_str_bytes(mut out, sum.unit_field)
+                out.push_str(",\"unit_mode\":")
+                std.json.push_str(mut out, sum.unit_mode_str())
+                out.push_str(",\"unit_value\":")
+                std.json.push_str(mut out, sum.effective_unit_value())
+                out.push_byte('}')
+            },
+            .None => out.push_str("null"),
         },
+        .None => out.push_str("null"),
     }
     out.push_str(",\"auth\":{\"allow_query_secret\":")
     out.push_str(if cfg.auth.allow_query_secret { "true" } else { "false" })
@@ -2751,7 +2992,7 @@ pub fn RouteConfig.guarantee_sentence(r: RouteConfig) -> str {
         .Mutation => match r.lookup {
             .Some(_) => "At-most-once local dispatch with bounded positive-only lookup on unknown outcomes.",
             .None => if r.response is .Empty {
-                "At-most-once local dispatch; 204 empty success records dispatched_unverified and unknown outcomes hold for operator reconciliation."
+                "At-most-once local dispatch; 204 empty success records http_success_validated and unknown outcomes hold for operator reconciliation."
             } else {
                 "At-most-once local dispatch; unknown outcomes fail closed and hold for operator reconciliation."
             },

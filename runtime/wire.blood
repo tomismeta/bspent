@@ -1,7 +1,7 @@
 namespace bspent.runtime.wire
 
 pub const MAX_RESPONSE_BODY_BYTES: u64 = 1024 * 1024
-pub const MAX_RESPONSE_HEAD_BYTES: u64 = 64 * 1024
+pub const MAX_RESPONSE_HEAD_BYTES: u64 = 32 * 1024
 pub const MAX_POOLED_SAFE_READ_CONNS: u64 = 2u64
 pub const SAFE_READ_POOL_IDLE_TTL_MS: u64 = 15_000u64
 
@@ -422,12 +422,20 @@ priv fn interim_head_has_conn_close(hdr_bytes: [u8]) -> bool {
 /// validated by `http.parse_reply_head_span`. Extracts ONLY the 3 rate-limit headers, refuses
 /// non-identity `Content-Encoding`, and tracks `Connection: close` with zero allocations on
 /// unrelated headers!
+@derive(Copy)
+priv struct ExtractedHeadMeta {
+    pub rate: RateLimitHeaders,
+    pub conn_close: bool,
+    pub unsupported_encoding: bool,
+}
+
 priv fn extract_allowlisted_headers_span(
     hdr_bytes: [u8],
     now_ts: std.time.Timestamp,
-) -> Result<(RateLimitHeaders, bool), str> {
+) -> ExtractedHeadMeta {
     let rate = RateLimitHeaders.empty()
     let conn_close: bool = false
+    let unsupported_encoding: bool = false
     let pos: u64 = 0u64
     loop {
         if pos >= hdr_bytes.len() { break }
@@ -454,8 +462,9 @@ priv fn extract_allowlisted_headers_span(
         if ascii_eq_ci(name, b"content-encoding") {
             if val.len() > 0 && !ascii_eq_ci(val, b"identity") {
                 // Never reflect upstream header bytes into diagnostics/IPC (prevents
-                // mixed-case credential disclosure if an upstream echoes auth material in headers).
-                return .Err("unsupported Content-Encoding")
+                // mixed-case credential disclosure), and continue scanning so valid
+                // Retry-After / X-RateLimit-* headers are preserved for traffic control.
+                unsupported_encoding = true
             }
         } else if ascii_eq_ci(name, b"connection") {
             if connection_header_has_close(val) {
@@ -486,7 +495,7 @@ priv fn extract_allowlisted_headers_span(
             }
         }
     }
-    .Ok((rate, conn_close))
+    ExtractedHeadMeta { rate, conn_close, unsupported_encoding }
 }
 
 priv fn find_crlfcrlf(buf: [u8]) -> Option<u64> {
@@ -673,7 +682,7 @@ priv fn ResponseDecoder.step(
             let .Some(hend) = end_opt else {
                 dec.head_scan = view_b.len()
                 if slice.len() > MAX_RESPONSE_HEAD_BYTES || view_b.len() > MAX_RESPONSE_HEAD_BYTES {
-                    return .Some(WireOutcome.UncertainAfterSend { reason: "response headers exceeded 64 KiB", outage: false })
+                    return .Some(WireOutcome.OversizedResponse { status: 0u16, rate: RateLimitHeaders.empty() })
                 }
                 return match end {
                     .More => .None,
@@ -683,7 +692,7 @@ priv fn ResponseDecoder.step(
                 }
             }
             if hend > MAX_RESPONSE_HEAD_BYTES || dec.head_offset + hend > MAX_RESPONSE_HEAD_BYTES {
-                return .Some(WireOutcome.UncertainAfterSend { reason: "response headers exceeded 64 KiB", outage: false })
+                return .Some(WireOutcome.OversizedResponse { status: 0u16, rate: RateLimitHeaders.empty() })
             }
             let head = match try http.parse_reply_head_span(slice[0..hend], dec.is_head) {
                 .Ok(h) => h,
@@ -703,14 +712,18 @@ priv fn ResponseDecoder.step(
                 dec.head_scan = dec.head_offset
                 continue
             }
-            let (rate, conn_close) = match extract_allowlisted_headers_span(slice[head.head_start..head.head_end], now_ts) {
-                .Ok(pair) => pair,
-                .Err(why) => return .Some(WireOutcome.PartialResponse { status: head.status, rate: RateLimitHeaders.empty(), reason: why }),
+            let hmeta = extract_allowlisted_headers_span(slice[head.head_start..head.head_end], now_ts)
+            if hmeta.unsupported_encoding {
+                return .Some(WireOutcome.PartialResponse {
+                    status: head.status,
+                    rate: hmeta.rate,
+                    reason: "unsupported Content-Encoding",
+                })
             }
             dec.status = .Some(head.status)
             dec.http_minor = head.minor
-            if conn_close { dec.conn_close = true }
-            dec.rate = rate
+            if hmeta.conn_close { dec.conn_close = true }
+            dec.rate = hmeta.rate
             dec.framing = .Some(head.framing)
             dec.body_start = dec.head_offset + head.body_start
             dec.chunked_cursor = dec.body_start
@@ -1140,6 +1153,73 @@ priv fn exchange_tls_vectored(
     }
 }
 
+/// Linear connected+handshaked single-shot transport ready to submit application HTTP bytes
+/// (zero HTTP application bytes have been transmitted yet).
+pub linear enum OpenedOneshotTransport {
+    Plain { fd: std.os.Fd, timeout_ms: u64 },
+    Tls { stream: tls.io.Stream, timeout_ms: u64 },
+}
+
+pub fn OpenedOneshotTransport.close_quiet(move t: OpenedOneshotTransport) needs { std.sys.Net } {
+    match move t {
+        .Plain { fd, .. } => std.sys.Net.close_quiet(move fd),
+        .Tls { stream, .. } => tls.io.Stream.close(move stream),
+    }
+}
+
+/// Opens a guarded TCP connection and completes any TLS 1.3 handshake before HTTP application
+/// authorization/submission (so slow DNS/TCP/TLS handshakes never hold authority locks or skew
+/// physical application-write pacing/restriction gates).
+pub fn open_guarded_oneshot_transport(
+    target: WireTarget,
+    roots: std.sync.Shared<tls.TrustStore>,
+) -> Result<OpenedOneshotTransport, WireOutcome> needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
+    let deadline_ms: u64 = bspent.runtime.os.now_mono_ms() + target.timeout_ms
+    let fd: std.os.Fd = match connect_guarded(target, deadline_ms) {
+        .Ok(f) => move f,
+        .Err(why) => return Result.Err(WireOutcome.AbortedBeforeWire {
+            reason: why,
+            dns_or_connect_outage: !why.contains("ip_guard"),
+        }),
+    }
+    if target.use_tls {
+        let stream = match handshake_tls(move fd, target.host, roots, deadline_ms) {
+            .Ok(s) => move s,
+            .Err(out) => return Result.Err(out),
+        }
+        Result.Ok(OpenedOneshotTransport.Tls { stream: move stream, timeout_ms: target.timeout_ms })
+    } else {
+        Result.Ok(OpenedOneshotTransport.Plain { fd: move fd, timeout_ms: target.timeout_ms })
+    }
+}
+
+priv fn exchange_opened_oneshot(
+    move transport: OpenedOneshotTransport,
+    req_head: [u8],
+    req_body: [u8],
+) -> WireOutcome needs { std.sys.Net, std.sys.Clock, bspent.runtime.os.PosixHost } {
+    match move transport {
+        .Tls { stream, timeout_ms } => {
+            let deadline_ms: u64 = bspent.runtime.os.now_mono_ms() + timeout_ms
+            let (out, leftover) = exchange_tls_vectored(move stream, req_head, req_body, deadline_ms, false)
+            match move leftover {
+                .Some(ls) => tls.io.Stream.close(move ls),
+                .None => (),
+            }
+            out
+        },
+        .Plain { fd, timeout_ms } => {
+            let deadline_ms: u64 = bspent.runtime.os.now_mono_ms() + timeout_ms
+            let (out, leftover) = exchange_plain_vectored(move fd, req_head, req_body, deadline_ms, false)
+            match move leftover {
+                .Some(lf) => std.sys.Net.close_quiet(move lf),
+                .None => (),
+            }
+            out
+        },
+    }
+}
+
 /// Private single-shot transport executor (`Connection: close`, never touches keep-alive pool).
 priv fn execute_http_exchange_oneshot(
     target: WireTarget,
@@ -1147,32 +1227,9 @@ priv fn execute_http_exchange_oneshot(
     req_head: [u8],
     req_body: [u8],
 ) -> WireOutcome needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
-    let deadline_ms: u64 = bspent.runtime.os.now_mono_ms() + target.timeout_ms
-    let fd: std.os.Fd = match connect_guarded(target, deadline_ms) {
-        .Ok(f) => move f,
-        .Err(why) => return WireOutcome.AbortedBeforeWire {
-            reason: why,
-            dns_or_connect_outage: !why.contains("ip_guard"),
-        },
-    }
-    if target.use_tls {
-        let stream = match handshake_tls(move fd, target.host, roots, deadline_ms) {
-            .Ok(s) => move s,
-            .Err(out) => return out,
-        }
-        let (out, leftover) = exchange_tls_vectored(move stream, req_head, req_body, deadline_ms, false)
-        match move leftover {
-            .Some(ls) => tls.io.Stream.close(move ls),
-            .None => (),
-        }
-        out
-    } else {
-        let (out, leftover) = exchange_plain_vectored(move fd, req_head, req_body, deadline_ms, false)
-        match move leftover {
-            .Some(lf) => std.sys.Net.close_quiet(move lf),
-            .None => (),
-        }
-        out
+    match open_guarded_oneshot_transport(target, roots) {
+        .Ok(t) => exchange_opened_oneshot(move t, req_head, req_body),
+        .Err(out) => out,
     }
 }
 
@@ -1189,7 +1246,7 @@ priv fn starts_with_read_method(req_head: [u8]) -> bool {
 
 /// Executes one single-shot read-only (`GET` / `HEAD`) HTTP/1.1 exchange (non-`safe_read` reads,
 /// identity probes, and positive lookups). Refuses non-read methods so mutations can ONLY cross
-/// the wire via `dispatch_mutation_with_ticket`.
+/// the wire via `dispatch_mutation_on_opened_transport`.
 pub fn execute_read_exchange(
     target: WireTarget,
     roots: std.sync.Shared<tls.TrustStore>,
@@ -1280,18 +1337,16 @@ pub fn execute_safe_read_pooled(
     outcome
 }
 
-/// Consumes a linear `WriteTicket` (minted ONLY after durable SQLite + witness fsync) to dispatch
-/// exactly one physical single-shot HTTP/1.1 mutation using vectored zero-copy writes and
-/// returning a linear `DispatchedLease` whose `wire_sent` bit reflects whether any byte entered
-/// the wire. Mutations NEVER use the keep-alive pool.
-pub fn dispatch_mutation_with_ticket(
+/// Consumes a linear `WriteTicket` and an already-connected/handshaked linear
+/// `OpenedOneshotTransport` to write HTTP application bytes immediately after the final pre-send
+/// traffic/authorization gate.
+pub fn dispatch_mutation_on_opened_transport(
     move ticket: bspent.core.work.WriteTicket,
-    target: WireTarget,
-    roots: std.sync.Shared<tls.TrustStore>,
+    move transport: OpenedOneshotTransport,
     req_head: [u8],
     req_body: [u8],
-) -> (WireOutcome, bspent.core.work.DispatchedLease) needs { std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Random, bspent.runtime.os.PosixHost } {
-    let outcome = execute_http_exchange_oneshot(target, roots, req_head, req_body)
+) -> (WireOutcome, bspent.core.work.DispatchedLease) needs { std.sys.Net, std.sys.Clock, bspent.runtime.os.PosixHost } {
+    let outcome = exchange_opened_oneshot(move transport, req_head, req_body)
     let lease = bspent.core.work.WriteTicket.dispatch_wire(move ticket)
     (outcome, move lease)
 }
@@ -1370,5 +1425,9 @@ pub fn extract_headers_for_test(
     hdr_bytes: [u8],
     now_ts: std.time.Timestamp,
 ) -> Result<(RateLimitHeaders, bool), str> {
-    extract_allowlisted_headers_span(hdr_bytes, now_ts)
+    let m = extract_allowlisted_headers_span(hdr_bytes, now_ts)
+    if m.unsupported_encoding {
+        return .Err("unsupported Content-Encoding")
+    }
+    .Ok((m.rate, m.conn_close))
 }

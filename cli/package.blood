@@ -1,6 +1,6 @@
 Package {
     name: "bspent.cli"
-    version: "0.0.3"
+    version: "0.0.4"
     entry: "bspent.cli.main"
     ffi: Ffi {}
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

@@ -33,12 +33,26 @@ pub struct ApprovalRow {
     pub caller_uid: u32,
     pub params_digest: str,
     pub policy_digest: str,
-    pub frozen_request_digest: str,
-    pub frozen_request_json: str,
+    pub frozen_request_digest: Option<str>,
+    pub frozen_request_json: Option<str>,
     pub state: str,
     pub created_at_unix: i64,
     pub expires_at_unix: i64,
     pub decided_at_unix: Option<i64>,
+    pub invalidation_reason: Option<str>,
+}
+
+@derive(Eq, Show)
+pub struct WorkTombstoneRow {
+    pub work_key: str,
+    pub seal_seq: u64,
+    pub route: str,
+    pub caller_uid: u32,
+    pub approval_ref: str,
+    pub params_digest: str,
+    pub policy_digest: str,
+    pub state: str,
+    pub decided_at_unix: i64,
     pub operator_uid: Option<u32>,
     pub reason: Option<str>,
 }
@@ -48,8 +62,9 @@ pub struct ApprovalSummary {
     pub approval_ref: str,
     pub route: str,
     pub state: str,
-    pub expires_at_unix: i64,
+    pub expires_at_unix: Option<i64> = .None,
     pub decided_at_unix: Option<i64> = .None,
+    pub invalidation_reason: Option<str> = .None,
     pub operator_uid: Option<u32> = .None,
     pub reason: Option<str> = .None,
 }
@@ -57,6 +72,8 @@ pub struct ApprovalSummary {
 pub fn ApprovalSummary.next_action(s: ApprovalSummary) -> bspent.core.work.NextAction {
     if s.state == "pending" {
         .Inspect
+    } else if s.state == "denied" || s.state == "withdrawn" || s.state == "expired" || s.state == "invalidated" {
+        .Done
     } else {
         .OperatorRequired
     }
@@ -76,6 +93,7 @@ pub struct ApprovalListItem {
 @derive(Eq, Show, Copy)
 pub struct ApprovalHealthStats {
     pub pending_count: u64,
+    pub disjoint_pending_count: u64,
     pub oldest_pending_age_secs: Option<u64>,
     pub retained_count: u64,
     pub frozen_bytes_used: u64,
@@ -253,7 +271,12 @@ pub fn decode_opt_threshold_value(val: std.json.Value) -> Option<bspent.config.t
             }
             let field: str = json_req_str(val, "field")?
             let value: i64 = json_req_i64(val, "value")?
-            .Some(bspent.config.target.FieldThreshold { field, value })
+            let compiled_ptr = try {
+                bspent.core.selector.CompiledPointer.compile_request_selector(field)?
+            } catch {
+                e => fail dec_err("invalid threshold.field selector '${field}': ${e}"),
+            }
+            .Some(bspent.config.target.FieldThreshold { field, value, compiled_ptr })
         },
         _ => fail dec_err("threshold must be an object or null"),
     }
@@ -326,10 +349,10 @@ pub fn decode_and_verify_frozen_request(
     decode_and_verify_frozen_request_with_domain(raw_json, expected_digest, "wf.frozen_request.v1")?
 }
 
-/// Pure deterministic eviction planner enforcing non-evictable unexpired `'denied'` and `'pending'`
-/// rows, optionally excluding a replaceable row (`exclude_ref`) that will be deleted atomically
+/// Pure deterministic eviction planner enforcing non-evictable live `'pending'` rows,
+/// optionally excluding a replaceable row (`exclude_ref`) that will be deleted atomically
 /// only if capacity planning succeeds. Returns `.Some(refs_to_delete)` if capacity is achievable
-/// after evicting Tiers 1-2, or `.None` when non-evictable rows saturate count or frozen-byte caps.
+/// after evicting Tiers 1-2, or `.None` when live pending rows saturate count or frozen-byte caps.
 pub fn plan_approval_evictions_excluding(
     rows: [EvictionCandidate],
     effective_now: i64,
@@ -351,9 +374,9 @@ pub fn plan_approval_evictions_excluding(
         return .Some([])
     }
 
-    // Tier 1: expired 'pending' OR any 'invalidated'
-    // Tier 2: expired 'denied'
-    // Non-evictable: unexpired 'pending' AND unexpired 'denied'
+    // Tier 1: 'expired' OR 'invalidated'
+    // Tier 2: expired 'pending'
+    // Non-evictable: unexpired 'pending' ONLY (denied/withdrawn live in work_tombstones)
     let candidates: Vec<(u8, i64, str, u64)> = []
     for i in 0u64..rows.len() {
         let r = rows[i]
@@ -361,11 +384,9 @@ pub fn plan_approval_evictions_excluding(
             continue
         }
         let expired: bool = bspent.core.policy.is_approval_expired_core(effective_now, r.expires_at_unix)
-        let tier_opt: Option<u8> = if r.state == "invalidated" {
+        let tier_opt: Option<u8> = if r.state == "expired" || r.state == "invalidated" {
             .Some(1u8)
         } else if r.state == "pending" {
-            if expired { .Some(1u8) } else { .None }
-        } else if r.state == "denied" {
             if expired { .Some(2u8) } else { .None }
         } else {
             .Some(1u8)
@@ -428,36 +449,35 @@ pub fn plan_approval_evictions(
 
 /// Canonical evidence metadata JSON persisted on `evidence(kind='approval_consumed')`.
 pub fn consumed_approval_metadata_json(row: ApprovalRow, frozen: FrozenRequest) -> str {
-    let proj_json: str = frozen.projection.to_canonical_json()
-    let out = std.bytes.Bytes.with_capacity(256u64 + proj_json.len())
+    let out = std.bytes.Bytes.with_capacity(192u64)
     out.push_str("{\"created_at_unix\":")
     push_i64_bytes(mut out, row.created_at_unix)
     out.push_str(",\"expires_at_unix\":")
     push_i64_bytes(mut out, row.expires_at_unix)
     out.push_str(",\"prior_attempt_ref\":")
     push_opt_str_bytes(mut out, frozen.prior_attempt_ref)
-    out.push_str(",\"projection\":")
-    out.push_str(proj_json)
     out.push_str(",\"threshold\":")
     push_opt_threshold_bytes(mut out, frozen.threshold)
     out.push_byte('}')
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
 }
 
-/// Formats `ApprovalSummary` for composite `inspect <work_key>` (omits `None` private denial fields).
+/// Formats `ApprovalSummary` for composite `inspect <work_key>` (omits `None` optional/private fields).
 pub fn format_approval_summary_json(s: ApprovalSummary) -> str {
     let out = std.bytes.Bytes.with_capacity(192u64)
     out.push_str("{\"approval_ref\":")
     std.json.push_str(mut out, s.approval_ref)
-    out.push_str(",\"route\":")
-    std.json.push_str(mut out, s.route)
-    out.push_str(",\"state\":")
-    std.json.push_str(mut out, s.state)
-    out.push_str(",\"expires_at_unix\":")
-    push_i64_bytes(mut out, s.expires_at_unix)
     if s.decided_at_unix is .Some(d) {
         out.push_str(",\"decided_at_unix\":")
         push_i64_bytes(mut out, d)
+    }
+    if s.expires_at_unix is .Some(e) {
+        out.push_str(",\"expires_at_unix\":")
+        push_i64_bytes(mut out, e)
+    }
+    if s.invalidation_reason is .Some(ir) {
+        out.push_str(",\"invalidation_reason\":")
+        std.json.push_str(mut out, ir)
     }
     if s.operator_uid is .Some(op) {
         out.push_str(",\"operator_uid\":")
@@ -467,13 +487,17 @@ pub fn format_approval_summary_json(s: ApprovalSummary) -> str {
         out.push_str(",\"reason\":")
         std.json.push_str(mut out, r)
     }
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, s.route)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, s.state)
     out.push_byte('}')
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
 }
 
 /// Writes one `ApprovalListItem` into JSON bytes for `list --admin --pending-approvals`.
 pub fn write_approval_list_item_json(item: ApprovalListItem, mut out: std.bytes.Bytes) {
-    out.push_str("{\"approval_ref\":")
+    out.push_str("{\"kind\":\"approval\",\"approval_ref\":")
     std.json.push_str(mut out, item.approval_ref)
     out.push_str(",\"work_key\":")
     std.json.push_str(mut out, item.work_key)
@@ -487,7 +511,7 @@ pub fn write_approval_list_item_json(item: ApprovalListItem, mut out: std.bytes.
     push_i64_bytes(mut out, item.expires_at_unix)
     out.push_str(",\"sum_debit\":")
     push_i64_bytes(mut out, item.sum_debit)
-    out.push_byte('}')
+    out.push_str(",\"next\":\"inspect\"}")
 }
 
 /// Formats `RequestProjection` as the admin approval inspect `"request"` object (`method`, `origin`,
@@ -529,7 +553,20 @@ pub struct ConsumedApprovalAttemptView {
     pub state_str: str,
     pub disposition_str: str,
     pub receipt_json: Option<str>,
-    pub acceptance_id: Option<str>,
+    pub execution_id: Option<str>,
+    pub execution_source: Option<str>,
+}
+
+pub struct ConsumedRequestBrief {
+    pub method: str,
+    pub path: str,
+    pub idempotency_key: Option<str>,
+}
+
+pub enum ApprovalRequestInspectView {
+    None,
+    Full(bspent.config.route.RequestProjection),
+    Consumed(ConsumedRequestBrief),
 }
 
 pub struct ApprovalInspectRenderInput {
@@ -538,42 +575,53 @@ pub struct ApprovalInspectRenderInput {
     pub work_key: str,
     pub route: str,
     pub caller_uid: u32,
-    pub revision: i64,
-    pub created_at_unix: i64,
-    pub expires_at_unix: i64,
+    pub revision: Option<i64>,
+    pub created_at_unix: Option<i64>,
+    pub expires_at_unix: Option<i64>,
     pub decided_at_unix: Option<i64>,
+    pub invalidation_reason: Option<str>,
     pub operator_uid: Option<u32>,
     pub reason: Option<str>,
-    pub sum_debit: i64,
+    pub seal_seq: Option<u64>,
+    pub sum_debit: Option<i64>,
     pub sum_unit_value: Option<str>,
     pub prior_attempt_ref: Option<str>,
     pub threshold: Option<bspent.config.target.FieldThreshold>,
-    pub projection: bspent.config.route.RequestProjection,
+    pub request: ApprovalRequestInspectView,
     pub consumed_attempt: Option<ConsumedApprovalAttemptView>,
 }
 
 priv fn render_approval_inspect_admin_json(inp: ApprovalInspectRenderInput, omit_receipt: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\"allowance\":{\"admissions\":{\"debit\":1},\"sum\":")
-    match inp.sum_unit_value {
-        .None => out.push_str("null"),
-        .Some(uv) => {
-            out.push_str("{\"debit\":")
-            push_i64_bytes(mut out, inp.sum_debit)
-            out.push_str(",\"unit_value\":")
-            std.json.push_str(mut out, uv)
-            out.push_byte('}')
-        },
+    out.push_byte('{')
+    let first: bool = true
+    if inp.sum_debit is .Some(sd) {
+        first = false
+        out.push_str("\"allowance\":{\"admissions\":{\"debit\":1},\"sum\":")
+        match inp.sum_unit_value {
+            .None => out.push_str("null"),
+            .Some(uv) => {
+                out.push_str("{\"debit\":")
+                push_i64_bytes(mut out, sd)
+                out.push_str(",\"unit_value\":")
+                std.json.push_str(mut out, uv)
+                out.push_byte('}')
+            },
+        }
+        out.push_byte('}')
     }
-    out.push_str("},\"approval_ref\":")
+    if !first { out.push_byte(',') }
+    out.push_str("\"approval_ref\":")
     std.json.push_str(mut out, inp.approval_ref)
     if inp.consumed_attempt is .Some(att) {
-        out.push_str(",\"attempt\":{\"acceptance_id\":")
-        push_opt_str_bytes(mut out, att.acceptance_id)
-        out.push_str(",\"attempt_ref\":")
+        out.push_str(",\"attempt\":{\"attempt_ref\":")
         std.json.push_str(mut out, att.attempt_ref)
         out.push_str(",\"disposition\":")
         std.json.push_str(mut out, att.disposition_str)
+        out.push_str(",\"execution_id\":")
+        push_opt_str_bytes(mut out, att.execution_id)
+        out.push_str(",\"execution_source\":")
+        push_opt_str_bytes(mut out, att.execution_source)
         out.push_str(",\"receipt\":")
         if omit_receipt {
             out.push_str("null,\"receipt_omitted\":true")
@@ -589,14 +637,22 @@ priv fn render_approval_inspect_admin_json(inp: ApprovalInspectRenderInput, omit
     }
     out.push_str(",\"caller_uid\":")
     out.push_u64(inp.caller_uid.to_u64())
-    out.push_str(",\"created_at_unix\":")
-    push_i64_bytes(mut out, inp.created_at_unix)
+    if inp.created_at_unix is .Some(ca) {
+        out.push_str(",\"created_at_unix\":")
+        push_i64_bytes(mut out, ca)
+    }
     if inp.decided_at_unix is .Some(dec) {
         out.push_str(",\"decided_at_unix\":")
         push_i64_bytes(mut out, dec)
     }
-    out.push_str(",\"expires_at_unix\":")
-    push_i64_bytes(mut out, inp.expires_at_unix)
+    if inp.expires_at_unix is .Some(exp) {
+        out.push_str(",\"expires_at_unix\":")
+        push_i64_bytes(mut out, exp)
+    }
+    if inp.invalidation_reason is .Some(ir) {
+        out.push_str(",\"invalidation_reason\":")
+        std.json.push_str(mut out, ir)
+    }
     if inp.operator_uid is .Some(op) {
         out.push_str(",\"operator_uid\":")
         out.push_u64(op.to_u64())
@@ -609,12 +665,32 @@ priv fn render_approval_inspect_admin_json(inp: ApprovalInspectRenderInput, omit
         out.push_str(",\"reason\":")
         std.json.push_str(mut out, rsn)
     }
-    out.push_str(",\"request\":")
-    write_approval_request_view_json(inp.projection, mut out)
-    out.push_str(",\"revision\":")
-    push_i64_bytes(mut out, inp.revision)
+    match inp.request {
+        .None => (),
+        .Full(proj) => {
+            out.push_str(",\"request\":")
+            write_approval_request_view_json(proj, mut out)
+        },
+        .Consumed(brief) => {
+            out.push_str(",\"request\":{\"idempotency_key\":")
+            push_opt_str_bytes(mut out, brief.idempotency_key)
+            out.push_str(",\"method\":")
+            std.json.push_str(mut out, brief.method)
+            out.push_str(",\"path\":")
+            std.json.push_str(mut out, brief.path)
+            out.push_byte('}')
+        },
+    }
+    if inp.revision is .Some(rev) {
+        out.push_str(",\"revision\":")
+        push_i64_bytes(mut out, rev)
+    }
     out.push_str(",\"route\":")
     std.json.push_str(mut out, inp.route)
+    if inp.seal_seq is .Some(sq) {
+        out.push_str(",\"seal_seq\":")
+        out.push_u64(sq)
+    }
     out.push_str(",\"state\":")
     std.json.push_str(mut out, inp.state_str)
     if inp.threshold is .Some(th) {
@@ -630,9 +706,10 @@ priv fn render_approval_inspect_admin_json(inp: ApprovalInspectRenderInput, omit
     try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
 }
 
-/// Renders the exact admin `inspect <approval_ref> --admin` payload for both live and consumed approvals.
-/// If a large consumed receipt would exceed the IPC reply frame headroom, omits only the receipt
-/// with `"receipt_omitted":true` while preserving `attempt.state` and `disposition`.
+/// Renders the exact admin `inspect <approval_ref> --admin` payload for tombstoned, live,
+/// expired/invalidated, and consumed approvals. If a large consumed receipt would exceed the IPC
+/// reply frame headroom, omits only the receipt with `"receipt_omitted":true` while preserving
+/// `attempt.state` and `disposition`.
 pub fn format_approval_inspect_admin_json(inp: ApprovalInspectRenderInput) -> str {
     let full: str = render_approval_inspect_admin_json(inp, false)
     if full.len() > 1_400_000u64 && (inp.consumed_attempt is .Some(att)) && (att.receipt_json is .Some(_)) {

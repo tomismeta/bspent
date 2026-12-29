@@ -1,6 +1,6 @@
 Package {
     name: "bspent.config"
-    version: "0.0.3"
+    version: "0.0.4"
     caps: []
     deps: [
         Dep { name: "bspent.core" }

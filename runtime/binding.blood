@@ -85,8 +85,36 @@ pub fn LoadedCredential.wipe(move c: LoadedCredential) {
     std.crypto.Secret.wipe(move secret)
 }
 
-pub fn LoadedCredential.with_secret_bytes<R: ?Discard>(c: LoadedCredential, f: [u8] -> R from { f }) -> R {
-    std.crypto.Secret.with_bytes(c.secret, f)
+pub fn LoadedCredential.clone_linear(c: LoadedCredential) -> LoadedCredential {
+    let copied: Vec<u8> = std.crypto.Secret.with_bytes(c.secret) { sec =>
+        let v: Vec<u8> = Vec.with_capacity(sec.len())
+        for i in 0..sec.len() { v.push(sec[i]) }
+        v
+    }
+    LoadedCredential {
+        secret: std.crypto.Secret.new(move copied),
+        scheme: c.scheme,
+        header_name: c.header_name.clone(),
+        header_prefix: c.header_prefix.clone(),
+        query_param_name: c.query_param_name.clone(),
+        generation: c.generation.clone(),
+        source_kind: c.source_kind,
+        file_stamp: c.file_stamp,
+    }
+}
+
+pub fn clone_opt_credential(c: Option<LoadedCredential>) -> Option<LoadedCredential> {
+    match c {
+        .Some(lc) => .Some(lc.clone_linear()),
+        .None => .None,
+    }
+}
+
+pub fn wipe_opt_credential(move c: Option<LoadedCredential>) {
+    match move c {
+        .Some(lc) => LoadedCredential.wipe(move lc),
+        .None => (),
+    }
 }
 
 pub fn LoadedCredential.contains_echo(c: LoadedCredential, haystack: [u8]) -> bool {
@@ -182,18 +210,6 @@ pub fn LoadedCredential.auth_header(c: LoadedCredential) -> Option<(str, str)> {
         },
         .QueryParam => .None,
     }
-}
-
-/// Appends the `QueryParam` credential onto `path_and_query` when `scheme` is `QueryParam`.
-pub fn LoadedCredential.apply_query_auth(c: LoadedCredential, path_and_query: str) -> str {
-    if !(c.scheme is .QueryParam) { return path_and_query.clone() }
-    let .Some(qn) = c.query_param_name else { return path_and_query.clone() }
-    let enc_val: str = std.crypto.Secret.with_bytes(c.secret) { sec =>
-        bspent.core.redact.percent_encode(sec)
-    }
-    defer std.text.zeroize(mut enc_val)
-    let sep: str = if path_and_query.contains("?") { "&" } else { "?" }
-    "${path_and_query}${sep}${qn}=${enc_val}"
 }
 
 priv fn sha256_hex_parts(parts: [[u8]]) -> str {

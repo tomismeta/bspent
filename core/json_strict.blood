@@ -6,7 +6,7 @@ pub const MAX_JSON_DEPTH: u64 = 32u64
 pub enum JsonStrictError {
     Malformed(str),
     DepthExceeded { depth: u64 },
-    DuplicateKey { key: str },
+    DuplicateKey,
     NotAnObject,
     InvalidPointer(str),
     NonScalarFormField { key: str },
@@ -101,17 +101,23 @@ priv fn validate_node(v: std.json.Value, depth: u64, max_depth: u64) fails { Jso
     match v {
         std.json.Value.Null | std.json.Value.Bool { .. } | std.json.Value.Number { .. } | std.json.Value.Str { .. } => (),
         std.json.Value.List { items } => {
+            if depth + 1u64 > max_depth {
+                fail JsonStrictError.DepthExceeded { depth: depth + 1u64 }
+            }
             for i in 0u64..items.len() {
                 validate_node(items[i], depth + 1u64, max_depth)?
             }
         },
         std.json.Value.Object { keys, values } => {
+            if depth + 1u64 > max_depth {
+                fail JsonStrictError.DepthExceeded { depth: depth + 1u64 }
+            }
             let idxs: Vec<u64> = sorted_key_indices(keys.view_of())
             for i in 1u64..idxs.len() {
                 let prev_k: str = keys[idxs[i - 1u64]]
                 let cur_k: str = keys[idxs[i]]
                 if prev_k == cur_k {
-                    fail JsonStrictError.DuplicateKey { key: cur_k.clone() }
+                    fail JsonStrictError.DuplicateKey
                 }
             }
             for i in 0u64..values.len() {

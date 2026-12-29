@@ -253,22 +253,12 @@ pub fn contains_secret_echo_in_json(
     }
 }
 
-pub fn reject_secret_echo(
-    haystack: [u8],
-    secret: [u8],
-    scheme: bspent.core.policy.AuthScheme,
-) fails { SecretError } {
-    if contains_secret_echo(haystack, secret, scheme) {
-        fail .SecretEchoDetected
-    }
-}
-
-/// Canonicalizes an acceptance identifier string (`trim` + deterministic 64-bit hash) so operator
-/// `--acceptance-id` and lookup acceptance IDs share one canonical representation.
-pub fn canonical_acceptance_id_fp(raw: str) -> u64 {
+/// Canonicalizes an execution identifier string (`trim` + deterministic 64-bit hash) so operator
+/// `--execution-id` and lookup execution IDs share one canonical representation.
+pub fn canonical_execution_id_fp(raw: str) -> u64 {
     let trimmed: str = raw.trim()
     let tb: [u8] = trimmed
-    bspent.core.json_strict.fingerprint_u64_domain("wf.accept.v1", tb)
+    bspent.core.json_strict.fingerprint_u64_domain("wf.exec.v1", tb)
 }
 
 pub fn canonical_nonexec_id_fp(raw: str) -> u64 {

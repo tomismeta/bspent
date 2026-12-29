@@ -82,6 +82,9 @@ priv enum ConnSlotPhase {
         peer_uid: u32,
         wait_work_key: Option<str>,
         wait_attempt_ref: Option<str>,
+        wait_replayed: bool,
+        wait_approval_ref: Option<str>,
+        wait_is_continuation: bool,
         read_closed: bool,
     },
     WritingReply {
@@ -109,6 +112,7 @@ priv struct AuthReq {
     pub peer_uid: u32,
     pub role: SocketRole,
     pub payload_bytes: u64,
+    pub start_mono_ms: u64,
     pub payload: AuthPayload,
 }
 
@@ -121,7 +125,10 @@ priv struct CancelEvent {
 priv struct AuthInbox {
     pub admin_cmds: Vec<AuthReq>,
     pub agent_cmds: Vec<AuthReq>,
+    pub admin_bytes: u64 = 0u64,
+    pub agent_bytes: u64 = 0u64,
     pub cancels: Vec<CancelEvent>,
+    pub cont_ready: Vec<(u64, u32)>,
     pub shutdown: bool,
 }
 
@@ -136,6 +143,13 @@ priv enum ReactorEvent {
         gen: u32,
         work_key: str,
         attempt_ref: str,
+        replayed: bool,
+        approval_ref: Option<str>,
+        deadline_ns: u64,
+    },
+    ArmContinuation {
+        slot: u64,
+        gen: u32,
         deadline_ns: u64,
     },
     AuthorityDrained,
@@ -148,6 +162,13 @@ priv struct ReactorWaiter {
     pub is_admin: bool,
     pub work_key: str,
     pub attempt_ref: str,
+    pub replayed: bool,
+    pub approval_ref: Option<str>,
+}
+
+priv struct PendingContinuation {
+    pub orig_req: AuthReq,
+    pub cont_ticket: Option<u64>,
 }
 
 priv enum OutboundJob {
@@ -190,6 +211,7 @@ priv enum OutboundCompletion {
         seq: u64,
         req_epoch: u64,
         probe_owner: Option<u64>,
+        send_cred: Option<bspent.runtime.binding.LoadedCredential>,
         wire_out: bspent.runtime.wire.WireOutcome,
     },
     MutationDispatched {
@@ -198,10 +220,13 @@ priv enum OutboundCompletion {
         is_admin: bool,
         send_reply: bool,
         lease: bspent.core.work.DispatchedLease,
+        send_cred: Option<bspent.runtime.binding.LoadedCredential>,
         route: bspent.config.target.RouteConfig,
+        work_id: str,
         work_key: str,
         attempt_ref: str,
         revision: u32,
+        approval_ref: Option<str>,
         req_seq: u64,
         req_epoch: u64,
         wire_out: bspent.runtime.wire.WireOutcome,
@@ -212,7 +237,9 @@ priv enum OutboundCompletion {
         is_admin: bool,
         send_reply: bool,
         ad: bspent.runtime.store.AuthorizedDispatch,
+        send_cred: Option<bspent.runtime.binding.LoadedCredential>,
         work_key: str,
+        approval_ref: Option<str>,
         abort_reason: PreWireAbortReason,
     },
     Lookup {
@@ -221,6 +248,10 @@ priv enum OutboundCompletion {
         attempt_ref: str,
         work_id: str,
         work_key: str,
+        seq: u64,
+        req_epoch: u64,
+        probe_owner: Option<u64>,
+        send_cred: Option<bspent.runtime.binding.LoadedCredential>,
         lk: bspent.config.target.PositiveLookupConfig,
         wire_out: bspent.runtime.wire.WireOutcome,
     },
@@ -241,36 +272,45 @@ priv enum OutboundCompletion {
 priv fn drop_outbound_job(d: TargetDaemon, move job: OutboundJob) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
     match move job {
         .Read { prep, .. } => {
-            prep.req_head.zeroize()
+            let PreparedRead { req_head, send_cred, .. } = move prep
+            req_head.zeroize()
+            bspent.runtime.binding.wipe_opt_credential(move send_cred)
             dec_active_outbound(d, .None)
         },
         .Mutation { prep, .. } => {
-            let PreparedMutation { ad, work_key, req_head, .. } = move prep
+            let PreparedMutation { ad, work_key, approval_ref, req_head, send_cred, .. } = move prep
             req_head.zeroize()
-            let _ = abort_admitted_before_wire(d, move ad, PreWireAbortInfo {
+            let _ = abort_admitted_before_wire(d, move ad, move send_cred, PreWireAbortInfo {
                 work_key,
                 source_lbl: "outbound_channel_closed",
                 reason: "Daemon shutting down before wire send.",
                 status_on_ok: "shutting_down",
                 dec_outbound: true,
+                approval_ref,
             })
         },
         .Lookup { prep, .. } => {
-            prep.req_bytes.zeroize()
-            dec_active_outbound(d, .Some(prep.work_id))
+            let PreparedLookup { work_id, req_bytes, send_cred, .. } = move prep
+            req_bytes.zeroize()
+            bspent.runtime.binding.wipe_opt_credential(move send_cred)
+            dec_active_outbound(d, .Some(work_id))
         },
         .Resume { prep, .. } => wipe_prepared_resume(move prep),
-        .Rotate { prep, .. } => wipe_prepared_rotation(move prep),
+        .Rotate { prep, .. } => abort_prepared_rotation(d, move prep),
     }
 }
 
 priv fn drop_outbound_completion(move comp: OutboundCompletion) {
     match move comp {
-        .Read { .. } | .Lookup { .. } => (),
-        .MutationDispatched { lease, .. } => {
+        .Read { send_cred, .. } | .Lookup { send_cred, .. } => {
+            bspent.runtime.binding.wipe_opt_credential(move send_cred)
+        },
+        .MutationDispatched { lease, send_cred, .. } => {
+            bspent.runtime.binding.wipe_opt_credential(move send_cred)
             let _ = bspent.core.work.DispatchedLease.settle(move lease, .Uncertain, false)
         },
-        .MutationAbortedBeforeWire { ad, .. } => {
+        .MutationAbortedBeforeWire { ad, send_cred, .. } => {
+            bspent.runtime.binding.wipe_opt_credential(move send_cred)
             let _ = bspent.runtime.store.AuthorizedDispatch.abort_local(move ad)
         },
         .Resume { prep, .. } => wipe_prepared_resume(move prep),
@@ -284,9 +324,8 @@ priv struct ReactorInbox {
 }
 
 priv fn estimate_reply_bytes(r: bspent.runtime.ipc.IpcResponse) -> u64 {
-    let n: u64 = 128u64 + r.status.len()
-    if r.directive is .Some(d) { n += d.len() }
-    if r.error is .Some(e) { n += e.len() }
+    let n: u64 = 128u64
+    if r.error is .Some(e) { n += e.code.len() + e.message.len() + 32u64 }
     if r.data_json is .Some(dj) { n += dj.len() }
     n
 }
@@ -300,25 +339,12 @@ priv fn push_reactor_event(
         match move ev {
             .Reply { slot, gen, resp } => {
                 let est: u64 = estimate_reply_bytes(resp)
-                // Bound aggregate queued authority replies separately from socket write buffers!
+                // Bound aggregate queued authority replies separately from socket write buffers,
+                // preserving structured recovery identity via `overflow_fallback_response`.
                 let final_resp: bspent.runtime.ipc.IpcResponse = if est > MAX_AGGREGATE_IPC_OUT_BYTES
                     || inbox.queued_reply_bytes > MAX_AGGREGATE_IPC_OUT_BYTES - est
                 {
-                    if resp.exit_code == 0u8 && resp.is_read_body {
-                        bspent.runtime.ipc.IpcResponse.refused("response_too_large", "queued IPC reply exceeded aggregate output budget", .None)
-                    } else {
-                        bspent.runtime.ipc.IpcResponse {
-                            exit_code: resp.exit_code,
-                            ok: resp.ok,
-                            status: resp.status.clone(),
-                            next: resp.next,
-                            replayed: resp.replayed,
-                            retry_after: resp.retry_after,
-                            directive: resp.directive.clone(),
-                            error: resp.error.clone(),
-                            data_json: .Some("{\"data_omitted\":true,\"omission_reason\":\"ipc_reply_queue_limit\"}"),
-                        }
-                    }
+                    bspent.runtime.ipc.overflow_fallback_response(resp)
                 } else {
                     resp
                 }
@@ -329,6 +355,18 @@ priv fn push_reactor_event(
         }
     }
     waker.wake()
+}
+
+priv fn push_continuation_ready(
+    auth_inbox: Shared<Mutex<AuthInbox>>,
+    auth_wake: std.sync.Channel<()>,
+    slot: u64,
+    gen: u32,
+) {
+    Shared.with_mutex(auth_inbox) { mut box =>
+        box.cont_ready.push((slot, gen))
+    }
+    let _ = auth_wake.try_send(())
 }
 
 priv fn push_cancel_event(
@@ -411,54 +449,88 @@ priv fn run_outbound_worker(
         }
         let comp: OutboundCompletion = match move job {
             .Read { slot, gen, is_admin, prep } => {
-                let PreparedRead { route, safe_read, seq, req_epoch, probe_owner, req_head } = move prep
+                let PreparedRead { route, safe_read, seq, req_epoch, probe_owner, req_head, send_cred } = move prep
                 defer req_head.zeroize()
                 let wire_out = if safe_read {
                     bspent.runtime.wire.execute_safe_read_pooled(d.wire_target, d.roots, d.read_pool, req_epoch, req_head.view_of())
                 } else {
                     bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, req_head.view_of())
                 }
-                OutboundCompletion.Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, wire_out }
+                OutboundCompletion.Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, send_cred: move send_cred, wire_out }
             },
             .Mutation { slot, gen, is_admin, send_reply, prep } => {
-                let PreparedMutation { ad, route, work_key, req_seq, req_epoch, expected_cred_gen, pace_wait_ms, req_head, req_body } = move prep
+                let PreparedMutation { ad, route, work_key, req_seq, req_epoch, expected_cred_gen, admitted_slot_ms, approval_ref, req_head, req_body, send_cred } = move prep
                 defer req_head.zeroize()
-                // Common pre-wire authorization, drain & clock gate covering zero-spacing and
-                // positive-spacing mutations IMMEDIATELY BEFORE minting WriteTicket.
-                if check_pre_wire_mutation_abort(d, pace_wait_ms, req_epoch, expected_cred_gen) is .Some(abort_reason) {
-                    OutboundCompletion.MutationAbortedBeforeWire { slot, gen, is_admin, send_reply, ad: move ad, work_key, abort_reason }
+                let work_id: str = ad.work_id.clone()
+                let attempt_ref: str = ad.attempt_ref.clone()
+                let revision: u32 = ad.revision
+                // Check pre-wire abort once before opening TCP/TLS (avoids wasted connects during
+                // drain/pause/breaker-open), open guarded TCP+TLS without holding authority locks,
+                // then recheck the final serialized pre-wire gate IMMEDIATELY BEFORE byte 0 of HTTP!
+                if check_pre_wire_mutation_abort(d, req_epoch, expected_cred_gen, admitted_slot_ms, .PreOpenCheckOnly) is .Some(abort_reason) {
+                    OutboundCompletion.MutationAbortedBeforeWire { slot, gen, is_admin, send_reply, ad: move ad, send_cred: move send_cred, work_key, approval_ref, abort_reason }
                 } else {
-                    let attempt_ref: str = ad.attempt_ref.clone()
-                    let revision: u32 = ad.revision
-                    let ticket = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
-                    let (wire_out, lease) = bspent.runtime.wire.dispatch_mutation_with_ticket(
-                        move ticket,
-                        d.wire_target,
-                        d.roots,
-                        req_head.view_of(),
-                        req_body.view_of(),
-                    )
-                    OutboundCompletion.MutationDispatched {
-                        slot,
-                        gen,
-                        is_admin,
-                        send_reply,
-                        lease: move lease,
-                        route,
-                        work_key,
-                        attempt_ref,
-                        revision,
-                        req_seq,
-                        req_epoch,
-                        wire_out,
+                    match bspent.runtime.wire.open_guarded_oneshot_transport(d.wire_target, d.roots) {
+                        .Err(open_err) => {
+                            let ticket = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                            let lease = bspent.core.work.WriteTicket.dispatch_wire(move ticket)
+                            OutboundCompletion.MutationDispatched {
+                                slot,
+                                gen,
+                                is_admin,
+                                send_reply,
+                                lease: move lease,
+                                send_cred: move send_cred,
+                                route,
+                                work_id,
+                                work_key,
+                                attempt_ref,
+                                revision,
+                                approval_ref,
+                                req_seq,
+                                req_epoch,
+                                wire_out: open_err,
+                            }
+                        },
+                        .Ok(transport) => {
+                            if check_pre_wire_mutation_abort(d, req_epoch, expected_cred_gen, admitted_slot_ms, .FinalCommitSend) is .Some(abort_reason) {
+                                bspent.runtime.wire.OpenedOneshotTransport.close_quiet(move transport)
+                                OutboundCompletion.MutationAbortedBeforeWire { slot, gen, is_admin, send_reply, ad: move ad, send_cred: move send_cred, work_key, approval_ref, abort_reason }
+                            } else {
+                                let ticket = bspent.runtime.store.AuthorizedDispatch.into_ticket(move ad)
+                                let (wire_out, lease) = bspent.runtime.wire.dispatch_mutation_on_opened_transport(
+                                    move ticket,
+                                    move transport,
+                                    req_head.view_of(),
+                                    req_body.view_of(),
+                                )
+                                OutboundCompletion.MutationDispatched {
+                                    slot,
+                                    gen,
+                                    is_admin,
+                                    send_reply,
+                                    lease: move lease,
+                                    send_cred: move send_cred,
+                                    route,
+                                    work_id,
+                                    work_key,
+                                    attempt_ref,
+                                    revision,
+                                    approval_ref,
+                                    req_seq,
+                                    req_epoch,
+                                    wire_out,
+                                }
+                            }
+                        },
                     }
                 }
             },
             .Lookup { slot, gen, prep } => {
-                let PreparedLookup { attempt_ref, work_id, work_key, lk, req_bytes } = move prep
+                let PreparedLookup { attempt_ref, work_id, work_key, seq, req_epoch, probe_owner, lk, req_bytes, send_cred } = move prep
                 defer req_bytes.zeroize()
                 let wire_out = bspent.runtime.wire.execute_read_exchange(d.wire_target, d.roots, req_bytes.view_of())
-                OutboundCompletion.Lookup { slot, gen, attempt_ref, work_id, work_key, lk, wire_out }
+                OutboundCompletion.Lookup { slot, gen, attempt_ref, work_id, work_key, seq, req_epoch, probe_owner, send_cred: move send_cred, lk, wire_out }
             },
             .Resume { slot, gen, prep } => {
                 let wire_opt: Option<bspent.runtime.wire.WireOutcome> = match prep.req_bytes {
@@ -630,7 +702,7 @@ priv fn wake_reactor_waiters_for_key(
     if list.len() == 0 { return }
     let still_waiting: Vec<ReactorWaiter> = []
     for w in move list {
-        match evaluate_settled_waiter_reply(d, w.peer_uid, w.is_admin, w.work_key, w.attempt_ref) {
+        match evaluate_settled_waiter_reply(d, w.peer_uid, w.is_admin, w.work_key, w.attempt_ref, w.replayed, w.approval_ref) {
             .Some(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: w.slot, gen: w.gen, resp }),
             .None => still_waiting.push(move w),
         }
@@ -649,16 +721,87 @@ priv fn drain_all_reactor_waiters_on_shutdown(
     for i in 0..ks.len() {
         if waiters.remove(ks[i]) is .Some(list) {
             for w in move list {
+                let data: str = json_inject_approval_ref(
+                    "{\"work_key\":${bspent.runtime.ipc.json_str(w.work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(w.attempt_ref)},\"disposition\":\"in_flight\",\"replayed\":${w.replayed}}",
+                    w.approval_ref,
+                )
                 let resp = bspent.runtime.ipc.IpcResponse.pending(
                     "in_flight",
                     1,
                     "Daemon is shutting down while work is in flight; run inspect with the same work_key after restart.",
-                    .Some("{\"work_key\":${bspent.runtime.ipc.json_str(w.work_key)},\"attempt_ref\":${bspent.runtime.ipc.json_str(w.attempt_ref)}}"),
+                    .Some(data),
                 )
                 push_reactor_event(reactor_rx, waker, .Reply { slot: w.slot, gen: w.gen, resp })
             }
         }
     }
+}
+
+priv fn cancel_continuation_slot_gen(
+    d: TargetDaemon,
+    mut conts: Vec<Option<PendingContinuation>>,
+    slot: u64,
+    gen: u32,
+) {
+    for i in 0u64..conts.len() {
+        let hit: bool = match conts[i] {
+            .Some(pc) => pc.orig_req.slot == slot && pc.orig_req.gen == gen,
+            .None => false,
+        }
+        if hit {
+            if std.mem.replace<Option<PendingContinuation>>(mut conts[i], .None) is .Some(dropped) {
+                release_continuation_ticket(d, dropped.cont_ticket)
+            }
+            return
+        }
+    }
+}
+
+priv fn take_continuation_slot_gen(
+    mut conts: Vec<Option<PendingContinuation>>,
+    slot: u64,
+    gen: u32,
+) -> Option<PendingContinuation> {
+    for i in 0u64..conts.len() {
+        let hit: bool = match conts[i] {
+            .Some(pc) => pc.orig_req.slot == slot && pc.orig_req.gen == gen,
+            .None => false,
+        }
+        if hit {
+            return std.mem.replace<Option<PendingContinuation>>(mut conts[i], .None)
+        }
+    }
+    .None
+}
+
+priv fn compact_continuations(mut conts: Vec<Option<PendingContinuation>>) {
+    if conts.len() < 16u64 { return }
+    let kept: Vec<Option<PendingContinuation>> = []
+    for i in 0u64..conts.len() {
+        if std.mem.replace<Option<PendingContinuation>>(mut conts[i], .None) is .Some(pc) {
+            kept.push(.Some(move pc))
+        }
+    }
+    conts = kept
+}
+
+priv fn drain_continuations_on_shutdown(
+    d: TargetDaemon,
+    mut conts: Vec<Option<PendingContinuation>>,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) {
+    for i in 0u64..conts.len() {
+        if std.mem.replace<Option<PendingContinuation>>(mut conts[i], .None) is .Some(pc) {
+            release_continuation_ticket(d, pc.cont_ticket)
+            push_reactor_event(reactor_rx, waker, .Reply {
+                slot: pc.orig_req.slot,
+                gen: pc.orig_req.gen,
+                resp: bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None),
+            })
+        }
+    }
+    conts.clear()
 }
 
 priv const IDLE_MAINTENANCE_INTERVAL_MS: u64 = 60_000u64
@@ -667,6 +810,7 @@ priv struct OwnerRuntime {
     pub waiters: std.SecureMap<str, Vec<ReactorWaiter>>,
     pub pending_admin: AuthFifo,
     pub pending_agent: AuthFifo,
+    pub continuations: Vec<Option<PendingContinuation>>,
     pub total_in_flight: u64,
     pub agent_in_flight: u64,
     pub shutting_down: bool,
@@ -715,6 +859,16 @@ priv fn send_outbound_job(
     }
 }
 
+priv fn remaining_wait_deadline_ns(start_mono_ms: u64, wait_secs: u64, now_ns: u64) -> u64 {
+    let now_ms: u64 = now_ns / 1_000_000u64
+    let end_ms: u64 = start_mono_ms + wait_secs * 1_000u64
+    if end_ms <= now_ms {
+        now_ns
+    } else {
+        now_ns + (end_ms - now_ms) * 1_000_000u64
+    }
+}
+
 priv fn arm_or_reply_inflight(
     d: TargetDaemon,
     mut o: OwnerRuntime,
@@ -725,18 +879,41 @@ priv fn arm_or_reply_inflight(
     wk: str,
     attempt_ref: str,
     ws: u64,
+    start_mono_ms: u64,
+    replayed: bool,
+    approval_ref: Option<str>,
     reactor_rx: Shared<Mutex<ReactorInbox>>,
     waker: std.sys.Waker,
 ) needs { std.sys.Clock } {
     if ws == 0u64 {
+        let data: str = json_inject_approval_ref(
+            "{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"disposition\":\"in_flight\",\"replayed\":${replayed}}",
+            approval_ref,
+        )
         let resp = bspent.runtime.ipc.IpcResponse.pending(
             "in_flight",
             1,
             "Work is currently in flight; run inspect or retry with the same work_key.",
-            .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)}}"),
+            .Some(data),
         )
         push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
     } else {
+        let now_ns: u64 = std.sys.Clock.now()
+        let dl_ns: u64 = remaining_wait_deadline_ns(start_mono_ms, ws, now_ns)
+        if dl_ns <= now_ns {
+            let data: str = json_inject_approval_ref(
+                "{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(attempt_ref)},\"disposition\":\"in_flight\",\"replayed\":${replayed}}",
+                approval_ref,
+            )
+            let resp = bspent.runtime.ipc.IpcResponse.pending(
+                "in_flight",
+                1,
+                "Work is currently in flight; run inspect or retry with the same work_key.",
+                .Some(data),
+            )
+            push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
+            return
+        }
         let idx: u64 = o.waiters.ensure_str(wk, [])
         o.waiters.push_at(idx, ReactorWaiter {
             slot,
@@ -745,9 +922,18 @@ priv fn arm_or_reply_inflight(
             is_admin: is_admin || d.peer_is_authorized_admin(peer_uid),
             work_key: wk.clone(),
             attempt_ref: attempt_ref.clone(),
+            replayed,
+            approval_ref: approval_ref.clone(),
         })
-        let dl_ns: u64 = std.sys.Clock.now() + ws * 1_000_000_000u64
-        push_reactor_event(reactor_rx, waker, .ArmWait { slot, gen, work_key: wk.clone(), attempt_ref: attempt_ref.clone(), deadline_ns: dl_ns })
+        push_reactor_event(reactor_rx, waker, .ArmWait {
+            slot,
+            gen,
+            work_key: wk.clone(),
+            attempt_ref: attempt_ref.clone(),
+            replayed,
+            approval_ref: approval_ref.clone(),
+            deadline_ns: dl_ns,
+        })
     }
 }
 
@@ -757,19 +943,92 @@ priv fn queue_admin_or_busy(
     gen: u32,
     peer_uid: u32,
     payload_bytes: u64,
+    start_mono_ms: u64,
     payload: bspent.runtime.ipc.AdminRequest,
     busy_msg: str,
     reactor_rx: Shared<Mutex<ReactorInbox>>,
     waker: std.sys.Waker,
 ) {
     if can_queue_pending(o, true, payload_bytes) {
-        o.pending_admin.push(AuthReq { slot, gen, peer_uid, role: .Admin, payload_bytes, payload: .Admin(payload.clone()) })
+        o.pending_admin.push(AuthReq { slot, gen, peer_uid, role: .Admin, payload_bytes, start_mono_ms, payload: .Admin(payload.clone()) })
     } else {
         push_reactor_event(reactor_rx, waker, .Reply {
             slot,
             gen,
             resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, busy_msg, .None),
         })
+    }
+}
+
+priv fn dispatch_rotation_job(
+    d: TargetDaemon,
+    mut o: OwnerRuntime,
+    move orig_req: AuthReq,
+    is_admin: bool,
+    move rot_prep: PreparedRotation,
+    cont_ticket: Option<u64>,
+    outbound_ch: std.sync.Channel<OutboundJob>,
+    reactor_rx: Shared<Mutex<ReactorInbox>>,
+    waker: std.sys.Waker,
+) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, bspent.runtime.os.PosixHost } {
+    release_continuation_ticket(d, cont_ticket)
+    let rot_lane_ok: bool = if is_admin {
+        o.total_in_flight < OUTBOUND_LANES
+    } else {
+        o.agent_in_flight < AGENT_OUTBOUND_MAX && o.total_in_flight < OUTBOUND_LANES
+    }
+    if rot_lane_ok {
+        let slot_r: u64 = orig_req.slot
+        let gen_r: u32 = orig_req.gen
+        send_outbound_job(
+            d,
+            mut o,
+            slot_r,
+            gen_r,
+            is_admin,
+            OutboundJob.Rotate { orig_req: move orig_req, is_admin, prep: move rot_prep },
+            outbound_ch,
+            reactor_rx,
+            waker,
+            "sender_limit",
+            "Outbound lane unavailable for credential rotation check; retry.",
+        )
+    } else {
+        abort_prepared_rotation(d, move rot_prep)
+        push_reactor_event(reactor_rx, waker, .Reply {
+            slot: orig_req.slot,
+            gen: orig_req.gen,
+            resp: bspent.runtime.ipc.IpcResponse.pending(
+                "sender_limit",
+                1,
+                "Outbound lanes busy while verifying rotated credential; retry.",
+                .None,
+            ),
+        })
+    }
+}
+
+priv fn continuation_params_for_req(d: TargetDaemon, req: AuthReq) -> (bool, u64, Option<str>) {
+    match req.payload {
+        .Agent(.Call { work_key, wait_secs, .. }) => match work_key {
+            .Some(wk) => (false, mutation_continuation_deadline_ms(d, req.start_mono_ms, wait_secs), .Some(wk.clone())),
+            .None => {
+                let lim_ms: u64 = d.config.limits.request_timeout_ms
+                let ipc_ms: u64 = bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS * 1_000u64
+                let budget: u64 = if lim_ms < ipc_ms { lim_ms } else { ipc_ms }
+                (true, req.start_mono_ms + budget, .None)
+            },
+        },
+        .Admin(.Approve { wait_secs, .. }) | .Admin(.ResolveReplace { wait_secs, .. }) => {
+            (false, mutation_continuation_deadline_ms(d, req.start_mono_ms, wait_secs), .None)
+        },
+        .Admin(.ResolveLookup { .. }) => {
+            let lim_ms: u64 = d.config.limits.request_timeout_ms
+            let ipc_ms: u64 = bspent.runtime.ipc.DEFAULT_IPC_TIMEOUT_SECS * 1_000u64
+            let budget: u64 = if lim_ms < ipc_ms { lim_ms } else { ipc_ms }
+            (true, req.start_mono_ms + budget, .None)
+        },
+        _ => (false, req.start_mono_ms, .None),
     }
 }
 
@@ -826,6 +1085,7 @@ priv fn process_owner_req(
     d: TargetDaemon,
     mut o: OwnerRuntime,
     move req: AuthReq,
+    cont_ticket: Option<u64>,
     outbound_ch: std.sync.Channel<OutboundJob>,
     reactor_rx: Shared<Mutex<ReactorInbox>>,
     waker: std.sys.Waker,
@@ -837,6 +1097,7 @@ priv fn process_owner_req(
     bspent.runtime.os.PosixHost,
 } {
     if o.shutting_down {
+        release_continuation_ticket(d, cont_ticket)
         push_reactor_event(reactor_rx, waker, .Reply {
             slot: req.slot,
             gen: req.gen,
@@ -845,66 +1106,38 @@ priv fn process_owner_req(
         return
     }
     o.dirty_since_maint = true
-    // Opt-in runtime `verify_on_change`: verify rotated credential off the Authority Owner thread
-    // via an outbound worker lane before running admission/approve/replace/lookup.
-    let needs_rot_check: bool = match req.payload {
-        .Agent(.Call { .. }) | .Admin(.Approve { .. }) | .Admin(.ResolveReplace { .. }) | .Admin(.ResolveLookup { .. }) => true,
-        _ => false,
-    }
-    if needs_rot_check && (d.config.auth.rotation_mode is .VerifyOnChange) {
-        let is_adm_rot: bool = req.role is .Admin
-        let rot_lane_ok: bool = if is_adm_rot {
-            o.total_in_flight < OUTBOUND_LANES
-        } else {
-            o.agent_in_flight < AGENT_OUTBOUND_MAX && o.total_in_flight < OUTBOUND_LANES
-        }
-        if prepare_pending_rotation_if_needed(d) is .Some(rot_prep) {
-            if rot_lane_ok {
-                let slot_r: u64 = req.slot
-                let gen_r: u32 = req.gen
-                send_outbound_job(
-                    d,
-                    mut o,
-                    slot_r,
-                    gen_r,
-                    is_adm_rot,
-                    OutboundJob.Rotate { orig_req: move req, is_admin: is_adm_rot, prep: move rot_prep },
-                    outbound_ch,
-                    reactor_rx,
-                    waker,
-                    "sender_limit",
-                    "Outbound lane unavailable for credential rotation check; retry.",
-                )
-            } else {
-                wipe_prepared_rotation(move rot_prep)
-                push_reactor_event(reactor_rx, waker, .Reply {
-                    slot: req.slot,
-                    gen: req.gen,
-                    resp: bspent.runtime.ipc.IpcResponse.pending(
-                        "sender_limit",
-                        1,
-                        "Outbound lanes busy while verifying rotated credential; retry.",
-                        .None,
-                    ),
-                })
-            }
-            return
-        }
-    }
+    // Class B parity: rotation verification (`verify_on_change`) is NEVER triggered eagerly before
+    // local classification — only when `prepare_call`, `prepare_approve`, `prepare_resolve_lookup`,
+    // or `prepare_resolve_replace` explicitly returns `.NeedsRotation(rot_prep)`!
     match req.payload {
         .Agent(ag_req) => match ag_req {
-            .Capabilities => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_capabilities() }),
-            .InspectWork { work_key } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Agent) }),
-            .List { route, since_unix, limit, scope } => {
+            .Capabilities => {
+                release_continuation_ticket(d, cont_ticket)
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_capabilities() })
+            },
+            .Withdraw { work_key, approval_ref } => {
+                release_continuation_ticket(d, cont_ticket)
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_withdraw(req.peer_uid, work_key, approval_ref) })
+            },
+            .InspectWork { work_key } => {
+                release_continuation_ticket(d, cont_ticket)
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Agent, .None) })
+            },
+            .List { route, since_unix, limit, cursor, scope } => {
+                release_continuation_ticket(d, cont_ticket)
                 let unresolved: bool = scope is .UnresolvedWorks
-                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_list(req.peer_uid, route, since_unix, limit ?? 50, unresolved, .Agent) })
+                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_list(req.peer_uid, route, since_unix, limit ?? 50, unresolved, .Agent, cursor) })
             },
             .Call { route, work_key, params_json, wait_secs } => {
                 let lane_ok: bool = o.agent_in_flight < AGENT_OUTBOUND_MAX && o.total_in_flight < OUTBOUND_LANES
                 let policy: AdmitLanePolicy = if lane_ok { .AllowAdmit } else { .DeferNew }
-                match prepare_call(d, req.peer_uid, route, work_key, params_json, wait_secs, policy) {
-                    .Immediate(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                match prepare_call(d, req.peer_uid, route, work_key, params_json, wait_secs, policy, cont_ticket) {
+                    .Immediate(resp) => {
+                        release_continuation_ticket(d, cont_ticket)
+                        push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                    },
                     .NeedsOutboundLane => {
+                        release_continuation_ticket(d, cont_ticket)
                         if can_queue_pending(o, false, req.payload_bytes) {
                             o.pending_agent.push(AuthReq {
                                 slot: req.slot,
@@ -912,6 +1145,7 @@ priv fn process_owner_req(
                                 peer_uid: req.peer_uid,
                                 role: .Agent,
                                 payload_bytes: req.payload_bytes,
+                                start_mono_ms: req.start_mono_ms,
                                 payload: .Agent(.Call { route, work_key, params_json, wait_secs }),
                             })
                         } else {
@@ -922,124 +1156,273 @@ priv fn process_owner_req(
                             })
                         }
                     },
-                    .InFlight { work_key: wk, attempt_ref, wait_secs: ws } => arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, false, wk, attempt_ref, ws, reactor_rx, waker),
+                    .NeedsRotation(rot_prep) => {
+                        let orig = AuthReq {
+                            slot: req.slot,
+                            gen: req.gen,
+                            peer_uid: req.peer_uid,
+                            role: .Agent,
+                            payload_bytes: req.payload_bytes,
+                            start_mono_ms: req.start_mono_ms,
+                            payload: .Agent(.Call { route, work_key, params_json, wait_secs }),
+                        }
+                        dispatch_rotation_job(d, mut o, move orig, false, move rot_prep, cont_ticket, outbound_ch, reactor_rx, waker)
+                    },
+                    .InFlight { work_key: wk, attempt_ref, wait_secs: ws } => {
+                        release_continuation_ticket(d, cont_ticket)
+                        arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, false, wk, attempt_ref, ws, req.start_mono_ms, true, .None, reactor_rx, waker)
+                    },
                     .DispatchRead(pr) => send_outbound_job(d, mut o, req.slot, req.gen, false, OutboundJob.Read { slot: req.slot, gen: req.gen, is_admin: false, prep: move pr }, outbound_ch, reactor_rx, waker, "sender_limit", "Outbound lane unavailable; retry."),
                     .DispatchMutation(pm) => {
                         let wk_s: str = pm.work_key.clone()
                         let att_s: str = pm.ad.attempt_ref.clone()
                         let rev_u: u32 = pm.ad.revision
-                        if wait_secs == 0u64 {
+                        let now_ns: u64 = std.sys.Clock.now()
+                        let dl_ns: u64 = remaining_wait_deadline_ns(req.start_mono_ms, wait_secs, now_ns)
+                        if wait_secs == 0u64 || dl_ns <= now_ns {
                             let reply_in_flight = bspent.runtime.ipc.IpcResponse.pending(
                                 "in_flight",
                                 1,
                                 "Mutation admitted; use `bspent inspect` to check settlement.",
-                                .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk_s)},\"attempt_ref\":${bspent.runtime.ipc.json_str(att_s)},\"revision\":${rev_u}}"),
+                                .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk_s)},\"attempt_ref\":${bspent.runtime.ipc.json_str(att_s)},\"revision\":${rev_u},\"disposition\":\"in_flight\",\"replayed\":false}"),
                             )
                             send_async_reply_mutation_job(d, mut o, req.slot, req.gen, false, .None, reply_in_flight, move pm, outbound_ch, reactor_rx, waker)
                         } else {
-                            let dl_ns: u64 = std.sys.Clock.now() + wait_secs * 1_000_000_000u64
-                            push_reactor_event(reactor_rx, waker, .ArmWait { slot: req.slot, gen: req.gen, work_key: wk_s, attempt_ref: att_s, deadline_ns: dl_ns })
+                            push_reactor_event(reactor_rx, waker, .ArmWait { slot: req.slot, gen: req.gen, work_key: wk_s, attempt_ref: att_s, replayed: false, approval_ref: .None, deadline_ns: dl_ns })
                             send_outbound_job(d, mut o, req.slot, req.gen, false, OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: false, send_reply: true, prep: move pm }, outbound_ch, reactor_rx, waker, "shutting_down", "Outbound lane closed before wire send; safe to retry.")
                         }
                     },
                 }
             },
         },
-        .Admin(ad_req) => match ad_req {
-            .Health => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_health() }),
-            .InspectWork { work_key } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Admin) }),
-            .InspectApproval { approval_ref } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_admin_inspect_approval(approval_ref) }),
-            .List { route, since_unix, limit, scope } => {
-                let resp = match scope {
-                    .Works => d.op_list(req.peer_uid, route, since_unix, limit ?? 50, false, .Admin),
-                    .UnresolvedWorks => d.op_list(req.peer_uid, route, since_unix, limit ?? 50, true, .Admin),
-                    .PendingApprovals => d.op_admin_list_pending_approvals(route, since_unix, limit ?? 50),
-                }
-                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
-            },
-            .Approve { approval_ref, confirm } => {
-                if o.total_in_flight >= OUTBOUND_LANES {
-                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .Approve { approval_ref, confirm }, "Admin pending queue full; retry approve.", reactor_rx, waker)
-                } else {
-                    match prepare_approve(d, req.peer_uid, approval_ref, confirm, .AllowAdmit) {
-                        .Immediate(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
-                        .NeedsOutboundLane => queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .Approve { approval_ref, confirm }, "Admin pending queue full; retry approve.", reactor_rx, waker),
-                        .DispatchApproved { reply_in_flight, prep } => send_async_reply_mutation_job(d, mut o, req.slot, req.gen, true, .Some(approval_ref), reply_in_flight, move prep, outbound_ch, reactor_rx, waker),
+        .Admin(ad_req) => {
+            if admin_request_mutates_authority(ad_req)
+                && d.custody.is_isolated_multi_account()
+                && !verify_live_multi_account_custody(d)
+            {
+                release_continuation_ticket(d, cont_ticket)
+                push_reactor_event(reactor_rx, waker, .Reply {
+                    slot: req.slot,
+                    gen: req.gen,
+                    resp: bspent.runtime.ipc.IpcResponse.refused(
+                        "unauthorized",
+                        "authority-changing command rejected: live multi-account VFS custody validation failed",
+                        .None,
+                    ),
+                })
+                return
+            }
+            match ad_req {
+                .Health => {
+                    release_continuation_ticket(d, cont_ticket)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_health() })
+                },
+                .InspectWork { work_key, cursor } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_inspect(req.peer_uid, work_key, .Admin, cursor) })
+                },
+                .InspectApproval { approval_ref } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_admin_inspect_approval(approval_ref) })
+                },
+                .List { route, since_unix, limit, cursor, scope } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    let resp = match scope {
+                        .Works => d.op_list(req.peer_uid, route, since_unix, limit ?? 50, false, .Admin, cursor),
+                        .UnresolvedWorks => d.op_list(req.peer_uid, route, since_unix, limit ?? 50, true, .Admin, cursor),
+                        .PendingApprovals => d.op_admin_list_pending_approvals(req.peer_uid, route, since_unix, limit ?? 50, cursor),
+                        .NeedsAction => d.op_admin_list_needs_action(req.peer_uid, route, since_unix, limit ?? 50, cursor),
                     }
-                }
-            },
-            .Deny { approval_ref, reason } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_deny(req.peer_uid, approval_ref, reason) }),
-            .Pause { reason } => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_pause(reason) }),
-            .ResolveAccepted { attempt_ref, reason, acceptance_id, confirm } => {
-                let (resp, wk_opt) = op_resolve_accepted_with_key(d, req.peer_uid, attempt_ref, reason, acceptance_id, confirm)
-                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
-                if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
-            },
-            .ResolveNotExecuted { attempt_ref, reason, confirm } => {
-                let (resp, wk_opt) = op_resolve_not_executed_with_key(d, req.peer_uid, attempt_ref, reason, confirm)
-                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
-                if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
-            },
-            .Resume => {
-                if o.total_in_flight >= OUTBOUND_LANES {
-                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .Resume, "Admin pending queue full; retry resume.", reactor_rx, waker)
-                } else {
-                    match prepare_resume(d) {
-                        .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
-                        .Ok(pr) => {
-                            if pr.req_bytes is .None {
-                                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: finish_resume(d, move pr, .None) })
-                            } else {
-                                send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Resume { slot: req.slot, gen: req.gen, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down.")
-                            }
-                        },
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                },
+                .Approve { approval_ref, confirm, wait_secs } => {
+                    if o.total_in_flight >= OUTBOUND_LANES {
+                        release_continuation_ticket(d, cont_ticket)
+                        queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, req.start_mono_ms, .Approve { approval_ref, confirm, wait_secs }, "Admin pending queue full; retry approve.", reactor_rx, waker)
+                    } else {
+                        match prepare_approve(d, req.peer_uid, approval_ref, confirm, wait_secs, .AllowAdmit, cont_ticket) {
+                            .Immediate(resp) => {
+                                release_continuation_ticket(d, cont_ticket)
+                                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                            },
+                            .NeedsOutboundLane => {
+                                release_continuation_ticket(d, cont_ticket)
+                                queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, req.start_mono_ms, .Approve { approval_ref, confirm, wait_secs }, "Admin pending queue full; retry approve.", reactor_rx, waker)
+                            },
+                            .NeedsRotation(rot_prep) => {
+                                let orig = AuthReq {
+                                    slot: req.slot,
+                                    gen: req.gen,
+                                    peer_uid: req.peer_uid,
+                                    role: .Admin,
+                                    payload_bytes: req.payload_bytes,
+                                    start_mono_ms: req.start_mono_ms,
+                                    payload: .Admin(.Approve { approval_ref, confirm, wait_secs }),
+                                }
+                                dispatch_rotation_job(d, mut o, move orig, true, move rot_prep, cont_ticket, outbound_ch, reactor_rx, waker)
+                            },
+                            .DispatchApproved { reply_in_flight, wait_secs: ws, prep } => {
+                                let now_ns: u64 = std.sys.Clock.now()
+                                let dl_ns: u64 = remaining_wait_deadline_ns(req.start_mono_ms, ws, now_ns)
+                                if ws == 0u64 || dl_ns <= now_ns {
+                                    send_async_reply_mutation_job(d, mut o, req.slot, req.gen, true, .Some(approval_ref), reply_in_flight, move prep, outbound_ch, reactor_rx, waker)
+                                } else {
+                                    let wk_s: str = prep.work_key.clone()
+                                    let att_s: str = prep.ad.attempt_ref.clone()
+                                    push_reactor_event(reactor_rx, waker, .ArmWait {
+                                        slot: req.slot,
+                                        gen: req.gen,
+                                        work_key: wk_s,
+                                        attempt_ref: att_s,
+                                        replayed: false,
+                                        approval_ref: .Some(approval_ref.clone()),
+                                        deadline_ns: dl_ns,
+                                    })
+                                    send_outbound_job(
+                                        d,
+                                        mut o,
+                                        req.slot,
+                                        req.gen,
+                                        true,
+                                        OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: true, send_reply: true, prep: move prep },
+                                        outbound_ch,
+                                        reactor_rx,
+                                        waker,
+                                        "aborted_local",
+                                        "Outbound lane closed before wire send after approval consumption; inspect work.",
+                                    )
+                                }
+                            },
+                        }
                     }
-                }
-            },
-            .ResolveLookup { attempt_ref } => {
-                if o.total_in_flight >= OUTBOUND_LANES {
-                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .ResolveLookup { attempt_ref }, "Admin pending queue full; retry lookup.", reactor_rx, waker)
-                } else {
-                    match prepare_resolve_lookup(d, attempt_ref) {
-                        .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
-                        .Ok(pl) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Lookup { slot: req.slot, gen: req.gen, prep: move pl }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                },
+                .Deny { approval_ref, reason } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_deny(req.peer_uid, approval_ref, reason) })
+                },
+                .Pause { reason } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: d.op_pause(reason) })
+                },
+                .ResolveExecuted { attempt_ref, reason, execution_id, confirm } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    let (resp, wk_opt) = op_resolve_executed_with_key(d, req.peer_uid, attempt_ref, reason, execution_id, confirm)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                    if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
+                },
+                .ResolveNotExecuted { attempt_ref, reason, close, confirm } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    let (resp, wk_opt) = op_resolve_not_executed_with_key(d, req.peer_uid, attempt_ref, reason, close, confirm)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                    if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
+                },
+                .ResolveClose { attempt_ref, reason, confirm } => {
+                    release_continuation_ticket(d, cont_ticket)
+                    let (resp, wk_opt) = op_resolve_close_with_key(d, req.peer_uid, attempt_ref, reason, confirm)
+                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                    if wk_opt is .Some(wk) { wake_reactor_waiters_for_key(d, mut o.waiters, wk, reactor_rx, waker) }
+                },
+                .Resume => {
+                    release_continuation_ticket(d, cont_ticket)
+                    if o.total_in_flight >= OUTBOUND_LANES {
+                        queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, req.start_mono_ms, .Resume, "Admin pending queue full; retry resume.", reactor_rx, waker)
+                    } else {
+                        match prepare_resume(d) {
+                            .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
+                            .Ok(pr) => {
+                                if pr.req_bytes is .None {
+                                    push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp: finish_resume(d, move pr, .None) })
+                                } else {
+                                    send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Resume { slot: req.slot, gen: req.gen, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down.")
+                                }
+                            },
+                        }
                     }
-                }
-            },
-            .ResolveReplace { attempt_ref, params_json, confirm, wait_secs } => {
-                if o.total_in_flight >= OUTBOUND_LANES {
-                    queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, .ResolveReplace { attempt_ref, params_json, confirm, wait_secs }, "Admin pending queue full; retry replace.", reactor_rx, waker)
-                } else {
-                    match prepare_resolve_replace(d, req.peer_uid, attempt_ref, params_json, confirm, wait_secs) {
-                        .Immediate(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp }),
-                        .NeedsOutboundLane => push_reactor_event(reactor_rx, waker, .Reply {
-                            slot: req.slot,
-                            gen: req.gen,
-                            resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, "Outbound lane busy; retry replace.", .None),
-                        }),
-                        .InFlight { work_key: iwk, attempt_ref: iaref, wait_secs: ws } => arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, true, iwk, iaref, ws, reactor_rx, waker),
-                        .DispatchRead(pr) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Read { slot: req.slot, gen: req.gen, is_admin: true, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
-                        .DispatchMutation(pm) => {
-                            let att_ref_s: str = pm.ad.attempt_ref.clone()
-                            let rev_u: u32 = pm.ad.revision
-                            let wk_s: str = pm.work_key.clone()
-                            if wait_secs == 0u64 {
-                                let reply_in_flight = bspent.runtime.ipc.IpcResponse.pending(
-                                    "in_flight",
-                                    1,
-                                    "Replacement admitted; use `bspent inspect` to check settlement.",
-                                    .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk_s)},\"attempt_ref\":${bspent.runtime.ipc.json_str(att_ref_s)},\"revision\":${rev_u}}"),
-                                )
-                                send_async_reply_mutation_job(d, mut o, req.slot, req.gen, true, .None, reply_in_flight, move pm, outbound_ch, reactor_rx, waker)
-                            } else {
-                                let dl_ns: u64 = std.sys.Clock.now() + wait_secs * 1_000_000_000u64
-                                push_reactor_event(reactor_rx, waker, .ArmWait { slot: req.slot, gen: req.gen, work_key: wk_s, attempt_ref: att_ref_s, deadline_ns: dl_ns })
-                                send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: true, send_reply: true, prep: move pm }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down.")
-                            }
-                        },
+                },
+                .ResolveLookup { attempt_ref } => {
+                    if o.total_in_flight >= OUTBOUND_LANES {
+                        release_continuation_ticket(d, cont_ticket)
+                        queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, req.start_mono_ms, .ResolveLookup { attempt_ref }, "Admin pending queue full; retry lookup.", reactor_rx, waker)
+                    } else {
+                        match prepare_resolve_lookup(d, attempt_ref, cont_ticket) {
+                            .Immediate(resp) => {
+                                release_continuation_ticket(d, cont_ticket)
+                                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                            },
+                            .NeedsRotation(rot_prep) => {
+                                let orig = AuthReq {
+                                    slot: req.slot,
+                                    gen: req.gen,
+                                    peer_uid: req.peer_uid,
+                                    role: .Admin,
+                                    payload_bytes: req.payload_bytes,
+                                    start_mono_ms: req.start_mono_ms,
+                                    payload: .Admin(.ResolveLookup { attempt_ref }),
+                                }
+                                dispatch_rotation_job(d, mut o, move orig, true, move rot_prep, cont_ticket, outbound_ch, reactor_rx, waker)
+                            },
+                            .DispatchLookup(pl) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Lookup { slot: req.slot, gen: req.gen, prep: move pl }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                        }
                     }
-                }
-            },
+                },
+                .ResolveReplace { attempt_ref, params_json, confirm, wait_secs } => {
+                    if o.total_in_flight >= OUTBOUND_LANES {
+                        release_continuation_ticket(d, cont_ticket)
+                        queue_admin_or_busy(mut o, req.slot, req.gen, req.peer_uid, req.payload_bytes, req.start_mono_ms, .ResolveReplace { attempt_ref, params_json, confirm, wait_secs }, "Admin pending queue full; retry replace.", reactor_rx, waker)
+                    } else {
+                        match prepare_resolve_replace(d, req.peer_uid, attempt_ref, params_json, confirm, wait_secs, cont_ticket) {
+                            .Immediate(resp) => {
+                                release_continuation_ticket(d, cont_ticket)
+                                push_reactor_event(reactor_rx, waker, .Reply { slot: req.slot, gen: req.gen, resp })
+                            },
+                            .NeedsOutboundLane => {
+                                release_continuation_ticket(d, cont_ticket)
+                                push_reactor_event(reactor_rx, waker, .Reply {
+                                    slot: req.slot,
+                                    gen: req.gen,
+                                    resp: bspent.runtime.ipc.IpcResponse.pending("sender_limit", 1, "Outbound lane busy; retry replace.", .None),
+                                })
+                            },
+                            .NeedsRotation(rot_prep) => {
+                                let orig = AuthReq {
+                                    slot: req.slot,
+                                    gen: req.gen,
+                                    peer_uid: req.peer_uid,
+                                    role: .Admin,
+                                    payload_bytes: req.payload_bytes,
+                                    start_mono_ms: req.start_mono_ms,
+                                    payload: .Admin(.ResolveReplace { attempt_ref, params_json, confirm, wait_secs }),
+                                }
+                                dispatch_rotation_job(d, mut o, move orig, true, move rot_prep, cont_ticket, outbound_ch, reactor_rx, waker)
+                            },
+                            .InFlight { work_key: iwk, attempt_ref: iaref, wait_secs: ws } => {
+                                release_continuation_ticket(d, cont_ticket)
+                                arm_or_reply_inflight(d, mut o, req.slot, req.gen, req.peer_uid, true, iwk, iaref, ws, req.start_mono_ms, true, .None, reactor_rx, waker)
+                            },
+                            .DispatchRead(pr) => send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Read { slot: req.slot, gen: req.gen, is_admin: true, prep: move pr }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down."),
+                            .DispatchMutation(pm) => {
+                                let att_ref_s: str = pm.ad.attempt_ref.clone()
+                                let rev_u: u32 = pm.ad.revision
+                                let wk_s: str = pm.work_key.clone()
+                                let now_ns: u64 = std.sys.Clock.now()
+                                let dl_ns: u64 = remaining_wait_deadline_ns(req.start_mono_ms, wait_secs, now_ns)
+                                if wait_secs == 0u64 || dl_ns <= now_ns {
+                                    let reply_in_flight = bspent.runtime.ipc.IpcResponse.pending(
+                                        "in_flight",
+                                        1,
+                                        "Replacement admitted; use `bspent inspect` to check settlement.",
+                                        .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk_s)},\"attempt_ref\":${bspent.runtime.ipc.json_str(att_ref_s)},\"revision\":${rev_u},\"disposition\":\"in_flight\",\"replayed\":false}"),
+                                    )
+                                    send_async_reply_mutation_job(d, mut o, req.slot, req.gen, true, .None, reply_in_flight, move pm, outbound_ch, reactor_rx, waker)
+                                } else {
+                                    push_reactor_event(reactor_rx, waker, .ArmWait { slot: req.slot, gen: req.gen, work_key: wk_s, attempt_ref: att_ref_s, replayed: false, approval_ref: .None, deadline_ns: dl_ns })
+                                    send_outbound_job(d, mut o, req.slot, req.gen, true, OutboundJob.Mutation { slot: req.slot, gen: req.gen, is_admin: true, send_reply: true, prep: move pm }, outbound_ch, reactor_rx, waker, "shutting_down", "Daemon shutting down.")
+                                }
+                            },
+                        }
+                    }
+                },
+            }
         },
     }
 }
@@ -1071,6 +1454,7 @@ priv fn run_authority_owner(
         waiters: std.SecureMap.with_key_and_capacity(sip_key, 32),
         pending_admin: AuthFifo { items: [], head: 0u64, count: 0u64, bytes: 0u64 },
         pending_agent: AuthFifo { items: [], head: 0u64, count: 0u64, bytes: 0u64 },
+        continuations: [],
         total_in_flight: 0u64,
         agent_in_flight: 0u64,
         shutting_down: false,
@@ -1082,7 +1466,7 @@ priv fn run_authority_owner(
         let did_work: bool = false
 
         // Consume already-queued cancellations BEFORE draining completions so expired or
-        // disconnected waiters are evicted BEFORE settlement-driven waiter reevaluation runs!
+        // disconnected waiters and continuations are evicted BEFORE settlement runs!
         let all_cancels: Vec<CancelEvent> = Shared.with_mutex(auth_inbox) { mut box =>
             std.mem.replace(mut box.cancels, [])
         }
@@ -1092,6 +1476,7 @@ priv fn run_authority_owner(
                 let c = all_cancels[i]
                 let _ = o.pending_admin.cancel_slot_gen(c.slot, c.gen)
                 let _ = o.pending_agent.cancel_slot_gen(c.slot, c.gen)
+                cancel_continuation_slot_gen(d, mut o.continuations, c.slot, c.gen)
                 cancel_waiter_slot_gen(mut o.waiters, c)
             }
         }
@@ -1104,33 +1489,33 @@ priv fn run_authority_owner(
             }
             did_work = true
             match move comp {
-                .Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, wire_out } => {
+                .Read { slot, gen, is_admin, route, seq, req_epoch, probe_owner, send_cred, wire_out } => {
                     if o.total_in_flight > 0 { o.total_in_flight -= 1 }
                     if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
-                    let resp = finish_read_call(d, route, seq, req_epoch, probe_owner, wire_out)
+                    let resp = finish_read_call(d, route, seq, req_epoch, probe_owner, move send_cred, wire_out)
                     push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
                 },
-                .MutationDispatched { slot, gen, is_admin, send_reply, lease, route, work_key, attempt_ref, revision, req_seq, req_epoch, wire_out } => {
+                .MutationDispatched { slot, gen, is_admin, send_reply, lease, send_cred, route, work_id, work_key, attempt_ref, revision, approval_ref, req_seq, req_epoch, wire_out } => {
                     if o.total_in_flight > 0 { o.total_in_flight -= 1 }
                     if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
-                    let resp = finish_mutation_call(d, move lease, route, work_key.clone(), attempt_ref, revision, req_seq, req_epoch, wire_out)
+                    let resp = finish_mutation_call(d, move lease, move send_cred, route, work_id, work_key.clone(), attempt_ref, revision, approval_ref, req_seq, req_epoch, wire_out)
                     if send_reply {
                         push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
                     }
                     wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
                 },
-                .MutationAbortedBeforeWire { slot, gen, is_admin, send_reply, ad, work_key, abort_reason } => {
+                .MutationAbortedBeforeWire { slot, gen, is_admin, send_reply, ad, send_cred, work_key, approval_ref, abort_reason } => {
                     if o.total_in_flight > 0 { o.total_in_flight -= 1 }
                     if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
-                    let resp = abort_mutation_for_pre_wire_reason(d, move ad, work_key.clone(), abort_reason)
+                    let resp = abort_mutation_for_pre_wire_reason(d, move ad, move send_cred, work_key.clone(), approval_ref, abort_reason)
                     if send_reply {
                         push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
                     }
                     wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
                 },
-                .Lookup { slot, gen, attempt_ref, work_id, work_key, lk, wire_out } => {
+                .Lookup { slot, gen, attempt_ref, work_id, work_key, seq, req_epoch, probe_owner, send_cred, lk, wire_out } => {
                     if o.total_in_flight > 0 { o.total_in_flight -= 1 }
-                    let resp = finish_resolve_lookup(d, attempt_ref, work_id, lk, wire_out)
+                    let resp = finish_resolve_lookup(d, attempt_ref, work_id, seq, req_epoch, probe_owner, move send_cred, lk, wire_out)
                     push_reactor_event(reactor_rx, waker, .Reply { slot, gen, resp })
                     // Positive lookup can transition disposition (e.g. Disputed); wake waiters!
                     wake_reactor_waiters_for_key(d, mut o.waiters, work_key, reactor_rx, waker)
@@ -1144,20 +1529,69 @@ priv fn run_authority_owner(
                     if o.total_in_flight > 0 { o.total_in_flight -= 1 }
                     if !is_admin && o.agent_in_flight > 0 { o.agent_in_flight -= 1 }
                     match finish_runtime_rotation(d, move prep, wire_out) {
-                        .Ok(()) => process_owner_req(d, mut o, move orig_req, outbound_ch, reactor_rx, waker),
+                        .Ok(()) => {
+                            if o.shutting_down {
+                                push_reactor_event(reactor_rx, waker, .Reply {
+                                    slot: orig_req.slot,
+                                    gen: orig_req.gen,
+                                    resp: bspent.runtime.ipc.IpcResponse.pending(
+                                        "shutting_down",
+                                        1u64,
+                                        "Daemon is shutting down; retry after restart.",
+                                        .None,
+                                    ),
+                                })
+                            } else if d.config.limits.min_spacing_ms > 0u64 {
+                                let (is_safe, dl_ms, wk_opt) = continuation_params_for_req(d, orig_req)
+                                match plan_continuation_slot(d, is_safe, dl_ms) {
+                                    .ReadyNow(tk) => process_owner_req(d, mut o, move orig_req, tk, outbound_ch, reactor_rx, waker),
+                                    .WaitUntil { ticket, target_slot_ms } => {
+                                        let now_m: u64 = bspent.runtime.os.now_mono_ms()
+                                        if target_slot_ms <= now_m {
+                                            process_owner_req(d, mut o, move orig_req, ticket, outbound_ch, reactor_rx, waker)
+                                        } else {
+                                            let slot_c: u64 = orig_req.slot
+                                            let gen_c: u32 = orig_req.gen
+                                            let dl_ns: u64 = std.sys.Clock.now() + (target_slot_ms - now_m) * 1_000_000u64
+                                            o.continuations.push(.Some(PendingContinuation {
+                                                orig_req: move orig_req,
+                                                cont_ticket: ticket,
+                                            }))
+                                            push_reactor_event(reactor_rx, waker, .ArmContinuation {
+                                                slot: slot_c,
+                                                gen: gen_c,
+                                                deadline_ns: dl_ns,
+                                            })
+                                        }
+                                    },
+                                    .Deferred { secs, reason } => {
+                                        push_reactor_event(reactor_rx, waker, .Reply {
+                                            slot: orig_req.slot,
+                                            gen: orig_req.gen,
+                                            resp: response_for_continuation_err(secs, reason, wk_opt),
+                                        })
+                                    },
+                                }
+                            } else {
+                                process_owner_req(d, mut o, move orig_req, .None, outbound_ch, reactor_rx, waker)
+                            }
+                        },
                         .Err(resp) => push_reactor_event(reactor_rx, waker, .Reply { slot: orig_req.slot, gen: orig_req.gen, resp }),
                     }
                 },
             }
         }
 
-        // Pull incoming admin/agent batches & any newly arrived cancel events atomically
-        let (raw_admin, raw_agent, more_cancels, in_shut): (Vec<AuthReq>, Vec<AuthReq>, Vec<CancelEvent>, bool) = Shared.with_mutex(auth_inbox) { mut box =>
+        // Pull incoming admin/agent batches, ready continuations & any newly arrived cancel events atomically
+        let (raw_admin, raw_agent, more_cancels, ready_conts, in_shut): (Vec<AuthReq>, Vec<AuthReq>, Vec<CancelEvent>, Vec<(u64, u32)>, bool) = Shared.with_mutex(auth_inbox) { mut box =>
             let a = std.mem.replace(mut box.admin_cmds, [])
             let g = std.mem.replace(mut box.agent_cmds, [])
+            box.admin_bytes = 0u64
+            box.agent_bytes = 0u64
             let cc = std.mem.replace(mut box.cancels, [])
+            let rc = std.mem.replace(mut box.cont_ready, [])
             let sh = box.shutdown
-            (a, g, cc, sh)
+            (a, g, cc, rc, sh)
         }
 
         if more_cancels.len() > 0 {
@@ -1165,6 +1599,7 @@ priv fn run_authority_owner(
             for c in move more_cancels {
                 let _ = o.pending_admin.cancel_slot_gen(c.slot, c.gen)
                 let _ = o.pending_agent.cancel_slot_gen(c.slot, c.gen)
+                cancel_continuation_slot_gen(d, mut o.continuations, c.slot, c.gen)
                 cancel_waiter_slot_gen(mut o.waiters, c.clone())
                 all_cancels.push(move c)
             }
@@ -1192,13 +1627,37 @@ priv fn run_authority_owner(
                 })
             }
             o.pending_agent.clear()
+            drain_continuations_on_shutdown(d, mut o.continuations, reactor_rx, waker)
             drain_all_reactor_waiters_on_shutdown(mut o.waiters, reactor_rx, waker)
+        }
+
+        // Priority 1b: Ready post-rotation spacing continuations (already paid rotation cost!)
+        if !o.shutting_down && ready_conts.len() > 0 {
+            did_work = true
+            for i in 0u64..ready_conts.len() {
+                let (c_slot, c_gen) = ready_conts[i]
+                if take_continuation_slot_gen(mut o.continuations, c_slot, c_gen) is .Some(pc) {
+                    let now_m: u64 = bspent.runtime.os.now_mono_ms()
+                    let (_, dl_ms, wk_opt) = continuation_params_for_req(d, pc.orig_req)
+                    if now_m > dl_ms {
+                        release_continuation_ticket(d, pc.cont_ticket)
+                        push_reactor_event(reactor_rx, waker, .Reply {
+                            slot: pc.orig_req.slot,
+                            gen: pc.orig_req.gen,
+                            resp: response_for_continuation_err(1u64, "min_spacing", wk_opt),
+                        })
+                    } else {
+                        process_owner_req(d, mut o, move pc.orig_req, pc.cont_ticket, outbound_ch, reactor_rx, waker)
+                    }
+                }
+            }
+            compact_continuations(mut o.continuations)
         }
 
         // Priority 2: Fresh Admin commands
         for req in move in_admin {
             did_work = true
-            process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+            process_owner_req(d, mut o, move req, .None, outbound_ch, reactor_rx, waker)
         }
 
         // Priority 3: Pending Admin commands (one-by-one while an outbound lane is open, bounded per tick)
@@ -1209,7 +1668,7 @@ priv fn run_authority_owner(
                     .Some(req) => {
                         did_work = true
                         popped_ad += 1
-                        process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+                        process_owner_req(d, mut o, move req, .None, outbound_ch, reactor_rx, waker)
                     },
                     .None => break,
                 }
@@ -1221,7 +1680,7 @@ priv fn run_authority_owner(
                     .Some(req) => {
                         did_work = true
                         popped_ag += 1
-                        process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+                        process_owner_req(d, mut o, move req, .None, outbound_ch, reactor_rx, waker)
                     },
                     .None => break,
                 }
@@ -1231,12 +1690,17 @@ priv fn run_authority_owner(
         // Priority 5: Fresh Agent commands
         for req in move in_agent {
             did_work = true
-            process_owner_req(d, mut o, move req, outbound_ch, reactor_rx, waker)
+            process_owner_req(d, mut o, move req, .None, outbound_ch, reactor_rx, waker)
         }
 
-        if o.shutting_down && o.total_in_flight == 0u64 && o.pending_admin.len() == 0 && o.pending_agent.len() == 0 {
-            push_reactor_event(reactor_rx, waker, .AuthorityDrained)
-            break
+        if o.shutting_down {
+            if o.continuations.len() > 0u64 {
+                drain_continuations_on_shutdown(d, mut o.continuations, reactor_rx, waker)
+            }
+            if o.total_in_flight == 0u64 && o.pending_admin.len() == 0 && o.pending_agent.len() == 0 && o.continuations.len() == 0u64 {
+                push_reactor_event(reactor_rx, waker, .AuthorityDrained)
+                break
+            }
         }
 
         if !did_work {
@@ -1456,13 +1920,16 @@ priv fn close_preadmission_slots_on_shutdown(
                 dec_role_conns(d, role)
                 recycle_slot_index(mut r, slot)
             },
-            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, wait_replayed, wait_approval_ref, wait_is_continuation, read_closed } => {
                 let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
                     fd: move fd,
                     role,
                     peer_uid,
                     wait_work_key,
                     wait_attempt_ref,
+                    wait_replayed,
+                    wait_approval_ref,
+                    wait_is_continuation,
                     read_closed,
                 })
                 discard_replaced_phase(move old)
@@ -1708,20 +2175,45 @@ priv fn submit_decoded_request(
         },
     }
     let gen: u32 = r.gens[slot]
-    let areq = AuthReq { slot, gen, peer_uid, role, payload_bytes: raw.len(), payload }
-    let accepted: bool = Shared.with_mutex(auth_inbox) { mut box =>
+    let pbytes: u64 = raw.len()
+    let areq = AuthReq { slot, gen, peer_uid, role, payload_bytes: pbytes, start_mono_ms: now_ns / 1_000_000u64, payload }
+    let enqueue_rc: u8 = Shared.with_mutex(auth_inbox) { mut box =>
         if box.shutdown {
-            false
+            1u8
         } else {
+            let total_after: u64 = box.admin_bytes + box.agent_bytes + pbytes
             match role {
-                .Admin => box.admin_cmds.push(areq),
-                .Agent => box.agent_cmds.push(areq),
+                .Admin => {
+                    if box.admin_cmds.len() >= MAX_PENDING_ADMIN_REQS || total_after > MAX_PENDING_TOTAL_BYTES {
+                        2u8
+                    } else {
+                        box.admin_bytes += pbytes
+                        box.admin_cmds.push(areq)
+                        0u8
+                    }
+                },
+                .Agent => {
+                    if box.agent_cmds.len() >= MAX_PENDING_AGENT_REQS
+                        || box.agent_bytes + pbytes > MAX_PENDING_AGENT_BYTES
+                        || total_after > MAX_PENDING_TOTAL_BYTES
+                    {
+                        2u8
+                    } else {
+                        box.agent_bytes += pbytes
+                        box.agent_cmds.push(areq)
+                        0u8
+                    }
+                },
             }
-            true
         }
     }
-    if !accepted {
+    if enqueue_rc == 1u8 {
         let resp = bspent.runtime.ipc.IpcResponse.pending("shutting_down", 2, "Daemon is draining; reuse the same work_key after restart.", .None)
+        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+        return
+    }
+    if enqueue_rc == 2u8 {
+        let resp = bspent.runtime.ipc.IpcResponse.pending("connection_limit", 1, "Authority inbox saturated; retry with the same work_key.", .None)
         transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
         return
     }
@@ -1735,6 +2227,9 @@ priv fn submit_decoded_request(
         peer_uid,
         wait_work_key: .None,
         wait_attempt_ref: .None,
+        wait_replayed: false,
+        wait_approval_ref: .None,
+        wait_is_continuation: false,
         read_closed: false,
     })
     discard_replaced_phase(move old)
@@ -1993,7 +2488,7 @@ priv fn step_slot_io(
                 .Err(_) => retire_slot_in_body(d, mut r, mut poller, mut timers, slot, move fd, role, cur_charged, is_large),
             }
         },
-        .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+        .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, wait_replayed, wait_approval_ref, wait_is_continuation, read_closed } => {
             let peer_gone: bool = bspent.runtime.os.peer_reply_channel_closed(fd.borrow(), ev)
             let next_read_closed: bool = read_closed
             if !peer_gone && ev.readable {
@@ -2017,7 +2512,7 @@ priv fn step_slot_io(
                 retire_slot_fd(d, mut r, mut poller, mut timers, slot, move fd, role)
                 push_cancel_event(auth_inbox, auth_wake, slot, disc_gen, wait_work_key)
             } else {
-                set_slot_phase(mut r, slot, .InFlight { fd: move fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed: next_read_closed })
+                set_slot_phase(mut r, slot, .InFlight { fd: move fd, role, peer_uid, wait_work_key, wait_attempt_ref, wait_replayed, wait_approval_ref, wait_is_continuation, read_closed: next_read_closed })
             }
         },
         .WritingReply { fd, role, len_hdr, body, off, charged } => {
@@ -2059,19 +2554,58 @@ priv fn on_slot_timer_fired(
     let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
     match move prev {
         .Free => (),
-        .InFlight { fd, role, wait_work_key: .Some(wk), wait_attempt_ref: .Some(aref), read_closed, .. } => {
-            // Duplicate waiter deadline fired directly in TimerHeap — notify Authority
-            // Owner immediately so the stale waiter is evicted from SecureMap!
-            if read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
-            let wgen: u32 = r.gens[slot]
-            push_cancel_event(auth_inbox, auth_wake, slot, wgen, .Some(wk.clone()))
-            let resp = bspent.runtime.ipc.IpcResponse.pending(
-                "in_flight",
-                1,
-                "Work is still in flight after wait deadline; run inspect with the same work_key.",
-                .Some("{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(aref)}}"),
-            )
-            transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+        .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, wait_replayed, wait_approval_ref, wait_is_continuation, read_closed } => {
+            if wait_is_continuation {
+                let cgen: u32 = r.gens[slot]
+                set_slot_phase(mut r, slot, .InFlight {
+                    fd: move fd,
+                    role,
+                    peer_uid,
+                    wait_work_key: .None,
+                    wait_attempt_ref: .None,
+                    wait_replayed: false,
+                    wait_approval_ref: .None,
+                    wait_is_continuation: false,
+                    read_closed,
+                })
+                push_continuation_ready(auth_inbox, auth_wake, slot, cgen)
+            } else {
+                match (wait_work_key, wait_attempt_ref) {
+                    (.Some(wk), .Some(aref)) => {
+                        // Wait deadline fired directly in TimerHeap — notify Authority
+                        // Owner immediately so any stale waiter is evicted from SecureMap!
+                        if read_closed && r.read_closed_in_flight > 0 { r.read_closed_in_flight -= 1 }
+                        let wgen: u32 = r.gens[slot]
+                        push_cancel_event(auth_inbox, auth_wake, slot, wgen, .Some(wk.clone()))
+                        let data: str = json_inject_approval_ref(
+                            "{\"work_key\":${bspent.runtime.ipc.json_str(wk)},\"attempt_ref\":${bspent.runtime.ipc.json_str(aref)},\"disposition\":\"in_flight\",\"replayed\":${wait_replayed}}",
+                            wait_approval_ref,
+                        )
+                        let resp = bspent.runtime.ipc.IpcResponse.pending(
+                            "in_flight",
+                            1,
+                            "Work is still in flight after wait deadline; run inspect with the same work_key.",
+                            .Some(data),
+                        )
+                        transition_slot_to_writing_reply(d, mut r, mut poller, mut timers, slot, move fd, role, resp, now_ns)
+                    },
+                    (wk_opt, aref_opt) => {
+                        let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+                            fd: move fd,
+                            role,
+                            peer_uid,
+                            wait_work_key: wk_opt,
+                            wait_attempt_ref: aref_opt,
+                            wait_replayed,
+                            wait_approval_ref,
+                            wait_is_continuation,
+                            read_closed,
+                        })
+                        discard_replaced_phase(move old)
+                        close_slot(d, mut r, mut poller, mut timers, slot)
+                    },
+                }
+            }
         },
         other => {
             let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
@@ -2095,7 +2629,7 @@ priv fn probe_read_closed_disconnects(
     for slot in 0..r.slots.len_linear() {
         let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
         match move prev {
-            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, read_closed } => {
+            .InFlight { fd, role, peer_uid, wait_work_key, wait_attempt_ref, wait_replayed, wait_approval_ref, wait_is_continuation, read_closed } => {
                 if read_closed && bspent.runtime.os.probe_reply_channel_closed(fd.borrow()) {
                     let disc_gen: u32 = r.gens[slot]
                     deregister_quiet(mut poller, fd.borrow())
@@ -2112,6 +2646,9 @@ priv fn probe_read_closed_disconnects(
                         peer_uid,
                         wait_work_key,
                         wait_attempt_ref,
+                        wait_replayed,
+                        wait_approval_ref,
+                        wait_is_continuation,
                         read_closed,
                     })
                     discard_replaced_phase(move old)
@@ -2356,17 +2893,38 @@ priv fn serve_with_options(
     try { bspent.runtime.os.harden_process()? } catch {
         e => fail DaemonError { msg: "process hardening failed: ${e.msg}" },
     }
-    let (agent_dir_mode, agent_sock_mode, two_uid_gid): (u32, u32, Option<u32>) = match d.custody {
-        .TwoUid { agent_gid } => (0o750u32, 0o660u32, .Some(agent_gid)),
-        .SingleUid => (0o700u32, 0o600u32, .None),
-    }
     let delegated_op: bool = match d.config.operator_uid {
         .Some(op) => op != d.controller_uid,
         .None => false,
     }
-    let (admin_dir_mode, admin_sock_mode): (u32, u32) = if delegated_op { (0o710u32, 0o660u32) } else { (0o700u32, 0o600u32) }
     let ops_gid: u32 = try { bspent.runtime.os.egid()? } catch {
         e => fail DaemonError { msg: e.msg },
+    }
+    let (agent_dir_mode, agent_sock_mode, agent_gid, admin_dir_mode, admin_sock_mode, admin_gid): (u32, u32, Option<u32>, u32, u32, Option<u32>) = match d.custody {
+        .ThreeAccount { operator_gid, agent_gid: ag } => (
+            0o710u32,
+            0o660u32,
+            .Some(ag),
+            0o710u32,
+            0o660u32,
+            .Some(operator_gid),
+        ),
+        .TwoUid { agent_gid: ag } => (
+            0o750u32,
+            0o660u32,
+            .Some(ag),
+            if delegated_op { 0o710u32 } else { 0o700u32 },
+            if delegated_op { 0o660u32 } else { 0o600u32 },
+            if delegated_op { .Some(ops_gid) } else { .None },
+        ),
+        .SingleUid => (
+            0o700u32,
+            0o600u32,
+            .None,
+            if delegated_op { 0o710u32 } else { 0o700u32 },
+            if delegated_op { 0o660u32 } else { 0o600u32 },
+            if delegated_op { .Some(ops_gid) } else { .None },
+        ),
     }
 
     let root_fd: std.os.DirFd = try { bspent.runtime.os.open_dir_nofollow(d.canonical.path)? } catch {
@@ -2374,9 +2932,9 @@ priv fn serve_with_options(
     }
     defer bspent.runtime.os.close_dir_quiet(move root_fd)
 
-    let agent_dir = ensure_socket_subdir(root_fd, "agent", agent_dir_mode, d.controller_uid, two_uid_gid)?
+    let agent_dir = ensure_socket_subdir(root_fd, "agent", agent_dir_mode, d.controller_uid, agent_gid)?
     defer bspent.runtime.os.close_dir_quiet(move agent_dir)
-    let admin_dir = ensure_socket_subdir(root_fd, "admin", admin_dir_mode, d.controller_uid, if delegated_op { .Some(ops_gid) } else { .None })?
+    let admin_dir = ensure_socket_subdir(root_fd, "admin", admin_dir_mode, d.controller_uid, admin_gid)?
     defer bspent.runtime.os.close_dir_quiet(move admin_dir)
 
     if (try bspent.runtime.os.unlink_in_dir(agent_dir, "agent.sock")) is .Err(_) { () }
@@ -2391,11 +2949,31 @@ priv fn serve_with_options(
     }
     defer std.sys.Net.close_quiet(move admin_listener)
 
-    if two_uid_gid is .Some(gid) {
-        if (try bspent.runtime.os.lchown_gid(d.canonical.agent_socket, gid)) is .Err(_) { () }
+    if agent_gid is .Some(gid) {
+        let sm = try { bspent.runtime.os.lstat_meta(d.canonical.agent_socket)? } catch {
+            e => fail DaemonError { msg: "stat agent.sock: ${e.msg}" },
+        }
+        if sm.gid != gid {
+            try { bspent.runtime.os.lchown_gid(d.canonical.agent_socket, gid)? } catch {
+                e => fail DaemonError { msg: "chgrp agent.sock to gid ${gid}: ${e.msg}" },
+            }
+        }
+        try { bspent.runtime.os.fchmodat_mode(agent_dir, "agent.sock", agent_sock_mode)? } catch {
+            e => fail DaemonError { msg: "chmod agent.sock: ${e.msg}" },
+        }
     }
-    if delegated_op {
-        if (try bspent.runtime.os.lchown_gid(d.canonical.admin_socket, ops_gid)) is .Err(_) { () }
+    if admin_gid is .Some(gid) {
+        let sm = try { bspent.runtime.os.lstat_meta(d.canonical.admin_socket)? } catch {
+            e => fail DaemonError { msg: "stat admin.sock: ${e.msg}" },
+        }
+        if sm.gid != gid {
+            try { bspent.runtime.os.lchown_gid(d.canonical.admin_socket, gid)? } catch {
+                e => fail DaemonError { msg: "chgrp admin.sock to gid ${gid}: ${e.msg}" },
+            }
+        }
+        try { bspent.runtime.os.fchmodat_mode(admin_dir, "admin.sock", admin_sock_mode)? } catch {
+            e => fail DaemonError { msg: "chmod admin.sock: ${e.msg}" },
+        }
     }
     if (try std.sys.Net.set_nonblocking(agent_listener, true)) is .Err(_) { () }
     if (try std.sys.Net.set_nonblocking(admin_listener, true)) is .Err(_) { () }
@@ -2436,10 +3014,12 @@ priv fn serve_with_options(
     try { std.sys.Poll.register_fd(mut poller, admin_listener.borrow(), std.sys.Token { raw: TOKEN_ADMIN_LISTEN }, std.sys.Interest.of(.Readable))? } catch {
         e => fail DaemonError { msg: "poll register admin.sock: ${e}" },
     }
+    let has_signal_fd: bool = false
     if std.sys.Signals.poll_fd(sig_watcher) is .Some(sfd) {
         try { std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOKEN_SIGNALS }, std.sys.Interest.of(.Readable))? } catch {
             e => fail DaemonError { msg: "poll register signals: ${e}" },
         }
+        has_signal_fd = true
     }
 
     let notify_sent: bool = try { notifier.notify_ready()? } catch {
@@ -2477,7 +3057,7 @@ priv fn serve_with_options(
     let waiter_sip_key = try { std.crypto.SipKey.random()? } catch {
         e => fail DaemonError { msg: "waiter SipKey.random failed: errno=${e.code}" },
     }
-    let auth_inbox = Shared.new_mutex(AuthInbox { admin_cmds: [], agent_cmds: [], cancels: [], shutdown: false })
+    let auth_inbox = Shared.new_mutex(AuthInbox { admin_cmds: [], agent_cmds: [], cancels: [], cont_ready: [], shutdown: false })
     defer Shared.release_mutex(move auth_inbox)
     let reactor_rx = Shared.new_mutex(ReactorInbox { events: [], queued_reply_bytes: 0u64 })
     defer Shared.release_mutex(move reactor_rx)
@@ -2578,7 +3158,7 @@ priv fn serve_with_options(
             for item in move incoming {
                 match move item {
                     .AuthorityDrained => auth_drained = true,
-                    .ArmWait { slot, gen, work_key, attempt_ref, deadline_ns } => {
+                    .ArmWait { slot, gen, work_key, attempt_ref, replayed, approval_ref, deadline_ns } => {
                         if slot < r.slots.len_linear() && r.gens[slot] == gen {
                             let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
                             match move prev {
@@ -2589,6 +3169,9 @@ priv fn serve_with_options(
                                         peer_uid,
                                         wait_work_key: .Some(work_key),
                                         wait_attempt_ref: .Some(attempt_ref),
+                                        wait_replayed: replayed,
+                                        wait_approval_ref: approval_ref,
+                                        wait_is_continuation: false,
                                         read_closed,
                                     })
                                     discard_replaced_phase(move old)
@@ -2599,6 +3182,39 @@ priv fn serve_with_options(
                                     discard_replaced_phase(move old)
                                 },
                             }
+                        }
+                    },
+                    .ArmContinuation { slot, gen, deadline_ns } => {
+                        let armed: bool = false
+                        if slot < r.slots.len_linear() && r.gens[slot] == gen {
+                            let prev = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .Free)
+                            match move prev {
+                                .InFlight { fd, role, peer_uid, read_closed, .. } => {
+                                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, .InFlight {
+                                        fd: move fd,
+                                        role,
+                                        peer_uid,
+                                        wait_work_key: .None,
+                                        wait_attempt_ref: .None,
+                                        wait_replayed: false,
+                                        wait_approval_ref: .None,
+                                        wait_is_continuation: true,
+                                        read_closed,
+                                    })
+                                    discard_replaced_phase(move old)
+                                    timers.set(slot_timer_id(slot), .Some(deadline_ns))
+                                    armed = true
+                                },
+                                other => {
+                                    let old = std.mem.replace<ConnSlotPhase>(mut r.slots[slot].phase, move other)
+                                    discard_replaced_phase(move old)
+                                },
+                            }
+                        }
+                        if !armed {
+                            // Negatively acknowledge retired slot/gen so Authority Owner drops
+                            // the orphaned PendingContinuation and releases its spacing ticket!
+                            push_cancel_event(auth_inbox, auth_wake, slot, gen, .None)
                         }
                     },
                     .Reply { slot, gen, resp } => {
@@ -2631,10 +3247,17 @@ priv fn serve_with_options(
                 }
             }
 
-            // 2. Wait on Poll + TimerHeap (short 25ms cap ONLY while a SHUT_WR half-closed client is in-flight)
+            // 2. Wait on Poll + TimerHeap: block with zero idle wakeups when OS signal fd is registered
+            //    (only cap at 25ms while a SHUT_WR half-closed client is in-flight, or 50ms under non-fd test signal layers).
             ready_evs.clear()
-            let poll_cap_ns: u64 = if r.read_closed_in_flight > 0u64 { 25_000_000u64 } else { 500_000_000u64 }
-            if (try std.sys.Poll.wait_timers(mut poller, mut timers, mut ready_evs, .Some(poll_cap_ns))) is .Err(_) { () }
+            let poll_cap: Option<u64> = if r.read_closed_in_flight > 0u64 {
+                .Some(25_000_000u64)
+            } else if !has_signal_fd {
+                .Some(50_000_000u64)
+            } else {
+                .None
+            }
+            if (try std.sys.Poll.wait_timers(mut poller, mut timers, mut ready_evs, poll_cap)) is .Err(_) { () }
             let post_ns: u64 = std.sys.Clock.now()
 
             // 3. Unified shutdown trigger: OS signals OR programmatic `request_shutdown()`!

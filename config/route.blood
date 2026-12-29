@@ -138,10 +138,17 @@ pub struct ValidatedResponse {
 
 @derive(Eq, Show)
 pub struct LookupMatch {
-    pub acceptance_id_raw: str,
-    pub acceptance_id_fp: u64,
+    pub execution_id_raw: str,
+    pub execution_id_fp: u64,
     pub receipt_json: Option<str>,
     pub receipt_fp: Option<u64>,
+}
+
+@derive(Eq, Show)
+pub enum MutationResponseOutcome {
+    Success(ValidatedResponse),
+    Refused,
+    Uncertain(str),
 }
 
 priv fn ascii_lower(s: str) -> str {
@@ -453,7 +460,14 @@ pub fn render_work_key_template_parts(
         match parts[i] {
             .Literal(lit) => out.push_str(lit),
             .Placeholder { name, terminator } => {
-                let .Some(val) = find_template_val(template_values, name) else {
+                let val_opt: Option<str> = match find_template_val(template_values, name) {
+                    .Some(v) => .Some(v),
+                    .None => match try bspent.core.selector.CompiledPointer.compile_request_selector(name) {
+                        .Ok(p) => find_template_val(template_values, p.canonical),
+                        .Err(_) => .None,
+                    },
+                }
+                let .Some(val) = val_opt else {
                     fail RouteError.WorkKeyInvalidValue("missing validated value for work_key_template placeholder '${name}'")
                 }
                 let vb: [u8] = val
@@ -496,36 +510,31 @@ priv fn validate_work_key_against_route(
 priv fn extract_sum_debit_from_body(
     cfg: bspent.config.target.TargetConfig,
     route: bspent.config.target.RouteConfig,
-    body_entries: [(str, std.json.Value)],
-    has_body: bool,
+    body_obj_opt: Option<std.json.Value>,
 ) -> i64 fails { RouteError } {
     if !(route.kind is .Mutation) {
         return 0i64
     }
     let .Some(al) = cfg.allowance else { return 0i64 }
     let .Some(sum) = al.sum else { return 0i64 }
-    if !has_body {
+    let .Some(body_obj) = body_obj_opt else {
         fail RouteError.BodyBoundViolation("missing request body for [allowance.sum] field '${sum.field}'")
     }
-    let unit_ok: bool = for i in 0u64..body_entries.len() {
-        if body_entries[i].0 == sum.unit_field {
-            break match body_entries[i].1 {
-                std.json.Value.Str { value: u } => u == sum.unit_value,
+    match (sum.unit_field_ptr, sum.unit_value) {
+        (.Some(up), .Some(uv)) => {
+            let unit_ok: bool = match up.select_object_only(body_obj) {
+                .Some(std.json.Value.Str { value: u }) => u == uv,
                 _ => false,
             }
-        }
-    } else {
-        false
+            if !unit_ok {
+                let uf_s: str = sum.unit_field ?? ""
+                fail RouteError.BodyBoundViolation("body field '${uf_s}' must equal '${uv}'")
+            }
+        },
+        (.None, .None) => (),
+        _ => fail RouteError.BodyBoundViolation("misconfigured [allowance.sum] unit_field/unit_value pair"),
     }
-    if !unit_ok {
-        fail RouteError.BodyBoundViolation("body field '${sum.unit_field}' must equal '${sum.unit_value}'")
-    }
-    let field_val_opt: Option<std.json.Value> = for i in 0u64..body_entries.len() {
-        if body_entries[i].0 == sum.field { break .Some(body_entries[i].1.clone()) }
-    } else {
-        .None
-    }
-    let .Some(fval) = field_val_opt else {
+    let .Some(fval) = sum.field_ptr.select_object_only(body_obj) else {
         fail RouteError.BodyBoundViolation("missing required [allowance.sum] field '${sum.field}'")
     }
     match bspent.core.json_strict.strict_i64(fval) {
@@ -538,18 +547,18 @@ priv fn extract_sum_debit_from_body(
 
 priv fn evaluate_approval_from_body(
     route: bspent.config.target.RouteConfig,
-    body_entries: [(str, std.json.Value)],
+    body_obj_opt: Option<std.json.Value>,
 ) -> Option<(u64, Option<bspent.config.target.FieldThreshold>)> fails { RouteError } {
     let .Some(app) = route.approval else { return .None }
     let (above_val, field_val): (Option<i64>, Option<i64>) = match app.above {
         .None => (.None, .None),
         .Some(th) => {
-            let fv: Option<i64> = for i in 0u64..body_entries.len() {
-                if body_entries[i].0 == th.field {
-                    break bspent.core.json_strict.strict_i64(body_entries[i].1)
-                }
-            } else {
-                .None
+            let fv: Option<i64> = match body_obj_opt {
+                .Some(bobj) => match th.compiled_ptr.select_object_only(bobj) {
+                    .Some(v) => bspent.core.json_strict.strict_i64(v),
+                    .None => .None,
+                },
+                .None => .None,
             }
             (.Some(th.value), fv)
         },
@@ -570,9 +579,15 @@ priv struct ResolvedInternal {
     pub canonical_body: str,
     pub wire_body_text: Option<str>,
     pub body_bytes: Vec<u8>,
-    pub has_body: bool,
-    pub body_entries: Vec<(str, std.json.Value)>,
+    pub body_obj: Option<std.json.Value>,
     pub template_values: Vec<(str, str)>,
+}
+
+priv fn find_extracted_val(list: [(str, std.json.Value)], canonical_ptr: str) -> Option<std.json.Value> {
+    for i in 0u64..list.len() {
+        if list[i].0 == canonical_ptr { return .Some(list[i].1.clone()) }
+    }
+    .None
 }
 
 priv fn resolve_route_params_internal(
@@ -645,36 +660,58 @@ priv fn resolve_route_params_internal(
     let body_bytes: Vec<u8> = []
     let canonical_body: str = "null"
     let wire_body_text: Option<str> = .None
-    let has_body: bool = false
-    let body_entries: Vec<(str, std.json.Value)> = []
+    let body_obj: Option<std.json.Value> = .None
 
     match entity_plan {
         .NoBody => (),
         .JsonEntity | .FormUrlencodedEntity => {
-            has_body = true
             let bkeys: Vec<str> = []
             let bvals: Vec<std.json.Value> = []
             for i in 0u64..keys.len() {
                 let k: str = keys[i]
                 if route.body_allowed_set.contains(k) {
-                    let v = values[i].clone()
-                    if route.find_body_bound(k) is .Some(bound) {
-                        let rendered: str = validate_body_bound_runtime(bound, k, v)?
-                        template_values.push((k.clone(), rendered))
-                    }
                     bkeys.push(k.clone())
-                    bvals.push(v.clone())
-                    body_entries.push((k.clone(), v))
+                    bvals.push(values[i].clone())
+                }
+            }
+            if route.compiled_object_tree.selectors.len() > 0u64 {
+                let cb_keys: buf<str> = std.buf.new<str>()
+                let cb_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+                for bi_k in 0u64..bkeys.len() {
+                    cb_keys.push(bkeys[bi_k].clone())
+                    cb_vals.push(bvals[bi_k].clone())
+                }
+                let caller_body_obj = std.json.Value.Object { keys: cb_keys, values: cb_vals }
+                let extracted: Vec<(str, std.json.Value)> = try {
+                    route.compiled_object_tree.validate_and_extract(caller_body_obj)?
+                } catch {
+                    e => fail RouteError.BodyBoundViolation("${e}"),
+                }
+                for bi in 0u64..route.body_bounds.len() {
+                    let raw_k: str = route.body_bounds[bi].0
+                    let ptr = route.compiled_body_bound_ptrs[bi]
+                    if find_extracted_val(extracted.view_of(), ptr.canonical) is .Some(v) {
+                        let rendered: str = validate_body_bound_runtime(route.body_bounds[bi].1, raw_k, v)?
+                        template_values.push((raw_k.clone(), rendered.clone()))
+                        if ptr.canonical != raw_k {
+                            template_values.push((ptr.canonical.clone(), rendered))
+                        }
+                    }
                 }
             }
             for i in 0u64..route.static_body_entries.len() {
-                let sk: str = route.static_body_entries[i].0
-                let sv: std.json.Value = route.static_body_entries[i].1.clone()
-                bkeys.push(sk.clone())
-                bvals.push(sv.clone())
-                body_entries.push((sk.clone(), sv))
+                bkeys.push(route.static_body_entries[i].0.clone())
+                bvals.push(route.static_body_entries[i].1.clone())
             }
             canonical_body = bspent.core.json_strict.canonical_json_object(bkeys.view_of(), bvals.view_of())
+            let fb_keys: buf<str> = std.buf.new<str>()
+            let fb_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+            for fi in 0u64..bkeys.len() {
+                fb_keys.push(bkeys[fi].clone())
+                fb_vals.push(bvals[fi].clone())
+            }
+            let full_obj = std.json.Value.Object { keys: fb_keys, values: fb_vals }
+            body_obj = .Some(full_obj)
             match entity_plan {
                 .JsonEntity => {
                     wire_body_text = .Some(canonical_body.clone())
@@ -682,10 +719,10 @@ priv fn resolve_route_params_internal(
                     for i in 0u64..cb.len() { body_bytes.push(cb[i]) }
                 },
                 .FormUrlencodedEntity => {
-                    let f_pairs: Vec<(str, str)> = Vec.with_capacity(body_entries.len())
-                    for i in 0u64..body_entries.len() {
-                        let k: str = body_entries[i].0
-                        let v = body_entries[i].1
+                    let f_pairs: Vec<(str, str)> = Vec.with_capacity(bkeys.len())
+                    for i in 0u64..bkeys.len() {
+                        let k: str = bkeys[i]
+                        let v = bvals[i]
                         if (v is std.json.Value.Null) || v.is_object() || v.is_array() {
                             fail RouteError.NonScalarFormField(k.clone())
                         }
@@ -713,8 +750,7 @@ priv fn resolve_route_params_internal(
         canonical_body,
         wire_body_text,
         body_bytes,
-        has_body,
-        body_entries,
+        body_obj,
         template_values,
     }
 }
@@ -754,8 +790,8 @@ pub fn project_request_for_route(
     } else {
         .NotConfigured
     }
-    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_entries.view_of(), resolved.has_body)?
-    let approval_trigger = evaluate_approval_from_body(route, resolved.body_entries.view_of())?
+    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_obj)?
+    let approval_trigger = evaluate_approval_from_body(route, resolved.body_obj)?
     let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
     let intent_digest: str = compute_intent_digest(IntentDigestInput {
         binding_fp: binding_fp.clone(),
@@ -852,8 +888,8 @@ pub fn project_preview_with_work_key(
     } else {
         .NotConfigured
     }
-    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_entries.view_of(), resolved.has_body)?
-    let approval_trigger = evaluate_approval_from_body(route, resolved.body_entries.view_of())?
+    let sum_debit: i64 = extract_sum_debit_from_body(cfg, route, resolved.body_obj)?
+    let approval_trigger = evaluate_approval_from_body(route, resolved.body_obj)?
     let entity_plan = bspent.core.policy.plan_mutation_entity(route.body_encoding)
 
     let url: str = "${cfg.effective_base_url()}${resolved.path_and_query}"
@@ -987,33 +1023,33 @@ pub fn validate_lookup_response(
         fail ResponseCheckError.AssertionFailed { pointer: lookup.match_attempt_ref_pointer.clone() }
     }
 
-    let acc_opt: Option<std.json.Value> = try {
-        bspent.core.json_strict.pointer_get(doc, lookup.acceptance_id_pointer)?
+    let exec_opt: Option<std.json.Value> = try {
+        bspent.core.json_strict.pointer_get(doc, lookup.execution_id_pointer)?
     } catch {
-        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() },
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() },
     }
-    let .Some(acc_val) = acc_opt else {
-        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    let .Some(exec_val) = exec_opt else {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() }
     }
-    if acc_val is std.json.Value.Null {
-        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    if exec_val is std.json.Value.Null {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() }
     }
-    let acc_raw: str = match acc_val {
+    let exec_raw: str = match exec_val {
         std.json.Value.Str { value: s } => s.trim(),
-        std.json.Value.Number { .. } => bspent.core.json_strict.canonical_json(acc_val),
-        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() },
+        std.json.Value.Number { .. } => bspent.core.json_strict.canonical_json(exec_val),
+        _ => fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() },
     }
-    if acc_raw.len() == 0u64 || acc_raw.len() > 512u64 || acc_raw.starts_with("operator-attestation:") {
-        fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+    if exec_raw.len() == 0u64 || exec_raw.len() > 512u64 || exec_raw.starts_with("operator-attestation:") {
+        fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() }
     }
-    let acc_bytes: [u8] = acc_raw
-    for i in 0u64..acc_bytes.len() {
-        let b: u8 = acc_bytes[i]
+    let exec_bytes: [u8] = exec_raw
+    for i in 0u64..exec_bytes.len() {
+        let b: u8 = exec_bytes[i]
         if b < 0x20u8 || b == 0x7fu8 {
-            fail ResponseCheckError.AssertionFailed { pointer: lookup.acceptance_id_pointer.clone() }
+            fail ResponseCheckError.AssertionFailed { pointer: lookup.execution_id_pointer.clone() }
         }
     }
-    let acc_fp: u64 = bspent.core.redact.canonical_acceptance_id_fp(acc_raw)
+    let exec_fp: u64 = bspent.core.redact.canonical_execution_id_fp(exec_raw)
 
     let (rec_json, rec_fp): (Option<str>, Option<u64>) = match lookup.receipt_pointer {
         .None => (.None, .None),
@@ -1034,10 +1070,24 @@ pub fn validate_lookup_response(
     }
 
     LookupMatch {
-        acceptance_id_raw: acc_raw,
-        acceptance_id_fp: acc_fp,
+        execution_id_raw: exec_raw,
+        execution_id_fp: exec_fp,
         receipt_json: rec_json,
         receipt_fp: rec_fp,
+    }
+}
+
+/// Maps `JsonStrictError` to a fixed static category string containing zero decoded upstream
+/// bytes (prevents JSON-escaped credentials from leaking through parse diagnostics).
+priv fn static_json_error_reason(e: bspent.core.json_strict.JsonStrictError) -> str {
+    match e {
+        .Malformed(_) => "invalid JSON syntax",
+        .DepthExceeded { .. } => "JSON nesting depth exceeded",
+        .DuplicateKey => "duplicate JSON object key",
+        .NotAnObject => "expected JSON object",
+        .InvalidPointer(_) => "invalid JSON pointer",
+        .NonScalarFormField { .. } => "non-scalar JSON field",
+        .IntegerOutOfRange => "JSON integer out of range",
     }
 }
 
@@ -1067,7 +1117,7 @@ pub fn validate_read_response(
                 _ => fail ResponseCheckError.InvalidJson("response body is not valid UTF-8"),
             }
             let doc: std.json.Value = try { bspent.core.json_strict.parse_strict(txt)? } catch {
-                e => fail ResponseCheckError.InvalidJson("${e}"),
+                e => fail ResponseCheckError.InvalidJson(static_json_error_reason(e)),
             }
             for i in 0u64..route.assert_json.len() {
                 let ptr: str = route.assert_json[i].pointer
@@ -1092,6 +1142,9 @@ pub fn validate_read_response(
                         _ => fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() },
                     }
                     let .Some(rv) = r_opt else {
+                        fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() }
+                    }
+                    if rv is std.json.Value.Null {
                         fail ResponseCheckError.MissingReceiptPointer { pointer: rp.clone() }
                     }
                     .Some(rv)
@@ -1119,6 +1172,42 @@ pub fn validate_response(
         },
         .None => ValidatedResponse { status, receipt_json: .None, receipt_fp: .None },
     }
+}
+
+/// Validates a complete mutation response against success criteria or precompiled HTTP 402 refusal.
+pub fn validate_mutation_response(
+    route: bspent.config.target.RouteConfig,
+    status: u16,
+    body: [u8],
+) -> MutationResponseOutcome {
+    let status_is_success: bool = for sc in route.success_statuses {
+        if sc == status { break true }
+    } else {
+        false
+    }
+    if status_is_success {
+        return match try validate_response(route, status, body) {
+            .Ok(v) => .Success(v),
+            .Err(e) => .Uncertain("${e}"),
+        }
+    }
+    if status == 402u16 {
+        if route.compiled_refusal is .Some(contract) {
+            let txt: str = match try std.text.from_utf8_slice(body) {
+                .Ok(s) => s,
+                .Err(_) => return .Uncertain("HTTP 402 response body is not valid UTF-8"),
+            }
+            let doc = match try bspent.core.json_strict.parse_strict(txt) {
+                .Ok(v) => v,
+                .Err(e) => return .Uncertain("HTTP 402 response failed strict JSON validation: ${static_json_error_reason(e)}"),
+            }
+            if contract.matches_response(status, doc) {
+                return .Refused
+            }
+            return .Uncertain("HTTP 402 response did not match route refusal assertions")
+        }
+    }
+    .Uncertain("unexpected HTTP status ${status}")
 }
 
 pub const HISTORICAL_CONTRACT_VERSION: u32 = 1u32
@@ -1162,8 +1251,8 @@ pub fn encode_historical_route_contract_parts(
             push_json_escaped(mut out, lk.correlation_header)
             out.push_str(",\"match_attempt_ref_pointer\":")
             push_json_escaped(mut out, lk.match_attempt_ref_pointer)
-            out.push_str(",\"acceptance_id_pointer\":")
-            push_json_escaped(mut out, lk.acceptance_id_pointer)
+            out.push_str(",\"execution_id_pointer\":")
+            push_json_escaped(mut out, lk.execution_id_pointer)
             out.push_str(",\"receipt_pointer\":")
             match lk.receipt_pointer {
                 .Some(rp) => push_json_escaped(mut out, rp),
@@ -1260,7 +1349,7 @@ pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
     let path: str = match obj_req_str(lk_val, "path") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
     let corr: str = match obj_req_str(lk_val, "correlation_header") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
     let match_ptr: str = match obj_req_str(lk_val, "match_attempt_ref_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
-    let acc_ptr: str = match obj_req_str(lk_val, "acceptance_id_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
+    let exec_ptr: str = match obj_req_str(lk_val, "execution_id_pointer") { .Ok(s) => s, .Err(e) => return .Malformed(e) }
     let rec_ptr: Option<str> = match obj_opt_str(lk_val, "receipt_pointer") { .Ok(o) => o, .Err(e) => return .Malformed(e) }
     let max_lookups: u32 = match obj_req_u32(lk_val, "max_lookups") { .Ok(n) => n, .Err(e) => return .Malformed(e) }
     let query: Vec<(str, str)> = []
@@ -1286,7 +1375,7 @@ pub fn decode_historical_route_contract(raw: str) -> HistoricalLookupContract {
         query,
         correlation_header: corr,
         match_attempt_ref_pointer: match_ptr,
-        acceptance_id_pointer: acc_ptr,
+        execution_id_pointer: exec_ptr,
         receipt_pointer: rec_ptr,
         max_lookups,
     }

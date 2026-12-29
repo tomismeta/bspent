@@ -1,6 +1,6 @@
 namespace bspent.runtime.witness
 
-pub const WITNESS_HEADER: [u8; 13] = b"WF-WITNESS-2\n"
+pub const WITNESS_HEADER: [u8; 13] = b"WF-WITNESS-3\n"
 priv const MAX_WITNESS_BYTES: u64 = 16 * 1024
 
 @derive(Eq, Show)
@@ -42,7 +42,119 @@ pub fn witness_digest_with_domain(domain: str, cp: WitnessCheckpoint) -> str {
 }
 
 pub fn witness_digest(cp: WitnessCheckpoint) -> str {
-    witness_digest_with_domain("wf.witness.v1", cp)
+    witness_digest_with_domain("wf.witness.v2", cp)
+}
+
+pub fn seal_genesis_digest(authority_uuid: str) -> str {
+    bspent.core.json_strict.sha256_domain_hex_str("wf.seal.genesis.v1", authority_uuid)
+}
+
+@derive(Eq, Show)
+pub struct TombstoneSealInput {
+    pub seal_seq: u64,
+    pub work_key: str,
+    pub route: str,
+    pub caller_uid: u32,
+    pub approval_ref: str,
+    pub params_digest: str,
+    pub policy_digest: str,
+    pub state: str,
+    pub decided_at_unix: i64,
+    pub operator_uid: Option<u32>,
+    pub reason: Option<str>,
+}
+
+priv fn push_i64_witness(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0i64 {
+        out.push_byte('-')
+        let mag: u64 = if v == std.i64.MIN {
+            std.i64.MAX.to_u64() + 1u64
+        } else {
+            (-v).to_u64()
+        }
+        out.push_u64(mag)
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+priv fn seal_step_hash(prev_commitment: str, canon_json: str) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(b"wf.seal.step.v1\0")
+    let pb: [u8] = prev_commitment
+    h.update(pb)
+    let nul: [u8; 1] = [0u8]
+    h.update(nul)
+    let cb: [u8] = canon_json
+    h.update(cb)
+    std.enc.hex_32(h.finish())
+}
+
+pub fn tombstone_seal_step_digest(prev_commitment: str, entry: TombstoneSealInput) -> str {
+    let out = std.bytes.Bytes.with_capacity(384u64)
+    out.push_str("{\"approval_ref\":")
+    std.json.push_str(mut out, entry.approval_ref)
+    out.push_str(",\"caller_uid\":")
+    out.push_u64(entry.caller_uid.to_u64())
+    out.push_str(",\"decided_at_unix\":")
+    push_i64_witness(mut out, entry.decided_at_unix)
+    out.push_str(",\"kind\":\"tombstone\",\"operator_uid\":")
+    match entry.operator_uid {
+        .Some(op) => out.push_u64(op.to_u64()),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"params_digest\":")
+    std.json.push_str(mut out, entry.params_digest)
+    out.push_str(",\"policy_digest\":")
+    std.json.push_str(mut out, entry.policy_digest)
+    out.push_str(",\"reason\":")
+    match entry.reason {
+        .Some(r) => std.json.push_str(mut out, r),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"route\":")
+    std.json.push_str(mut out, entry.route)
+    out.push_str(",\"seal_seq\":")
+    out.push_u64(entry.seal_seq)
+    out.push_str(",\"state\":")
+    std.json.push_str(mut out, entry.state)
+    out.push_str(",\"work_key\":")
+    std.json.push_str(mut out, entry.work_key)
+    out.push_byte('}')
+    let canon: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    seal_step_hash(prev_commitment, canon)
+}
+
+@derive(Eq, Show)
+pub struct CloseoutSealInput {
+    pub seal_seq: u64,
+    pub work_id: str,
+    pub work_key: str,
+    pub closed_at_unix: i64,
+    pub closed_by_uid: u32,
+    pub close_reason: str,
+    pub close_attempt_ref: str,
+}
+
+pub fn closeout_seal_step_digest(prev_commitment: str, entry: CloseoutSealInput) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"close_attempt_ref\":")
+    std.json.push_str(mut out, entry.close_attempt_ref)
+    out.push_str(",\"close_reason\":")
+    std.json.push_str(mut out, entry.close_reason)
+    out.push_str(",\"closed_at_unix\":")
+    push_i64_witness(mut out, entry.closed_at_unix)
+    out.push_str(",\"closed_by_uid\":")
+    out.push_u64(entry.closed_by_uid.to_u64())
+    out.push_str(",\"kind\":\"work_closeout\",\"seal_seq\":")
+    out.push_u64(entry.seal_seq)
+    out.push_str(",\"work_id\":")
+    std.json.push_str(mut out, entry.work_id)
+    out.push_str(",\"work_key\":")
+    std.json.push_str(mut out, entry.work_key)
+    out.push_byte('}')
+    let canon: str = try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    seal_step_hash(prev_commitment, canon)
 }
 
 pub fn default_anchor_dir_path() -> str needs { std.sys.Fs, bspent.runtime.os.PosixHost } fails { WitnessError } {
@@ -99,7 +211,7 @@ pub fn open_verified_anchor_dir(anchor_path: str) -> std.os.DirFd needs { std.sy
     let meta = try { bspent.runtime.os.fstat_dir_meta(dir)? } catch {
         e => fail WitnessError { msg: "cannot stat anchor dir: ${e.msg}" },
     }
-    if !meta.is_dir || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 {
+    if !meta.is_dir || meta.uid != uid || (meta.mode & 0o7777u32) != 0o700u32 {
         fail WitnessError { msg: "anchor directory ${anchor_path} must be controller-owned mode 0700" }
     }
     dir
@@ -118,7 +230,7 @@ pub fn acquire_lock_file(anchor_dir: std.os.DirFd, lock_name: str) -> std.os.Fd 
     let meta = try { bspent.runtime.os.fstat_meta(lock_fd)? } catch {
         e => fail WitnessError { msg: "cannot stat lock file ${lock_name}: ${e.msg}" },
     }
-    if !meta.is_file || meta.uid != uid || (meta.mode & 0o077u32) != 0u32 || meta.nlink != 1 {
+    if !meta.is_file || meta.uid != uid || (meta.mode & 0o7777u32) != 0o600u32 || meta.nlink != 1 {
         fail WitnessError { msg: "lock file ${lock_name} must be regular, controller-owned, mode 0600, nlink=1" }
     }
     let locked: bool = try { bspent.runtime.os.try_lock_exclusive(lock_fd)? } catch {

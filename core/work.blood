@@ -4,33 +4,55 @@ namespace bspent.core.work
 pub enum AttemptStateKind {
     Admitted,
     AbortedLocal,
-    Unknown,
-    DispatchedUnverified,
-    Accepted,
+    OutcomeUnknown,
+    HttpSuccessValidated,
+    HttpRefusalValidated,
+    ExecutionConfirmed,
     NotExecuted,
     Disputed,
 }
 
 pub fn AttemptStateKind.as_str(k: AttemptStateKind) -> str {
     match k {
-        AttemptStateKind.Admitted => "admitted",
-        AttemptStateKind.AbortedLocal => "aborted_local",
-        AttemptStateKind.Unknown => "unknown",
-        AttemptStateKind.DispatchedUnverified => "dispatched_unverified",
-        AttemptStateKind.Accepted => "accepted",
-        AttemptStateKind.NotExecuted => "not_executed",
-        AttemptStateKind.Disputed => "disputed",
+        .Admitted => "admitted",
+        .AbortedLocal => "aborted_local",
+        .OutcomeUnknown => "outcome_unknown",
+        .HttpSuccessValidated => "http_success_validated",
+        .HttpRefusalValidated => "http_refusal_validated",
+        .ExecutionConfirmed => "execution_confirmed",
+        .NotExecuted => "not_executed",
+        .Disputed => "disputed",
     }
 }
 
 pub fn AttemptStateKind.parse(s: str) -> Option<AttemptStateKind> {
-    if s == "admitted" { return .Some(AttemptStateKind.Admitted) }
-    if s == "aborted_local" { return .Some(AttemptStateKind.AbortedLocal) }
-    if s == "unknown" { return .Some(AttemptStateKind.Unknown) }
-    if s == "dispatched_unverified" { return .Some(AttemptStateKind.DispatchedUnverified) }
-    if s == "accepted" { return .Some(AttemptStateKind.Accepted) }
-    if s == "not_executed" { return .Some(AttemptStateKind.NotExecuted) }
-    if s == "disputed" { return .Some(AttemptStateKind.Disputed) }
+    if s == "admitted" { return .Some(.Admitted) }
+    if s == "aborted_local" { return .Some(.AbortedLocal) }
+    if s == "outcome_unknown" { return .Some(.OutcomeUnknown) }
+    if s == "http_success_validated" { return .Some(.HttpSuccessValidated) }
+    if s == "http_refusal_validated" { return .Some(.HttpRefusalValidated) }
+    if s == "execution_confirmed" { return .Some(.ExecutionConfirmed) }
+    if s == "not_executed" { return .Some(.NotExecuted) }
+    if s == "disputed" { return .Some(.Disputed) }
+    .None
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ExecutionSource {
+    OperatorAttestation,
+    RouteLookup,
+}
+
+pub fn ExecutionSource.as_str(s: ExecutionSource) -> str {
+    match s {
+        .OperatorAttestation => "operator_attestation",
+        .RouteLookup => "route_lookup",
+    }
+}
+
+pub fn ExecutionSource.parse(s: str) -> Option<ExecutionSource> {
+    if s == "operator_attestation" { return .Some(.OperatorAttestation) }
+    if s == "route_lookup" { return .Some(.RouteLookup) }
     .None
 }
 
@@ -38,22 +60,28 @@ pub fn AttemptStateKind.parse(s: str) -> Option<AttemptStateKind> {
 pub enum AttemptState {
     Admitted,
     AbortedLocal,
-    Unknown,
-    DispatchedUnverified { receipt_fp: Option<u64> },
-    Accepted { acceptance_id: Option<u64>, receipt_fp: Option<u64> },
+    OutcomeUnknown,
+    HttpSuccessValidated { receipt_fp: Option<u64> },
+    HttpRefusalValidated,
+    ExecutionConfirmed {
+        execution_id: Option<u64>,
+        receipt_fp: Option<u64>,
+        source: ExecutionSource,
+    },
     NotExecuted { nonexec_id: u64 },
     Disputed,
 }
 
 pub fn AttemptState.kind(s: AttemptState) -> AttemptStateKind {
     match s {
-        AttemptState.Admitted => AttemptStateKind.Admitted,
-        AttemptState.AbortedLocal => AttemptStateKind.AbortedLocal,
-        AttemptState.Unknown => AttemptStateKind.Unknown,
-        AttemptState.DispatchedUnverified { .. } => AttemptStateKind.DispatchedUnverified,
-        AttemptState.Accepted { .. } => AttemptStateKind.Accepted,
-        AttemptState.NotExecuted { .. } => AttemptStateKind.NotExecuted,
-        AttemptState.Disputed => AttemptStateKind.Disputed,
+        .Admitted => .Admitted,
+        .AbortedLocal => .AbortedLocal,
+        .OutcomeUnknown => .OutcomeUnknown,
+        .HttpSuccessValidated { .. } => .HttpSuccessValidated,
+        .HttpRefusalValidated => .HttpRefusalValidated,
+        .ExecutionConfirmed { .. } => .ExecutionConfirmed,
+        .NotExecuted { .. } => .NotExecuted,
+        .Disputed => .Disputed,
     }
 }
 
@@ -61,26 +89,18 @@ pub fn AttemptState.as_str(s: AttemptState) -> str {
     s.kind().as_str()
 }
 
-pub fn AttemptState.is_terminal_positive(s: AttemptState) -> bool {
-    s is AttemptState.Accepted { .. } | AttemptState.DispatchedUnverified { .. }
-}
-
-pub fn AttemptState.is_blocking_uncertain(s: AttemptState) -> bool {
-    s is AttemptState.Admitted | AttemptState.Unknown | AttemptState.Disputed
-}
-
-@derive(Eq, Ord, Hash, Show, Copy)
-pub enum AcceptanceSource {
-    OperatorAttestation,
-    RouteLookup,
-}
-
 @derive(Eq, Ord, Hash, Show, Copy)
 pub enum Evidence {
     LocalAbort,
     Uncertain,
-    ValidResponse { receipt_fp: Option<u64> },
-    Accepted { acceptance_id: Option<u64>, receipt_fp: Option<u64>, source: AcceptanceSource },
+    LookupInconclusive,
+    HttpSuccessValidated { receipt_fp: Option<u64> },
+    HttpRefusalValidated,
+    ExecutionConfirmed {
+        execution_id: Option<u64>,
+        receipt_fp: Option<u64>,
+        source: ExecutionSource,
+    },
     NotExecuted { nonexec_id: u64 },
 }
 
@@ -88,14 +108,6 @@ priv fn opt_compatible(a: Option<u64>, b: Option<u64>) -> bool {
     match (a, b) {
         (.Some(x), .Some(y)) => x == y,
         _ => true,
-    }
-}
-
-priv fn opt_eq(a: Option<u64>, b: Option<u64>) -> bool {
-    match (a, b) {
-        (.None, .None) => true,
-        (.Some(x), .Some(y)) => x == y,
-        _ => false,
     }
 }
 
@@ -107,79 +119,106 @@ priv fn merge_opt(a: Option<u64>, b: Option<u64>) -> Option<u64> {
     }
 }
 
+priv fn merge_source(a: ExecutionSource, b: ExecutionSource) -> ExecutionSource {
+    match (a, b) {
+        (.RouteLookup, _) | (_, .RouteLookup) => .RouteLookup,
+        (.OperatorAttestation, .OperatorAttestation) => .OperatorAttestation,
+    }
+}
+
 pub fn apply_evidence(state: AttemptState, evidence: Evidence, route_allows_lookup: bool) -> AttemptState {
-    let normalized: Evidence = match evidence {
-        Evidence.Accepted { source: AcceptanceSource.RouteLookup, .. } if !route_allows_lookup => Evidence.Uncertain,
-        other => other,
+    match evidence {
+        .LookupInconclusive => return state,
+        .ExecutionConfirmed { source: .RouteLookup, .. } if !route_allows_lookup => return state,
+        _ => (),
     }
 
     match state {
-        AttemptState.Disputed => AttemptState.Disputed,
-        AttemptState.Admitted => match normalized {
-            Evidence.LocalAbort => AttemptState.AbortedLocal,
-            Evidence.Uncertain => AttemptState.Unknown,
-            Evidence.ValidResponse { receipt_fp } => AttemptState.DispatchedUnverified { receipt_fp },
-            Evidence.Accepted { acceptance_id, receipt_fp, .. } => AttemptState.Accepted { acceptance_id, receipt_fp },
-            Evidence.NotExecuted { nonexec_id } => AttemptState.NotExecuted { nonexec_id },
+        .Disputed => .Disputed,
+        .Admitted => match evidence {
+            .LocalAbort => .AbortedLocal,
+            .Uncertain => .OutcomeUnknown,
+            .LookupInconclusive => .Admitted,
+            .HttpSuccessValidated { receipt_fp } => .HttpSuccessValidated { receipt_fp },
+            .HttpRefusalValidated => .HttpRefusalValidated,
+            .ExecutionConfirmed { execution_id, receipt_fp, source } =>
+                .ExecutionConfirmed { execution_id, receipt_fp, source },
+            .NotExecuted { nonexec_id } => .NotExecuted { nonexec_id },
         },
-        AttemptState.AbortedLocal => match normalized {
-            Evidence.LocalAbort => AttemptState.AbortedLocal,
-            _ => AttemptState.Disputed,
+        .AbortedLocal => match evidence {
+            .LocalAbort | .LookupInconclusive => .AbortedLocal,
+            _ => .Disputed,
         },
-        AttemptState.Unknown => match normalized {
-            Evidence.Uncertain => AttemptState.Unknown,
-            Evidence.LocalAbort => AttemptState.Disputed,
-            Evidence.ValidResponse { receipt_fp } => AttemptState.DispatchedUnverified { receipt_fp },
-            Evidence.Accepted { acceptance_id, receipt_fp, .. } => AttemptState.Accepted { acceptance_id, receipt_fp },
-            Evidence.NotExecuted { nonexec_id } => AttemptState.NotExecuted { nonexec_id },
+        .OutcomeUnknown => match evidence {
+            .Uncertain | .LookupInconclusive => .OutcomeUnknown,
+            .LocalAbort => .Disputed,
+            .HttpSuccessValidated { receipt_fp } => .HttpSuccessValidated { receipt_fp },
+            .HttpRefusalValidated => .HttpRefusalValidated,
+            .ExecutionConfirmed { execution_id, receipt_fp, source } =>
+                .ExecutionConfirmed { execution_id, receipt_fp, source },
+            .NotExecuted { nonexec_id } => .NotExecuted { nonexec_id },
         },
-        AttemptState.DispatchedUnverified { receipt_fp: cur_fp } => match normalized {
-            Evidence.Uncertain => AttemptState.DispatchedUnverified { receipt_fp: cur_fp },
-            Evidence.LocalAbort | Evidence.NotExecuted { .. } => AttemptState.Disputed,
-            Evidence.ValidResponse { receipt_fp: new_fp } => {
-                if opt_eq(cur_fp, new_fp) {
-                    AttemptState.DispatchedUnverified { receipt_fp: cur_fp }
-                } else {
-                    AttemptState.Disputed
-                }
-            },
-            Evidence.Accepted { acceptance_id, receipt_fp: ev_fp, .. } => {
-                if opt_compatible(cur_fp, ev_fp) {
-                    AttemptState.Accepted { acceptance_id, receipt_fp: merge_opt(cur_fp, ev_fp) }
-                } else {
-                    AttemptState.Disputed
-                }
-            },
-        },
-        AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: cur_fp } => match normalized {
-            Evidence.Uncertain => AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: cur_fp },
-            Evidence.LocalAbort | Evidence.NotExecuted { .. } => AttemptState.Disputed,
-            Evidence.ValidResponse { receipt_fp: new_fp } => {
+        .HttpSuccessValidated { receipt_fp: cur_fp } => match evidence {
+            .Uncertain | .LookupInconclusive => .HttpSuccessValidated { receipt_fp: cur_fp },
+            .LocalAbort | .HttpRefusalValidated | .NotExecuted { .. } => .Disputed,
+            .HttpSuccessValidated { receipt_fp: new_fp } => {
                 if opt_compatible(cur_fp, new_fp) {
-                    AttemptState.Accepted { acceptance_id: cur_id, receipt_fp: merge_opt(cur_fp, new_fp) }
+                    .HttpSuccessValidated { receipt_fp: merge_opt(cur_fp, new_fp) }
                 } else {
-                    AttemptState.Disputed
+                    .Disputed
                 }
             },
-            Evidence.Accepted { acceptance_id: new_id, receipt_fp: new_fp, .. } => {
-                if opt_compatible(cur_id, new_id) && opt_compatible(cur_fp, new_fp) {
-                    AttemptState.Accepted {
-                        acceptance_id: merge_opt(cur_id, new_id),
-                        receipt_fp: merge_opt(cur_fp, new_fp),
+            .ExecutionConfirmed { execution_id, receipt_fp: ev_fp, source } => {
+                if opt_compatible(cur_fp, ev_fp) {
+                    .ExecutionConfirmed {
+                        execution_id,
+                        receipt_fp: merge_opt(cur_fp, ev_fp),
+                        source,
                     }
                 } else {
-                    AttemptState.Disputed
+                    .Disputed
                 }
             },
         },
-        AttemptState.NotExecuted { nonexec_id: cur_id } => match normalized {
-            Evidence.Uncertain => AttemptState.NotExecuted { nonexec_id: cur_id },
-            Evidence.LocalAbort | Evidence.ValidResponse { .. } | Evidence.Accepted { .. } => AttemptState.Disputed,
-            Evidence.NotExecuted { nonexec_id: new_id } => {
-                if cur_id == new_id {
-                    AttemptState.NotExecuted { nonexec_id: cur_id }
+        .HttpRefusalValidated => match evidence {
+            .Uncertain | .LookupInconclusive | .HttpRefusalValidated => .HttpRefusalValidated,
+            .LocalAbort | .HttpSuccessValidated { .. } | .ExecutionConfirmed { .. } | .NotExecuted { .. } => .Disputed,
+        },
+        .ExecutionConfirmed { execution_id: cur_id, receipt_fp: cur_fp, source: cur_src } => match evidence {
+            .Uncertain | .LookupInconclusive =>
+                .ExecutionConfirmed { execution_id: cur_id, receipt_fp: cur_fp, source: cur_src },
+            .LocalAbort | .HttpRefusalValidated | .NotExecuted { .. } => .Disputed,
+            .HttpSuccessValidated { receipt_fp: new_fp } => {
+                if opt_compatible(cur_fp, new_fp) {
+                    .ExecutionConfirmed {
+                        execution_id: cur_id,
+                        receipt_fp: merge_opt(cur_fp, new_fp),
+                        source: cur_src,
+                    }
                 } else {
-                    AttemptState.Disputed
+                    .Disputed
+                }
+            },
+            .ExecutionConfirmed { execution_id: new_id, receipt_fp: new_fp, source: new_src } => {
+                if opt_compatible(cur_id, new_id) && opt_compatible(cur_fp, new_fp) {
+                    .ExecutionConfirmed {
+                        execution_id: merge_opt(cur_id, new_id),
+                        receipt_fp: merge_opt(cur_fp, new_fp),
+                        source: merge_source(cur_src, new_src),
+                    }
+                } else {
+                    .Disputed
+                }
+            },
+        },
+        .NotExecuted { nonexec_id: cur_id } => match evidence {
+            .Uncertain | .LookupInconclusive => .NotExecuted { nonexec_id: cur_id },
+            .LocalAbort | .HttpSuccessValidated { .. } | .HttpRefusalValidated | .ExecutionConfirmed { .. } => .Disputed,
+            .NotExecuted { nonexec_id: new_id } => {
+                if cur_id == new_id {
+                    .NotExecuted { nonexec_id: cur_id }
+                } else {
+                    .Disputed
                 }
             },
         },
@@ -188,7 +227,7 @@ pub fn apply_evidence(state: AttemptState, evidence: Evidence, route_allows_look
 
 pub fn apply_orphan_scan(state: AttemptState) -> AttemptState {
     match state {
-        AttemptState.Admitted => AttemptState.Unknown,
+        .Admitted => .OutcomeUnknown,
         other => other,
     }
 }
@@ -197,9 +236,11 @@ pub fn apply_orphan_scan(state: AttemptState) -> AttemptState {
 pub enum WorkDisposition {
     Disputed,
     InFlight,
-    Unknown,
-    Accepted,
-    DispatchedUnverified,
+    OutcomeUnknown,
+    ExecutionConfirmed,
+    HttpSuccessValidated,
+    HttpRefusalValidated,
+    NotExecutedClosed,
     BlockedCapacity,
     ReplacementRequired,
     LocalAbortLimit,
@@ -209,17 +250,123 @@ pub enum WorkDisposition {
 
 pub fn WorkDisposition.as_str(d: WorkDisposition) -> str {
     match d {
-        WorkDisposition.Disputed => "disputed",
-        WorkDisposition.InFlight => "in_flight",
-        WorkDisposition.Unknown => "unknown",
-        WorkDisposition.Accepted => "accepted",
-        WorkDisposition.DispatchedUnverified => "dispatched_unverified",
-        WorkDisposition.BlockedCapacity => "blocked_capacity",
-        WorkDisposition.ReplacementRequired => "replacement_required",
-        WorkDisposition.LocalAbortLimit => "local_abort_limit",
-        WorkDisposition.Unseen => "unseen",
-        WorkDisposition.Eligible => "eligible",
+        .Disputed => "disputed",
+        .InFlight => "in_flight",
+        .OutcomeUnknown => "outcome_unknown",
+        .ExecutionConfirmed => "execution_confirmed",
+        .HttpSuccessValidated => "http_success_validated",
+        .HttpRefusalValidated => "http_refusal_validated",
+        .NotExecutedClosed => "not_executed_closed",
+        .BlockedCapacity => "blocked_capacity",
+        .ReplacementRequired => "replacement_required",
+        .LocalAbortLimit => "local_abort_limit",
+        .Unseen => "unseen",
+        .Eligible => "eligible",
     }
+}
+
+pub fn WorkDisposition.parse(s: str) -> Option<WorkDisposition> {
+    if s == "disputed" { return .Some(.Disputed) }
+    if s == "in_flight" { return .Some(.InFlight) }
+    if s == "outcome_unknown" { return .Some(.OutcomeUnknown) }
+    if s == "execution_confirmed" { return .Some(.ExecutionConfirmed) }
+    if s == "http_success_validated" { return .Some(.HttpSuccessValidated) }
+    if s == "http_refusal_validated" { return .Some(.HttpRefusalValidated) }
+    if s == "not_executed_closed" { return .Some(.NotExecutedClosed) }
+    if s == "blocked_capacity" { return .Some(.BlockedCapacity) }
+    if s == "replacement_required" { return .Some(.ReplacementRequired) }
+    if s == "local_abort_limit" { return .Some(.LocalAbortLimit) }
+    if s == "unseen" { return .Some(.Unseen) }
+    if s == "eligible" { return .Some(.Eligible) }
+    .None
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum ActionBasis {
+    Settled,
+    Unresolved,
+    Admitted,
+    AfterLocalAbort,
+    AfterNotExecuted,
+}
+
+pub fn ActionBasis.as_str(b: ActionBasis) -> str {
+    match b {
+        .Settled => "settled",
+        .Unresolved => "unresolved",
+        .Admitted => "admitted",
+        .AfterLocalAbort => "after_local_abort",
+        .AfterNotExecuted => "after_not_executed",
+    }
+}
+
+pub fn ActionBasis.parse(s: str) -> Option<ActionBasis> {
+    if s == "settled" { return .Some(.Settled) }
+    if s == "unresolved" { return .Some(.Unresolved) }
+    if s == "admitted" { return .Some(.Admitted) }
+    if s == "after_local_abort" { return .Some(.AfterLocalAbort) }
+    if s == "after_not_executed" { return .Some(.AfterNotExecuted) }
+    .None
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum HealthActionBucket {
+    UnresolvedWorks,
+    ReplacementRequired,
+    BlockedWorks,
+    InFlight,
+    RetryableWorks,
+}
+
+pub fn HealthActionBucket.as_str(b: HealthActionBucket) -> str {
+    match b {
+        .UnresolvedWorks => "unresolved_works",
+        .ReplacementRequired => "replacement_required",
+        .BlockedWorks => "blocked_works",
+        .InFlight => "in_flight",
+        .RetryableWorks => "retryable_works",
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum HealthStateCore {
+    Ok,
+    Waiting,
+    NeedsOperator,
+}
+
+pub fn HealthStateCore.as_str(h: HealthStateCore) -> str {
+    match h {
+        .Ok => "ok",
+        .Waiting => "waiting",
+        .NeedsOperator => "needs_operator",
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct HealthActionCountsCore {
+    pub pending_approvals: u64,
+    pub unresolved_works: u64,
+    pub replacement_required: u64,
+    pub blocked_works: u64,
+    pub in_flight: u64,
+    pub retryable_works: u64,
+    pub has_authority_blocker: bool,
+}
+
+pub fn evaluate_health_state_core(c: HealthActionCountsCore) -> HealthStateCore {
+    if c.has_authority_blocker
+        || c.pending_approvals > 0u64
+        || c.unresolved_works > 0u64
+        || c.replacement_required > 0u64
+        || c.blocked_works > 0u64
+    {
+        return .NeedsOperator
+    }
+    if c.in_flight > 0u64 || c.retryable_works > 0u64 {
+        return .Waiting
+    }
+    .Ok
 }
 
 @derive(Eq, Ord, Hash, Show, Copy)
@@ -233,53 +380,71 @@ pub enum NextAction {
 
 pub fn NextAction.as_str(n: NextAction) -> str {
     match n {
-        NextAction.Done => "done",
-        NextAction.Inspect => "inspect",
-        NextAction.RetrySameRequest => "retry_same_request",
-        NextAction.FixInput => "fix_input",
-        NextAction.OperatorRequired => "operator_required",
+        .Done => "done",
+        .Inspect => "inspect",
+        .RetrySameRequest => "retry_same_request",
+        .FixInput => "fix_input",
+        .OperatorRequired => "operator_required",
     }
+}
+
+pub fn NextAction.parse(s: str) -> Option<NextAction> {
+    if s == "done" { return .Some(.Done) }
+    if s == "inspect" { return .Some(.Inspect) }
+    if s == "retry_same_request" { return .Some(.RetrySameRequest) }
+    if s == "fix_input" { return .Some(.FixInput) }
+    if s == "operator_required" { return .Some(.OperatorRequired) }
+    .None
 }
 
 pub fn exit_code_for_disposition(d: WorkDisposition) -> u8 {
     match d {
-        WorkDisposition.Accepted | WorkDisposition.DispatchedUnverified => 0u8,
-        WorkDisposition.InFlight => 2u8,
-        WorkDisposition.BlockedCapacity
-        | WorkDisposition.ReplacementRequired
-        | WorkDisposition.LocalAbortLimit => 3u8,
-        WorkDisposition.Unknown | WorkDisposition.Disputed => 4u8,
-        WorkDisposition.Unseen | WorkDisposition.Eligible => 0u8,
+        .ExecutionConfirmed | .HttpSuccessValidated => 0u8,
+        .InFlight => 2u8,
+        .HttpRefusalValidated
+        | .NotExecutedClosed
+        | .BlockedCapacity
+        | .ReplacementRequired
+        | .LocalAbortLimit => 3u8,
+        .OutcomeUnknown | .Disputed => 4u8,
+        .Unseen | .Eligible => 0u8,
     }
 }
 
 pub fn next_action_for_disposition(d: WorkDisposition) -> NextAction {
     match d {
-        WorkDisposition.Accepted | WorkDisposition.DispatchedUnverified => NextAction.Done,
-        WorkDisposition.InFlight => NextAction.Inspect,
-        WorkDisposition.BlockedCapacity
-        | WorkDisposition.ReplacementRequired
-        | WorkDisposition.LocalAbortLimit
-        | WorkDisposition.Unknown
-        | WorkDisposition.Disputed => NextAction.OperatorRequired,
-        WorkDisposition.Unseen | WorkDisposition.Eligible => NextAction.RetrySameRequest,
+        .ExecutionConfirmed
+        | .HttpSuccessValidated
+        | .HttpRefusalValidated
+        | .NotExecutedClosed => .Done,
+        .InFlight => .Inspect,
+        .BlockedCapacity
+        | .ReplacementRequired
+        | .LocalAbortLimit
+        | .OutcomeUnknown
+        | .Disputed => .OperatorRequired,
+        .Unseen | .Eligible => .RetrySameRequest,
     }
 }
 
 @derive(Eq, Hash, Show, Copy)
 pub struct WorkSummary {
     pub exists: bool,
+    pub is_closed: bool,
+    pub is_tombstoned: bool,
     pub total_attempts: u32,
     pub revisions_used: u32,
     pub max_attempts_per_work: u32,
     pub max_revisions_per_work: u32,
+    pub current_rev_attempts: u32,
     pub current_rev_local_aborts: u32,
     pub max_local_aborts_per_revision: u32,
     pub any_disputed: bool,
     pub any_in_flight: bool,
     pub any_unknown: bool,
-    pub any_accepted: bool,
-    pub any_dispatched_unverified: bool,
+    pub any_execution_confirmed: bool,
+    pub any_http_success_validated: bool,
+    pub any_http_refusal_validated: bool,
     pub current_rev_not_executed: bool,
 }
 
@@ -287,26 +452,39 @@ priv fn sat_add_u32(a: u32, b: u32) -> u32 {
     if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
 }
 
+@derive(Eq, Hash, Show, Copy)
+pub enum WorkExistenceCore {
+    Absent,
+    Open,
+    Closed,
+}
+
 pub fn empty_work_summary(
-    exists: bool,
+    existence: WorkExistenceCore,
     revisions_used: u32,
     max_attempts_per_work: u32,
     max_revisions_per_work: u32,
     max_local_aborts_per_revision: u32,
 ) -> WorkSummary {
+    let exists: bool = !(existence is .Absent)
+    let is_closed: bool = existence is .Closed
     WorkSummary {
         exists,
+        is_closed,
+        is_tombstoned: false,
         total_attempts: 0u32,
         revisions_used,
         max_attempts_per_work,
         max_revisions_per_work,
+        current_rev_attempts: 0u32,
         current_rev_local_aborts: 0u32,
         max_local_aborts_per_revision,
         any_disputed: false,
         any_in_flight: false,
         any_unknown: false,
-        any_accepted: false,
-        any_dispatched_unverified: false,
+        any_execution_confirmed: false,
+        any_http_success_validated: false,
+        any_http_refusal_validated: false,
         current_rev_not_executed: false,
     }
 }
@@ -318,58 +496,178 @@ pub fn fold_attempt_into_summary(
     state: AttemptStateKind,
 ) -> WorkSummary {
     let total: u32 = sat_add_u32(s.total_attempts, 1u32)
+    let cur_rev_att: u32 = if attempt_revision == current_revision {
+        sat_add_u32(s.current_rev_attempts, 1u32)
+    } else {
+        s.current_rev_attempts
+    }
     match state {
-        AttemptStateKind.Disputed => WorkSummary { total_attempts: total, any_disputed: true, ..s },
-        AttemptStateKind.Admitted => WorkSummary { total_attempts: total, any_in_flight: true, ..s },
-        AttemptStateKind.Unknown => WorkSummary { total_attempts: total, any_unknown: true, ..s },
-        AttemptStateKind.Accepted => WorkSummary { total_attempts: total, any_accepted: true, ..s },
-        AttemptStateKind.DispatchedUnverified => WorkSummary { total_attempts: total, any_dispatched_unverified: true, ..s },
-        AttemptStateKind.NotExecuted => {
+        .Disputed => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_disputed: true, ..s },
+        .Admitted => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_in_flight: true, ..s },
+        .OutcomeUnknown => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_unknown: true, ..s },
+        .ExecutionConfirmed => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_execution_confirmed: true, ..s },
+        .HttpSuccessValidated => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_http_success_validated: true, ..s },
+        .HttpRefusalValidated => WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, any_http_refusal_validated: true, ..s },
+        .NotExecuted => {
             let not_exec: bool = s.current_rev_not_executed || attempt_revision == current_revision
-            WorkSummary { total_attempts: total, current_rev_not_executed: not_exec, ..s }
+            WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, current_rev_not_executed: not_exec, ..s }
         },
-        AttemptStateKind.AbortedLocal => {
+        .AbortedLocal => {
             let aborts: u32 = if attempt_revision == current_revision {
                 sat_add_u32(s.current_rev_local_aborts, 1u32)
             } else {
                 s.current_rev_local_aborts
             }
-            WorkSummary { total_attempts: total, current_rev_local_aborts: aborts, ..s }
+            WorkSummary { total_attempts: total, current_rev_attempts: cur_rev_att, current_rev_local_aborts: aborts, ..s }
         },
     }
 }
 
 pub fn evaluate_work_disposition(s: WorkSummary) -> WorkDisposition {
-    if s.any_disputed { return WorkDisposition.Disputed }
-    if s.any_in_flight { return WorkDisposition.InFlight }
-    if s.any_unknown { return WorkDisposition.Unknown }
-    if s.any_accepted { return WorkDisposition.Accepted }
-    if s.any_dispatched_unverified { return WorkDisposition.DispatchedUnverified }
-    if s.total_attempts >= s.max_attempts_per_work { return WorkDisposition.BlockedCapacity }
+    if s.any_disputed { return .Disputed }
+    if s.any_in_flight { return .InFlight }
+    if s.any_unknown { return .OutcomeUnknown }
+    if s.any_execution_confirmed { return .ExecutionConfirmed }
+    if s.any_http_success_validated { return .HttpSuccessValidated }
+    if s.any_http_refusal_validated { return .HttpRefusalValidated }
+    if s.is_closed { return .NotExecutedClosed }
+    if s.total_attempts >= s.max_attempts_per_work { return .BlockedCapacity }
     if s.current_rev_not_executed {
         if s.revisions_used >= s.max_revisions_per_work {
-            return WorkDisposition.BlockedCapacity
+            return .BlockedCapacity
         }
-        return WorkDisposition.ReplacementRequired
+        return .ReplacementRequired
     }
     if !s.exists {
         if s.max_revisions_per_work == 0u32 {
-            return WorkDisposition.BlockedCapacity
+            return .BlockedCapacity
         }
-        return WorkDisposition.Unseen
+        return .Unseen
     }
     if s.current_rev_local_aborts >= s.max_local_aborts_per_revision {
-        return WorkDisposition.LocalAbortLimit
+        return .LocalAbortLimit
     }
-    WorkDisposition.Eligible
+    .Eligible
+}
+
+pub fn derive_action_basis(s: WorkSummary) -> ActionBasis {
+    if s.any_disputed { return .Unresolved }
+    if s.any_in_flight { return .Admitted }
+    if s.any_unknown { return .Unresolved }
+    if s.any_execution_confirmed
+        || s.any_http_success_validated
+        || s.any_http_refusal_validated
+        || s.is_closed
+        || s.is_tombstoned
+    {
+        return .Settled
+    }
+    if s.current_rev_not_executed {
+        return .AfterNotExecuted
+    }
+    .AfterLocalAbort
+}
+
+pub fn evaluate_action_bucket_from_disposition(
+    disp: WorkDisposition,
+    is_tombstoned: bool,
+) -> Option<HealthActionBucket> {
+    match disp {
+        .Disputed | .OutcomeUnknown => .Some(.UnresolvedWorks),
+        .InFlight => .Some(.InFlight),
+        _ if is_tombstoned => .None,
+        .ReplacementRequired => .Some(.ReplacementRequired),
+        .BlockedCapacity | .LocalAbortLimit => .Some(.BlockedWorks),
+        .Eligible => .Some(.RetryableWorks),
+        .ExecutionConfirmed
+        | .HttpSuccessValidated
+        | .HttpRefusalValidated
+        | .NotExecutedClosed
+        | .Unseen => .None,
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ActionBucketBasisInput {
+    pub basis: ActionBasis,
+    pub revisions_used: u32,
+    pub attempt_count: u32,
+    pub local_abort_count: u32,
+    pub failed_evidence_overlay: bool,
+    pub max_attempts_per_work: u32,
+    pub max_revisions_per_work: u32,
+    pub max_local_aborts_per_revision: u32,
+}
+
+pub fn evaluate_action_bucket_from_basis(i: ActionBucketBasisInput) -> Option<HealthActionBucket> {
+    match i.basis {
+        .Settled => .None,
+        .Unresolved => .Some(.UnresolvedWorks),
+        .Admitted => {
+            if i.failed_evidence_overlay {
+                .Some(.UnresolvedWorks)
+            } else {
+                .Some(.InFlight)
+            }
+        },
+        .AfterNotExecuted => {
+            if i.attempt_count >= i.max_attempts_per_work || i.revisions_used >= i.max_revisions_per_work {
+                .Some(.BlockedWorks)
+            } else {
+                .Some(.ReplacementRequired)
+            }
+        },
+        .AfterLocalAbort => {
+            if i.attempt_count >= i.max_attempts_per_work || i.local_abort_count >= i.max_local_aborts_per_revision {
+                .Some(.BlockedWorks)
+            } else {
+                .Some(.RetryableWorks)
+            }
+        },
+    }
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct CloseoutEligibilityInput {
+    pub summary: WorkSummary,
+    pub has_tombstone: bool,
+    pub has_pending_approval: bool,
+    pub has_live_sender: bool,
+    pub has_competing_reconcile: bool,
+    pub has_fault_or_failed_evidence: bool,
+}
+
+pub fn evaluate_closeout_eligibility(i: CloseoutEligibilityInput) -> bool {
+    let s = i.summary
+    if !s.exists
+        || s.is_closed
+        || i.has_tombstone
+        || i.has_pending_approval
+        || i.has_live_sender
+        || i.has_competing_reconcile
+        || i.has_fault_or_failed_evidence
+    {
+        return false
+    }
+    if s.any_disputed
+        || s.any_in_flight
+        || s.any_unknown
+        || s.any_execution_confirmed
+        || s.any_http_success_validated
+        || s.any_http_refusal_validated
+    {
+        return false
+    }
+    s.current_rev_not_executed
+        || (s.current_rev_attempts > 0u32 && s.current_rev_local_aborts == s.current_rev_attempts)
 }
 
 pub fn permits_ordinary_admission(d: WorkDisposition) -> bool {
-    d is WorkDisposition.Unseen | WorkDisposition.Eligible
+    d is .Unseen | .Eligible
 }
 
 pub fn permits_replacement_admission(d: WorkDisposition, operator_confirmed: bool) -> bool {
-    operator_confirmed && (d is WorkDisposition.ReplacementRequired)
+    operator_confirmed && (d is .ReplacementRequired)
 }
 
 /// Linear capability proving durable admission + witness fence succeeded before wire dispatch.
@@ -404,7 +702,7 @@ pub fn WriteTicket.abort_local(move ticket: WriteTicket) -> SettledTicket {
     SettledTicket {
         dispatch_seq,
         revision,
-        final_state: AttemptState.AbortedLocal,
+        final_state: .AbortedLocal,
         wire_sent: false,
     }
 }
@@ -420,12 +718,12 @@ pub fn DispatchedLease.settle(
     route_allows_lookup: bool,
 ) -> SettledTicket {
     let DispatchedLease { dispatch_seq, revision } = lease
-    let final_state: AttemptState = apply_evidence(AttemptState.Admitted, evidence, route_allows_lookup)
+    let final_state: AttemptState = apply_evidence(.Admitted, evidence, route_allows_lookup)
     SettledTicket {
         dispatch_seq,
         revision,
         final_state,
-        wire_sent: !(final_state is AttemptState.AbortedLocal),
+        wire_sent: !(final_state is .AbortedLocal),
     }
 }
 
@@ -434,6 +732,7 @@ pub enum PhaseADecisionCore {
     Unauthorized,
     WorkBindingConflict,
     ReplaySettled,
+    ReplayRefused,
     ReturnExistingDisposition,
     ProceedToPolicy,
 }
@@ -459,10 +758,12 @@ pub fn evaluate_phase_a_precedence(input: PhaseAPrecedenceInput) -> PhaseADecisi
         return .WorkBindingConflict
     }
     match input.disposition {
-        .Accepted | .DispatchedUnverified => .ReplaySettled,
+        .ExecutionConfirmed | .HttpSuccessValidated => .ReplaySettled,
+        .HttpRefusalValidated => .ReplayRefused,
         .InFlight
-        | .Unknown
+        | .OutcomeUnknown
         | .Disputed
+        | .NotExecutedClosed
         | .BlockedCapacity
         | .ReplacementRequired
         | .LocalAbortLimit => .ReturnExistingDisposition,
@@ -473,8 +774,10 @@ pub fn evaluate_phase_a_precedence(input: PhaseAPrecedenceInput) -> PhaseADecisi
 @derive(Eq, Ord, Hash, Show, Copy)
 pub enum ApprovalLifecycleCore {
     Pending,
-    Denied,
+    Expired,
     Invalidated,
+    Denied,
+    Withdrawn,
     Consumed,
 }
 
@@ -482,6 +785,8 @@ pub enum ApprovalLifecycleCore {
 pub enum ApprovalActionCore {
     Approve,
     Deny,
+    Withdraw,
+    MaterializeExpiry,
     InvalidateDrift,
     ResumeClockReset,
 }
@@ -489,10 +794,15 @@ pub enum ApprovalActionCore {
 @derive(Eq, Hash, Show, Copy)
 pub struct ApprovalTransitionInputCore {
     pub state: ApprovalLifecycleCore,
+    pub work_exists: bool,
+    pub approval_ref_matches: bool,
+    pub caller_matches: bool,
     pub expired: bool,
     pub operator_distinct: bool,
     pub policy_and_digest_match: bool,
+    pub credential_matches: bool,
     pub allowance_ok: bool,
+    pub risk_headroom_ok: bool,
     pub lifecycle_running: bool,
     pub clock_discontinuity: bool,
     pub action: ApprovalActionCore,
@@ -503,6 +813,17 @@ pub struct ApprovalTransitionResultCore {
     pub next_state: ApprovalLifecycleCore,
     pub permitted_consumption: bool,
     pub mutated: bool,
+    pub permanent_seal: bool,
+    pub retains_frozen_payload: bool,
+    pub idempotent_ok: bool,
+}
+
+priv fn retains_payload(state: ApprovalLifecycleCore) -> bool {
+    state is .Pending
+}
+
+priv fn is_permanent_tombstone(state: ApprovalLifecycleCore) -> bool {
+    state is .Denied | .Withdrawn
 }
 
 pub fn apply_approval_transition_core(input: ApprovalTransitionInputCore) -> ApprovalTransitionResultCore {
@@ -512,15 +833,76 @@ pub fn apply_approval_transition_core(input: ApprovalTransitionInputCore) -> App
                 next_state: .Invalidated,
                 permitted_consumption: false,
                 mutated: true,
+                permanent_seal: false,
+                retains_frozen_payload: false,
+                idempotent_ok: false,
             },
             other => ApprovalTransitionResultCore {
                 next_state: other,
                 permitted_consumption: false,
                 mutated: false,
+                permanent_seal: is_permanent_tombstone(other),
+                retains_frozen_payload: retains_payload(other),
+                idempotent_ok: false,
             },
+        },
+        .MaterializeExpiry => match input.state {
+            .Pending if input.expired => ApprovalTransitionResultCore {
+                next_state: .Expired,
+                permitted_consumption: false,
+                mutated: true,
+                permanent_seal: false,
+                retains_frozen_payload: false,
+                idempotent_ok: false,
+            },
+            other => ApprovalTransitionResultCore {
+                next_state: other,
+                permitted_consumption: false,
+                mutated: false,
+                permanent_seal: is_permanent_tombstone(other),
+                retains_frozen_payload: retains_payload(other),
+                idempotent_ok: false,
+            },
+        },
+        .Withdraw => {
+            if (input.state is .Withdrawn) && input.approval_ref_matches && input.caller_matches && !input.work_exists {
+                return ApprovalTransitionResultCore {
+                    next_state: .Withdrawn,
+                    permitted_consumption: false,
+                    mutated: false,
+                    permanent_seal: true,
+                    retains_frozen_payload: false,
+                    idempotent_ok: true,
+                }
+            }
+            if !(input.state is .Pending)
+                || !input.approval_ref_matches
+                || !input.caller_matches
+                || input.work_exists
+                || input.expired
+                || input.clock_discontinuity
+            {
+                return ApprovalTransitionResultCore {
+                    next_state: input.state,
+                    permitted_consumption: false,
+                    mutated: false,
+                    permanent_seal: is_permanent_tombstone(input.state),
+                    retains_frozen_payload: retains_payload(input.state),
+                    idempotent_ok: false,
+                }
+            }
+            ApprovalTransitionResultCore {
+                next_state: .Withdrawn,
+                permitted_consumption: false,
+                mutated: true,
+                permanent_seal: true,
+                retains_frozen_payload: false,
+                idempotent_ok: false,
+            }
         },
         .Deny => {
             if !(input.state is .Pending)
+                || !input.approval_ref_matches
                 || input.expired
                 || !input.operator_distinct
                 || input.clock_discontinuity
@@ -529,12 +911,18 @@ pub fn apply_approval_transition_core(input: ApprovalTransitionInputCore) -> App
                     next_state: input.state,
                     permitted_consumption: false,
                     mutated: false,
+                    permanent_seal: is_permanent_tombstone(input.state),
+                    retains_frozen_payload: retains_payload(input.state),
+                    idempotent_ok: false,
                 }
             }
             ApprovalTransitionResultCore {
                 next_state: .Denied,
                 permitted_consumption: false,
                 mutated: true,
+                permanent_seal: true,
+                retains_frozen_payload: false,
+                idempotent_ok: false,
             }
         },
         .Approve => {
@@ -543,40 +931,60 @@ pub fn apply_approval_transition_core(input: ApprovalTransitionInputCore) -> App
                     next_state: input.state,
                     permitted_consumption: false,
                     mutated: false,
+                    permanent_seal: is_permanent_tombstone(input.state),
+                    retains_frozen_payload: retains_payload(input.state),
+                    idempotent_ok: false,
                 }
             }
-            if input.expired || !input.operator_distinct || input.clock_discontinuity || !input.lifecycle_running {
+            if !input.approval_ref_matches
+                || input.expired
+                || !input.operator_distinct
+                || input.clock_discontinuity
+                || !input.lifecycle_running
+            {
                 return ApprovalTransitionResultCore {
                     next_state: .Pending,
                     permitted_consumption: false,
                     mutated: false,
+                    permanent_seal: false,
+                    retains_frozen_payload: true,
+                    idempotent_ok: false,
                 }
             }
-            if !input.policy_and_digest_match {
+            if !input.policy_and_digest_match || !input.credential_matches {
                 return ApprovalTransitionResultCore {
                     next_state: .Invalidated,
                     permitted_consumption: false,
                     mutated: true,
+                    permanent_seal: false,
+                    retains_frozen_payload: false,
+                    idempotent_ok: false,
                 }
             }
-            if !input.allowance_ok {
+            if !input.allowance_ok || !input.risk_headroom_ok {
                 return ApprovalTransitionResultCore {
                     next_state: .Pending,
                     permitted_consumption: false,
                     mutated: false,
+                    permanent_seal: false,
+                    retains_frozen_payload: true,
+                    idempotent_ok: false,
                 }
             }
             ApprovalTransitionResultCore {
                 next_state: .Consumed,
                 permitted_consumption: true,
                 mutated: true,
+                permanent_seal: false,
+                retains_frozen_payload: false,
+                idempotent_ok: false,
             }
         },
     }
 }
 
 /// Linear capability representing a verified, durable pending operator approval ready for a
-/// single atomic decision (`approve`, `deny`, `invalidate`, or `expire`). Must be consumed once.
+/// single atomic decision (`approve`, `deny`, `withdraw`, `invalidate`, or `expire`).
 pub linear struct PendingApproval {
     pub caller_uid: u32,
     pub revision: u32,
@@ -614,6 +1022,11 @@ pub fn PendingApproval.deny(move pending: PendingApproval, operator_uid: u32) ->
     ApprovalOutcome { final_state: .Denied, operator_uid: .Some(operator_uid) }
 }
 
+pub fn PendingApproval.withdraw(move pending: PendingApproval) -> ApprovalOutcome {
+    let PendingApproval { .. } = move pending
+    ApprovalOutcome { final_state: .Withdrawn, operator_uid: .None }
+}
+
 pub fn PendingApproval.invalidate(move pending: PendingApproval) -> ApprovalOutcome {
     let PendingApproval { .. } = move pending
     ApprovalOutcome { final_state: .Invalidated, operator_uid: .None }
@@ -621,7 +1034,7 @@ pub fn PendingApproval.invalidate(move pending: PendingApproval) -> ApprovalOutc
 
 pub fn PendingApproval.expire(move pending: PendingApproval) -> ApprovalOutcome {
     let PendingApproval { .. } = move pending
-    ApprovalOutcome { final_state: .Pending, operator_uid: .None }
+    ApprovalOutcome { final_state: .Expired, operator_uid: .None }
 }
 
 pub fn ApprovedDispatch.into_write_ticket(move ad: ApprovedDispatch) -> WriteTicket {

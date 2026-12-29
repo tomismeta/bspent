@@ -1,0 +1,739 @@
+namespace bspent.core.selector
+
+@derive(Eq, Show)
+pub enum PointerError {
+    Empty,
+    MissingLeadingSlash,
+    InvalidEscape(str),
+    DepthExceeded,
+}
+
+@derive(Eq, Show)
+pub struct CompiledPointer {
+    pub canonical: str,
+    pub tokens: Vec<str>,
+}
+
+pub fn escape_rfc6901_token(token: str) -> str {
+    let bs: [u8] = token
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b == '~' {
+            out.push_str("~0")
+        } else if b == '/' {
+            out.push_str("~1")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => token.clone() }
+}
+
+pub fn unescape_rfc6901_token(raw: str) -> str fails { PointerError } {
+    let bs: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    loop (i: u64 = 0u64) {
+        if i >= bs.len() { break }
+        if bs[i] == '~' {
+            if i + 1u64 >= bs.len() {
+                fail PointerError.InvalidEscape("trailing '~' in JSON pointer token")
+            }
+            let nxt: u8 = bs[i + 1u64]
+            if nxt == '0' {
+                out.push_byte('~')
+                continue(i + 2u64)
+            } else if nxt == '1' {
+                out.push_byte('/')
+                continue(i + 2u64)
+            } else {
+                fail PointerError.InvalidEscape("invalid escape sequence in JSON pointer token (only ~0 and ~1 allowed)")
+            }
+        }
+        out.push_byte(bs[i])
+        continue(i + 1u64)
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail PointerError.InvalidEscape("non-UTF-8 JSON pointer token"),
+    }
+}
+
+priv fn canonical_from_tokens(tokens: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(tokens.len() * 12u64)
+    for i in 0u64..tokens.len() {
+        out.push_byte('/')
+        out.push_str(escape_rfc6901_token(tokens[i]))
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "/" }
+}
+
+priv fn parse_array_index(token: str) -> Option<u64> {
+    let bs: [u8] = token
+    if bs.len() == 0u64 { return .None }
+    if bs.len() > 1u64 && bs[0u64] == '0' { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b < '0' || b > '9' { return .None }
+        if acc > (std.u64.MAX - 9u64) / 10u64 { return .None }
+        acc = acc * 10u64 + (b - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+pub fn CompiledPointer.compile(pointer: str) -> CompiledPointer fails { PointerError } {
+    if pointer.len() == 0u64 { fail .Empty }
+    let pb: [u8] = pointer
+    if pb[0u64] != '/' { fail .MissingLeadingSlash }
+    let rest: str = pointer[1u64..pointer.len()].clone()
+    let raw_parts: Vec<str> = rest.split("/")
+    let tokens: Vec<str> = Vec.with_capacity(raw_parts.len())
+    for i in 0u64..raw_parts.len() {
+        tokens.push(unescape_rfc6901_token(raw_parts[i])?)
+    }
+    if tokens.len() > bspent.core.json_strict.MAX_JSON_DEPTH {
+        fail .DepthExceeded
+    }
+    let canonical: str = canonical_from_tokens(tokens.view_of())
+    CompiledPointer { canonical, tokens }
+}
+
+pub fn CompiledPointer.compile_request_selector(raw: str) -> CompiledPointer fails { PointerError } {
+    if raw.len() == 0u64 { fail .Empty }
+    let rb: [u8] = raw
+    if rb[0u64] == '/' {
+        return CompiledPointer.compile(raw)?
+    }
+    let tokens: Vec<str> = [raw.clone()]
+    let canonical: str = canonical_from_tokens(tokens.view_of())
+    CompiledPointer { canonical, tokens }
+}
+
+pub fn CompiledPointer.root_key(p: CompiledPointer) -> str {
+    p.tokens[0u64].clone()
+}
+
+pub fn CompiledPointer.is_nested(p: CompiledPointer) -> bool {
+    p.tokens.len() > 1u64
+}
+
+pub fn CompiledPointer.select_object_only(p: CompiledPointer, root: std.json.Value) -> Option<std.json.Value> {
+    let cur: std.json.Value = root.clone()
+    for i in 0u64..p.tokens.len() {
+        if !(cur is std.json.Value.Object { .. }) { return .None }
+        let .Some(next) = cur.get_view(p.tokens[i]) else { return .None }
+        cur = next.to_owned()
+    }
+    .Some(cur)
+}
+
+pub fn CompiledPointer.select_response(p: CompiledPointer, root: std.json.Value) -> Option<std.json.Value> {
+    let cur: std.json.Value = root.clone()
+    for i in 0u64..p.tokens.len() {
+        let tok: str = p.tokens[i]
+        match cur {
+            std.json.Value.Object { .. } => {
+                let .Some(next) = cur.get_view(tok) else { return .None }
+                cur = next.to_owned()
+            },
+            std.json.Value.List { items } => {
+                let .Some(idx) = parse_array_index(tok) else { return .None }
+                if idx >= items.len() { return .None }
+                cur = items[idx].clone()
+            },
+            _ => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+@derive(Eq, Show)
+pub enum ObjectTreeError {
+    InvalidPointer { selector: str, error: PointerError },
+    DuplicateSelector { canonical: str },
+    ParentLeafCollision { parent: str, child: str },
+    RootNotAllowed { root: str, selector: str },
+    StaticBodyOverlap { root: str, selector: str },
+    NestedForbiddenOnForm { selector: str },
+}
+
+@derive(Eq, Show)
+pub enum ClosedValidationError {
+    ExpectedObject { path: str },
+    ExpectedScalar { path: str },
+    UndeclaredField { path: str },
+    MissingRequiredLeaf { path: str },
+}
+
+@derive(Eq, Show)
+pub struct SelectorSpec {
+    pub raw: str,
+    pub required: bool,
+    pub reject_duplicate: bool,
+}
+
+@derive(Eq, Show)
+priv struct LeafSpec {
+    pub canonical: str,
+    pub tokens: Vec<str>,
+    pub required: bool,
+}
+
+/// Arena-free flat representation of a closed nested selector tree:
+/// stores compiled leaf paths and precomputed parent-branch -> allowed-child-key sets.
+@derive(Eq, Show)
+pub struct CompiledObjectTree {
+    priv leaves: Vec<LeafSpec>,
+    priv nested_roots: std.BTreeSet<str>,
+    pub selectors: Vec<CompiledPointer>,
+}
+
+pub fn CompiledObjectTree.empty() -> CompiledObjectTree {
+    CompiledObjectTree {
+        leaves: [],
+        nested_roots: std.BTreeSet.new<str>(),
+        selectors: [],
+    }
+}
+
+priv fn tokens_prefix_equal(a: [str], b: [str], n: u64) -> bool {
+    for i in 0u64..n {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+pub fn CompiledObjectTree.compile(
+    specs: [SelectorSpec],
+    body_allowed: std.BTreeSet<str>,
+    static_body_roots: std.BTreeSet<str>,
+    is_form_urlencoded: bool,
+) -> CompiledObjectTree fails { ObjectTreeError } {
+    let leaves: Vec<LeafSpec> = []
+    let selectors: Vec<CompiledPointer> = []
+    let nested_roots: std.BTreeSet<str> = std.BTreeSet.new<str>()
+
+    for si in 0u64..specs.len() {
+        let sp = specs[si]
+        let ptr: CompiledPointer = try {
+            CompiledPointer.compile_request_selector(sp.raw)?
+        } catch {
+            e => fail ObjectTreeError.InvalidPointer { selector: sp.raw.clone(), error: e },
+        }
+        if is_form_urlencoded && ptr.is_nested() {
+            fail ObjectTreeError.NestedForbiddenOnForm { selector: sp.raw.clone() }
+        }
+        let root: str = ptr.root_key()
+        if static_body_roots.contains(root) {
+            fail ObjectTreeError.StaticBodyOverlap { root, selector: sp.raw.clone() }
+        }
+        if !body_allowed.contains(root) {
+            fail ObjectTreeError.RootNotAllowed { root, selector: sp.raw.clone() }
+        }
+
+        let dup_idx: Option<u64> = .None
+        for li in 0u64..leaves.len() {
+            let ex = leaves[li]
+            if ex.canonical == ptr.canonical {
+                dup_idx = .Some(li)
+                break
+            }
+            let min_len: u64 = if ex.tokens.len() < ptr.tokens.len() { ex.tokens.len() } else { ptr.tokens.len() }
+            if tokens_prefix_equal(ex.tokens.view_of(), ptr.tokens.view_of(), min_len) {
+                if ex.tokens.len() < ptr.tokens.len() {
+                    fail ObjectTreeError.ParentLeafCollision { parent: ex.canonical.clone(), child: ptr.canonical.clone() }
+                } else {
+                    fail ObjectTreeError.ParentLeafCollision { parent: ptr.canonical.clone(), child: ex.canonical.clone() }
+                }
+            }
+        }
+        match dup_idx {
+            .Some(idx) => {
+                if sp.reject_duplicate {
+                    fail ObjectTreeError.DuplicateSelector { canonical: ptr.canonical.clone() }
+                }
+                if sp.required {
+                    leaves[idx].required = true
+                }
+            },
+            .None => {
+                if ptr.is_nested() {
+                    let _ = nested_roots.insert(root)
+                }
+                leaves.push(LeafSpec {
+                    canonical: ptr.canonical.clone(),
+                    tokens: ptr.tokens.clone(),
+                    required: sp.required,
+                })
+                selectors.push(ptr)
+            },
+        }
+    }
+    if selectors.len() > 1u64 {
+        std.sort.sort_by_key(mut selectors.items.slice_mut(0u64, selectors.len()), |p| p.canonical.clone())
+    }
+    CompiledObjectTree { leaves, nested_roots, selectors }
+}
+
+pub fn CompiledObjectTree.owns_nested_root(t: CompiledObjectTree, root_key: str) -> bool {
+    t.nested_roots.contains(root_key)
+}
+
+priv fn validate_prefix_node(
+    leaves: [LeafSpec],
+    prefix: [str],
+    val: std.json.Value,
+    path_str: str,
+    mut extracted: Vec<(str, std.json.Value)>,
+) fails { ClosedValidationError } {
+    let depth: u64 = prefix.len()
+    // Check if prefix is an exact leaf
+    for i in 0u64..leaves.len() {
+        if leaves[i].tokens.len() == depth && tokens_prefix_equal(leaves[i].tokens.view_of(), prefix, depth) {
+            if (val is std.json.Value.Null) || val.is_object() || val.is_array() {
+                fail ClosedValidationError.ExpectedScalar { path: path_str.clone() }
+            }
+            extracted.push((leaves[i].canonical.clone(), val.clone()))
+            return
+        }
+    }
+    // Otherwise prefix is an owned branch: must be a JSON object with no undeclared children.
+    let std.json.Value.Object { keys, .. } = val else {
+        fail ClosedValidationError.ExpectedObject { path: path_str.clone() }
+    }
+    let child_keys: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let child_list: Vec<str> = []
+    for i in 0u64..leaves.len() {
+        if leaves[i].tokens.len() > depth && tokens_prefix_equal(leaves[i].tokens.view_of(), prefix, depth) {
+            let ck: str = leaves[i].tokens[depth].clone()
+            if child_keys.insert(ck.clone()) {
+                child_list.push(ck)
+            }
+        }
+    }
+    for ki in 0u64..keys.len() {
+        let k: str = keys[ki]
+        if !child_keys.contains(k) {
+            fail ClosedValidationError.UndeclaredField { path: "${path_str}/${escape_rfc6901_token(k)}" }
+        }
+    }
+    for ci in 0u64..child_list.len() {
+        let ck: str = child_list[ci]
+        let cpath: str = "${path_str}/${escape_rfc6901_token(ck)}"
+        let next_prefix: Vec<str> = Vec.with_capacity(depth + 1u64)
+        for pi in 0u64..depth { next_prefix.push(prefix[pi].clone()) }
+        next_prefix.push(ck.clone())
+        match val.get_view(ck) {
+            .Some(cval) => validate_prefix_node(leaves, next_prefix.view_of(), cval.to_owned(), cpath, mut extracted)?,
+            .None => ensure_no_required_under(leaves, next_prefix.view_of())?,
+        }
+    }
+}
+
+priv fn ensure_no_required_under(leaves: [LeafSpec], prefix: [str]) fails { ClosedValidationError } {
+    let depth: u64 = prefix.len()
+    for i in 0u64..leaves.len() {
+        if leaves[i].required
+            && leaves[i].tokens.len() >= depth
+            && tokens_prefix_equal(leaves[i].tokens.view_of(), prefix, depth)
+        {
+            fail ClosedValidationError.MissingRequiredLeaf { path: leaves[i].canonical.clone() }
+        }
+    }
+}
+
+pub fn CompiledObjectTree.validate_and_extract(
+    t: CompiledObjectTree,
+    body_obj: std.json.Value,
+) -> Vec<(str, std.json.Value)> fails { ClosedValidationError } {
+    let extracted: Vec<(str, std.json.Value)> = []
+    let root_seen: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let roots: Vec<str> = []
+    for i in 0u64..t.leaves.len() {
+        let rk: str = t.leaves[i].tokens[0u64].clone()
+        if root_seen.insert(rk.clone()) {
+            roots.push(rk)
+        }
+    }
+    for ri in 0u64..roots.len() {
+        let rk: str = roots[ri]
+        let rpath: str = "/${escape_rfc6901_token(rk)}"
+        let pref: Vec<str> = [rk.clone()]
+        match body_obj.get_view(rk) {
+            .Some(v) => validate_prefix_node(t.leaves.view_of(), pref.view_of(), v.to_owned(), rpath, mut extracted)?,
+            .None => ensure_no_required_under(t.leaves.view_of(), pref.view_of())?,
+        }
+    }
+    extracted
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub enum StructuredParamKind {
+    Flat,
+    Bracketed,
+    Dotted,
+    TrailingArray,
+}
+
+@derive(Eq, Show)
+pub struct ParsedParamName {
+    pub raw: str,
+    pub root: str,
+    pub kind: StructuredParamKind,
+    pub segments: Vec<str>,
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_root_ident_segment(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > 64u64 { return false }
+    if !(is_ascii_alpha(bs[0u64]) || bs[0u64] == '_') { return false }
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if !(is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+priv fn is_ident_segment(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len() == 0u64 || bs.len() > 64u64 { return false }
+    if !(is_ascii_alnum(bs[0u64]) || bs[0u64] == '_') { return false }
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if !(is_ascii_alnum(b) || b == '_' || b == '-') { return false }
+    }
+    true
+}
+
+pub fn parse_structured_param_name(name: str) -> Result<ParsedParamName, str> {
+    let bs: [u8] = name
+    if bs.len() == 0u64 || bs.len() > 128u64 {
+        return .Err("parameter name '${name}' length out of bounds (1..=128)")
+    }
+    for i in 0u64..bs.len() {
+        if bs[i] <= 0x20u8 || bs[i] >= 0x7fu8 {
+            return .Err("parameter name '${name}' contains forbidden whitespace or non-ASCII characters")
+        }
+    }
+    if name.contains("[") || name.contains("]") {
+        if name.contains(".") {
+            return .Err("parameter name '${name}' cannot mix dotted and bracketed notation")
+        }
+        let first_l: Option<u64> = for i in 0u64..bs.len() {
+            if bs[i] == '[' { break .Some(i) }
+        } else {
+            .None
+        }
+        let .Some(fl) = first_l else {
+            return .Err("unbalanced ']' in parameter name '${name}'")
+        }
+        let root: str = name[0u64..fl].clone()
+        if !is_root_ident_segment(root) {
+            return .Err("invalid root segment '${root}' in parameter name '${name}'")
+        }
+        let pos: u64 = fl
+        let segments: Vec<str> = [root.clone()]
+        let trailing_array: bool = false
+        while pos < bs.len() {
+            if trailing_array {
+                return .Err("empty '[]' may only appear at the end of parameter name '${name}'")
+            }
+            if bs[pos] != '[' {
+                return .Err("unexpected characters between bracket segments in '${name}'")
+            }
+            let close_opt: Option<u64> = for j in (pos + 1u64)..bs.len() {
+                if bs[j] == ']' { break .Some(j) }
+            } else {
+                .None
+            }
+            let .Some(ci) = close_opt else {
+                return .Err("unbalanced '[' in parameter name '${name}'")
+            }
+            let inner: str = name[(pos + 1u64)..ci].clone()
+            if inner.contains("[") {
+                return .Err("nested '[' in parameter name '${name}'")
+            }
+            if inner.len() == 0u64 {
+                trailing_array = true
+            } else {
+                if !is_ident_segment(inner) {
+                    return .Err("invalid bracket segment '${inner}' in parameter name '${name}'")
+                }
+                segments.push(inner)
+            }
+            pos = ci + 1u64
+        }
+        let kind: StructuredParamKind = if trailing_array { .TrailingArray } else { .Bracketed }
+        return .Ok(ParsedParamName { raw: name.clone(), root, kind, segments })
+    }
+    if name.contains(".") {
+        let parts: Vec<str> = name.split(".")
+        if parts.len() < 2u64 {
+            return .Err("invalid dotted parameter name '${name}'")
+        }
+        let segments: Vec<str> = Vec.with_capacity(parts.len())
+        for i in 0u64..parts.len() {
+            let ok: bool = if i == 0u64 { is_root_ident_segment(parts[i]) } else { is_ident_segment(parts[i]) }
+            if !ok {
+                return .Err("invalid dotted segment '${parts[i]}' in parameter name '${name}'")
+            }
+            segments.push(parts[i].clone())
+        }
+        let root: str = segments[0u64].clone()
+        return .Ok(ParsedParamName { raw: name.clone(), root, kind: .Dotted, segments })
+    }
+    if !is_root_ident_segment(name) {
+        return .Err("invalid parameter name '${name}'")
+    }
+    .Ok(ParsedParamName {
+        raw: name.clone(),
+        root: name.clone(),
+        kind: .Flat,
+        segments: [name.clone()],
+    })
+}
+
+pub fn validate_path_placeholder_name(name: str) -> Result<(), str> {
+    let bs: [u8] = name
+    if bs.len() == 0u64 || bs.len() > 64u64 {
+        return .Err("path placeholder '${name}' length out of bounds (1..=64)")
+    }
+    if !(is_ascii_alpha(bs[0u64]) || bs[0u64] == '_') {
+        return .Err("path placeholder '${name}' must start with ASCII letter or '_'")
+    }
+    if bs[bs.len() - 1u64] == '-' {
+        return .Err("path placeholder '${name}' cannot end with '-'")
+    }
+    let prev_hyphen: bool = false
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if !(is_ascii_alnum(b) || b == '_' || b == '-') {
+            return .Err("path placeholder '${name}' contains invalid character")
+        }
+        if b == '-' {
+            if prev_hyphen {
+                return .Err("path placeholder '${name}' cannot contain consecutive '--'")
+            }
+            prev_hyphen = true
+        } else {
+            prev_hyphen = false
+        }
+    }
+    .Ok(())
+}
+
+priv fn ascii_eq_ci(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() { return false }
+    for i in 0u64..ab.len() {
+        let ca: u8 = if ab[i] >= 'A' && ab[i] <= 'Z' { ab[i] + 32u8 } else { ab[i] }
+        let cb: u8 = if bb[i] >= 'A' && bb[i] <= 'Z' { bb[i] + 32u8 } else { bb[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn check_structured_param_collisions(
+    names: [ParsedParamName],
+    query_auth_name: Option<str>,
+) -> Result<(), str> {
+    let qa_root_opt: Option<str> = match query_auth_name {
+        .Some(qa) => match parse_structured_param_name(qa) {
+            .Ok(qp) => .Some(qp.root),
+            .Err(_) => .None,
+        },
+        .None => .None,
+    }
+    if query_auth_name is .Some(qa) {
+        for i in 0u64..names.len() {
+            let p = names[i]
+            let hit_root: bool = ascii_eq_ci(p.raw, qa) || ascii_eq_ci(p.root, qa)
+            let hit_parsed: bool = match qa_root_opt {
+                .Some(qr) => ascii_eq_ci(p.root, qr) || ascii_eq_ci(p.raw, qr),
+                .None => false,
+            }
+            if hit_root || hit_parsed {
+                return .Err("parameter '${p.raw}' collides with target.auth.query_param_name '${qa}'")
+            }
+        }
+    }
+    for i in 0u64..names.len() {
+        for j in (i + 1u64)..names.len() {
+            let a = names[i]
+            let b = names[j]
+            if a.raw == b.raw { continue }
+            if a.segments == b.segments {
+                return .Err("scalar/container parameter collision between '${a.raw}' and '${b.raw}'")
+            }
+            let min_len: u64 = if a.segments.len() < b.segments.len() { a.segments.len() } else { b.segments.len() }
+            if a.segments.len() != b.segments.len() && tokens_prefix_equal(a.segments.view_of(), b.segments.view_of(), min_len) {
+                return .Err("scalar/container parameter collision between '${a.raw}' and '${b.raw}'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+pub fn check_form_param_collisions(names: [ParsedParamName]) -> Result<(), str> {
+    check_structured_param_collisions(names, .None)?
+    for i in 0u64..names.len() {
+        for j in (i + 1u64)..names.len() {
+            let a = names[i]
+            let b = names[j]
+            if a.raw == b.raw { continue }
+            if a.raw.replace(".", "_") == b.raw.replace(".", "_") {
+                return .Err("ambiguous dot/underscore form parameter alias between '${a.raw}' and '${b.raw}'")
+            }
+        }
+    }
+    .Ok(())
+}
+
+@derive(Eq, Show)
+pub struct CompiledRefusalAssertion {
+    pub pointer: CompiledPointer,
+    pub expected: std.json.Value,
+    pub expected_canonical: str,
+}
+
+@derive(Eq, Show)
+pub struct CompiledRefusalContract {
+    pub statuses: Vec<u16>,
+    pub assertions: Vec<CompiledRefusalAssertion>,
+}
+
+pub fn CompiledRefusalContract.compile(
+    statuses: [u16],
+    assert_entries: [(str, std.json.Value)],
+) -> Result<CompiledRefusalContract, str> {
+    if statuses.len() == 0u64 {
+        return .Err("refusal.statuses must contain 402")
+    }
+    let out_statuses: Vec<u16> = Vec.with_capacity(statuses.len())
+    let seen: std.BTreeSet<u16> = std.BTreeSet.new<u16>()
+    for i in 0u64..statuses.len() {
+        let code: u16 = statuses[i]
+        if !bspent.core.policy.is_allowed_refusal_http_status(code) {
+            return .Err("refusal.statuses only permits HTTP 402 (found ${code})")
+        }
+        if !seen.insert(code) {
+            return .Err("duplicate status code ${code} in refusal.statuses")
+        }
+        out_statuses.push(code)
+    }
+    if assert_entries.len() == 0u64 {
+        return .Err("refusal.assert_json must contain at least one exact scalar assertion")
+    }
+    let assertions: Vec<CompiledRefusalAssertion> = Vec.with_capacity(assert_entries.len())
+    for i in 0u64..assert_entries.len() {
+        let ptr_s: str = assert_entries[i].0
+        let exp = assert_entries[i].1
+        let compiled: CompiledPointer = match try CompiledPointer.compile(ptr_s) {
+            .Ok(p) => p,
+            .Err(e) => return .Err("invalid refusal.assert_json pointer '${ptr_s}': ${e}"),
+        }
+        if (exp is std.json.Value.Null) || exp.is_object() || exp.is_array() {
+            return .Err("refusal.assert_json '${ptr_s}' must assert a non-null scalar (string, integer, or boolean)")
+        }
+        if exp.is_number() && (bspent.core.json_strict.strict_i64(exp) is .None) {
+            return .Err("refusal.assert_json '${ptr_s}' numeric assertion must be an exact 64-bit integer")
+        }
+        assertions.push(CompiledRefusalAssertion {
+            pointer: compiled,
+            expected: exp.clone(),
+            expected_canonical: bspent.core.json_strict.canonical_json(exp),
+        })
+    }
+    if assertions.len() > 1u64 {
+        std.sort.sort_by_key(mut assertions.items.slice_mut(0u64, assertions.len()), |a| a.pointer.canonical.clone())
+    }
+    for i in 0u64..assertions.len() {
+        for j in (i + 1u64)..assertions.len() {
+            let a = assertions[i].pointer.tokens.view_of()
+            let b = assertions[j].pointer.tokens.view_of()
+            let min_len: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+            if tokens_prefix_equal(a, b, min_len) {
+                return .Err("contradictory or duplicate refusal.assert_json pointers '${assertions[i].pointer.canonical}' and '${assertions[j].pointer.canonical}'")
+            }
+        }
+    }
+    .Ok(CompiledRefusalContract { statuses: out_statuses, assertions })
+}
+
+pub fn CompiledRefusalContract.matches_response(
+    c: CompiledRefusalContract,
+    status: u16,
+    decoded_body: std.json.Value,
+) -> bool {
+    let status_ok: bool = for i in 0u64..c.statuses.len() {
+        if c.statuses[i] == status { break true }
+    } else {
+        false
+    }
+    if !status_ok || !decoded_body.is_object() {
+        return false
+    }
+    for i in 0u64..c.assertions.len() {
+        let a = c.assertions[i]
+        let .Some(actual) = a.pointer.select_response(decoded_body) else {
+            return false
+        }
+        match bspent.core.json_strict.strict_i64(a.expected) {
+            .Some(exp_i) => {
+                if bspent.core.json_strict.strict_i64(actual) != .Some(exp_i) {
+                    return false
+                }
+            },
+            .None => {
+                if bspent.core.json_strict.canonical_json(actual) != a.expected_canonical {
+                    return false
+                }
+            },
+        }
+    }
+    true
+}
+
+pub fn is_credential_shaped_header_name(name: str) -> bool {
+    let bs: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bs.len())
+    for i in 0u64..bs.len() {
+        let b: u8 = bs[i]
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else if b == '_' {
+            out.push_byte('-')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let norm: str = match try std.bytes.Bytes.into_str(move out) {
+        .Ok(s) => s,
+        .Err(_) => return false,
+    }
+    norm == "authorization"
+        || norm == "proxy-authorization"
+        || norm == "cookie"
+        || norm == "apikey"
+        || norm == "x-apikey"
+        || norm == "api-key"
+        || norm == "x-api-key"
+        || norm.ends_with("-api-key")
+        || norm.ends_with("-apikey")
+        || norm == "token"
+        || norm.ends_with("-token")
+        || norm == "secret"
+        || norm.ends_with("-secret")
+        || norm == "password"
+        || norm.ends_with("-password")
+        || norm.ends_with("-access-key")
+}

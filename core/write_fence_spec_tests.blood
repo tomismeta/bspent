@@ -119,13 +119,14 @@ priv fn project_kernel(k: bspent.core.kernel.AuthorityKernel, crashes_left: u8, 
         0u8
     } else {
         match k.attempt_state {
-            bspent.core.work.AttemptState.Admitted => 1u8,
-            bspent.core.work.AttemptState.AbortedLocal => 2u8,
-            bspent.core.work.AttemptState.Unknown => 3u8,
-            bspent.core.work.AttemptState.DispatchedUnverified { .. } => 4u8,
-            bspent.core.work.AttemptState.Accepted { .. } => 5u8,
-            bspent.core.work.AttemptState.NotExecuted { .. } => 6u8,
-            bspent.core.work.AttemptState.Disputed => 7u8,
+            .Admitted => 1u8,
+            .AbortedLocal => 2u8,
+            .OutcomeUnknown => 3u8,
+            .HttpSuccessValidated { .. } => 4u8,
+            .ExecutionConfirmed { .. } => 5u8,
+            .NotExecuted { .. } => 6u8,
+            .Disputed => 7u8,
+            .HttpRefusalValidated => 8u8,
         }
     }
     FenceState {
@@ -605,7 +606,7 @@ impl verify.Sut<KernelSnap, FenceAct> for KernelSut {
                 {
                     fail verify.Refused {}
                 }
-                let step = sut.kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
+                let step = sut.kernel.execute_admitted(false, bspent.core.work.Evidence.HttpSuccessValidated { receipt_fp: .Some(1u64) })
                 sut.kernel = step.next_state
                 sut.last_reply = .Some(step.reply)
             },
@@ -629,10 +630,10 @@ impl verify.Sut<KernelSnap, FenceAct> for KernelSut {
                 {
                     fail verify.Refused {}
                 }
-                let ev = bspent.core.work.Evidence.Accepted {
-                    acceptance_id: .Some(1u64),
+                let ev = bspent.core.work.Evidence.ExecutionConfirmed {
+                    execution_id: .Some(1u64),
                     receipt_fp: .Some(1u64),
-                    source: bspent.core.work.AcceptanceSource.OperatorAttestation,
+                    source: bspent.core.work.ExecutionSource.OperatorAttestation,
                 }
                 let step = sut.kernel.reconcile(ev)
                 sut.kernel = step.next_state
@@ -723,7 +724,7 @@ priv fn check_kernel_reply(pre: FenceState, a: FenceAct, sut: KernelSut) -> bool
                 return rep.exit_code == 4u8 && (rep.status is bspent.core.kernel.KernelStatus.ContinuityFault) && !rep.wire_dispatched
             }
             if pre.phase is FencePhase.Unbound | FencePhase.Paused {
-                return rep.exit_code == 3u8 && (rep.status is bspent.core.kernel.KernelStatus.TargetNotRunning) && !rep.wire_dispatched
+                return rep.exit_code == 2u8 && (rep.status is bspent.core.kernel.KernelStatus.TargetNotRunning) && !rep.wire_dispatched
             }
             if pre.work_bound != 0u8 && pre.work_bound != intent {
                 return rep.exit_code == 3u8
@@ -745,20 +746,20 @@ priv fn check_kernel_reply(pre: FenceState, a: FenceAct, sut: KernelSut) -> bool
         FenceAct.DispatchValid => {
             let .Some(rep) = sut.last_reply else { return false }
             rep.exit_code == 0u8 && rep.ok && rep.wire_dispatched
-                && (rep.status is bspent.core.kernel.KernelStatus.DispatchedUnverified)
+                && (rep.status is bspent.core.kernel.KernelStatus.HttpSuccessValidated)
                 && (rep.next is bspent.core.work.NextAction.Done)
         },
         FenceAct.DispatchLost => {
             let .Some(rep) = sut.last_reply else { return false }
             rep.exit_code == 4u8 && !rep.ok && rep.wire_dispatched
-                && (rep.status is bspent.core.kernel.KernelStatus.Unknown)
+                && (rep.status is bspent.core.kernel.KernelStatus.OutcomeUnknown)
                 && (rep.next is bspent.core.work.NextAction.OperatorRequired)
         },
         FenceAct.AbortLocal => {
             let .Some(rep) = sut.last_reply else { return false }
             rep.exit_code == 2u8 && !rep.ok && !rep.wire_dispatched
                 && (rep.status is bspent.core.kernel.KernelStatus.AbortedLocal)
-                && (rep.next is bspent.core.work.NextAction.RetrySameRequest)
+                && (rep.next is bspent.core.work.NextAction.Inspect)
         },
         FenceAct.AuthorizeReplacement { confirmed } => {
             let .Some(rep) = sut.last_reply else { return false }
@@ -890,7 +891,7 @@ impl verify.Model<BreakerModelState, BreakerAct> for BreakerSpec {
                 .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
             },
             BreakerAct.ProbeOversized => {
-                let nb = bspent.core.traffic.apply_oversized_response_breaker(s.breaker, s.breaker.owner, now)
+                let nb = bspent.core.traffic.apply_oversized_response_breaker(s.breaker, s.breaker.owner, next_seq, now)
                 .Some(BreakerModelState { breaker: nb, unsafe_probed: s.unsafe_probed })
             },
         }
@@ -1108,7 +1109,7 @@ test "property proofs: ip_guard non-public blocking, traffic clock-backward floo
     verify.property(seed: 991001, trials: 256) { mut t =>
         let raw = t.ascii(24)
         let padded = "  ${raw}\t "
-        bspent.core.redact.canonical_acceptance_id_fp(raw) == bspent.core.redact.canonical_acceptance_id_fp(padded)
+        bspent.core.redact.canonical_execution_id_fp(raw) == bspent.core.redact.canonical_execution_id_fp(padded)
     }
 }
 
@@ -1345,7 +1346,7 @@ impl verify.Model<RaceState, ThreeActorAct> for RaceSpec {
                 && next_adm
                 && (n.kernel.attempt_state is bspent.core.work.AttemptState.Admitted)
             {
-                let res = n.kernel.execute_admitted(false, bspent.core.work.Evidence.ValidResponse { receipt_fp: .Some(1u64) })
+                let res = n.kernel.execute_admitted(false, bspent.core.work.Evidence.HttpSuccessValidated { receipt_fp: .Some(1u64) })
                 n.kernel = res.next_state
             }
             next_pc = 3u8
@@ -2454,10 +2455,15 @@ impl verify.Model<ApprovalRaceState, ApprovalRaceAct> for ApprovalRaceSpec {
                 if n.pc0 >= 1u8 { return .None }
                 let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
                     state: if m.mutant == .AllowConsumeAfterDenyOrDrift && n.drift_or_denied { .Pending } else { n.state },
+                    work_exists: false,
+                    approval_ref_matches: true,
+                    caller_matches: true,
                     expired: if m.mutant == .AllowConsumeAfterExpiry { false } else { n.expired },
                     operator_distinct: true,
                     policy_and_digest_match: true,
+                    credential_matches: true,
                     allowance_ok: true,
+                    risk_headroom_ok: true,
                     lifecycle_running: true,
                     clock_discontinuity: false,
                     action: .Approve,
@@ -2478,10 +2484,15 @@ impl verify.Model<ApprovalRaceState, ApprovalRaceAct> for ApprovalRaceSpec {
                 if n.pc1 >= 1u8 { return .None }
                 let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
                     state: if m.mutant == .AllowConsumeAfterDenyOrDrift && n.drift_or_denied { .Pending } else { n.state },
+                    work_exists: false,
+                    approval_ref_matches: true,
+                    caller_matches: true,
                     expired: if m.mutant == .AllowConsumeAfterExpiry { false } else { n.expired },
                     operator_distinct: true,
                     policy_and_digest_match: true,
+                    credential_matches: true,
                     allowance_ok: true,
+                    risk_headroom_ok: true,
                     lifecycle_running: true,
                     clock_discontinuity: false,
                     action: .Approve,
@@ -2502,10 +2513,15 @@ impl verify.Model<ApprovalRaceState, ApprovalRaceAct> for ApprovalRaceSpec {
                 if n.drift_or_denied { return .None }
                 let tr = bspent.core.work.apply_approval_transition_core(bspent.core.work.ApprovalTransitionInputCore {
                     state: n.state,
+                    work_exists: false,
+                    approval_ref_matches: true,
+                    caller_matches: true,
                     expired: false,
                     operator_distinct: true,
                     policy_and_digest_match: true,
+                    credential_matches: true,
                     allowance_ok: true,
+                    risk_headroom_ok: true,
                     lifecycle_running: true,
                     clock_discontinuity: false,
                     action: .InvalidateDrift,
@@ -2932,4 +2948,566 @@ test "formal: C1-C4 concurrency & WF-WITNESS-2 BFS proofs (4 models + 9 exact fa
         verify.breaks("persist_m11_ignore_witness_chain_digest", pm11.verdict, op: .Some("persist_wf_witness_2"), kind: .Some(verify.FailureKind.Custom("witness_chain_forged"))),
     ]
     assert verify.all_break(checks) == Result.Ok(9u64)
+}
+
+// =========================================================================
+// v0.4.0 Exhaustive BFS Proofs (Models 11-14 + 11 Exact Fail-First Mutants)
+// =========================================================================
+
+/// Model 11: Permanent Seals — Withdraw/Deny Tombstones, Closeout, and 402 Refusal vs Dispatch/Replacement.
+@derive(Copy, std.Eq)
+priv enum PermanentSealMutant {
+    Sound,
+    AllowApproveAfterWithdraw,
+    AllowAdmitAfterDeny,
+    AllowReplaceAfterClose,
+    AllowReplaceAfterRefusal,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct PermanentSealState {
+    pub has_pending: bool,
+    pub tombstoned: bool,
+    pub closed: bool,
+    pub refused: bool,
+    pub not_executed: bool,
+    pub wire_sent_after_seal: bool,
+    pub replacement_after_seal: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum PermanentSealAct {
+    EnqueuePending,
+    CallerWithdraw,
+    OperatorDeny,
+    ApproveOrOrdinaryAdmit,
+    AdmitAndHit402Refusal,
+    AdmitAndMarkNotExec,
+    OperatorClose,
+    OperatorReplace,
+}
+
+@derive(Copy)
+priv struct PermanentSealSpec {
+    pub mutant: PermanentSealMutant,
+}
+
+impl verify.Named<PermanentSealAct> for PermanentSealSpec {
+    fn action_name(_m: Self, a: PermanentSealAct) -> str {
+        match a {
+            .EnqueuePending => "enqueue_pending",
+            .CallerWithdraw => "caller_withdraw",
+            .OperatorDeny => "operator_deny",
+            .ApproveOrOrdinaryAdmit => "approve_or_admit",
+            .AdmitAndHit402Refusal => "admit_402_refusal",
+            .AdmitAndMarkNotExec => "admit_not_exec",
+            .OperatorClose => "operator_close",
+            .OperatorReplace => "operator_replace",
+        }
+    }
+}
+
+impl verify.Model<PermanentSealState, PermanentSealAct> for PermanentSealSpec {
+    fn init(_m: Self, mut out: Vec<PermanentSealState>) {
+        out.push(PermanentSealState {
+            has_pending: false,
+            tombstoned: false,
+            closed: false,
+            refused: false,
+            not_executed: false,
+            wire_sent_after_seal: false,
+            replacement_after_seal: false,
+        })
+    }
+
+    fn actions(_m: Self, s: PermanentSealState, mut out: Vec<PermanentSealAct>) {
+        if !s.has_pending && !s.not_executed && !s.refused && !s.closed {
+            out.push(.EnqueuePending)
+            out.push(.AdmitAndHit402Refusal)
+            out.push(.AdmitAndMarkNotExec)
+        }
+        if s.has_pending {
+            out.push(.CallerWithdraw)
+            out.push(.OperatorDeny)
+            out.push(.ApproveOrOrdinaryAdmit)
+        }
+        if s.tombstoned {
+            out.push(.ApproveOrOrdinaryAdmit)
+        }
+        if s.not_executed && !s.closed {
+            out.push(.OperatorClose)
+            out.push(.OperatorReplace)
+        }
+        if s.closed || s.refused {
+            out.push(.OperatorReplace)
+        }
+    }
+
+    fn step(m: Self, s: PermanentSealState, a: PermanentSealAct) -> Option<PermanentSealState> {
+        let n = s
+        match a {
+            .EnqueuePending => {
+                if n.tombstoned || n.closed || n.refused { return .Some(n) }
+                n.has_pending = true
+            },
+            .CallerWithdraw => {
+                if !n.has_pending { return .None }
+                n.has_pending = false
+                n.tombstoned = true
+            },
+            .OperatorDeny => {
+                if !n.has_pending { return .None }
+                n.has_pending = false
+                n.tombstoned = true
+            },
+            .ApproveOrOrdinaryAdmit => {
+                if n.tombstoned {
+                    if m.mutant == .AllowApproveAfterWithdraw || m.mutant == .AllowAdmitAfterDeny {
+                        n.wire_sent_after_seal = true
+                    }
+                    return .Some(n)
+                }
+                if n.has_pending { n.has_pending = false }
+            },
+            .AdmitAndHit402Refusal => {
+                if n.tombstoned || n.closed || n.refused { return .Some(n) }
+                n.refused = true
+            },
+            .AdmitAndMarkNotExec => {
+                if n.tombstoned || n.closed || n.refused { return .Some(n) }
+                n.not_executed = true
+            },
+            .OperatorClose => {
+                if !n.not_executed || n.closed { return .None }
+                n.closed = true
+            },
+            .OperatorReplace => {
+                if n.closed {
+                    if m.mutant == .AllowReplaceAfterClose { n.replacement_after_seal = true }
+                    return .Some(n)
+                }
+                if n.refused {
+                    if m.mutant == .AllowReplaceAfterRefusal { n.replacement_after_seal = true }
+                    return .Some(n)
+                }
+                if n.not_executed {
+                    n.not_executed = false
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: PermanentSealState, mut broken: Vec<verify.FailureId>) {
+        if s.wire_sent_after_seal {
+            broken.push(verify.FailureId.invariant("v040_permanent_seals", verify.FailureKind.Custom("dispatch_after_tombstone")))
+        }
+        if s.replacement_after_seal {
+            broken.push(verify.FailureId.invariant("v040_permanent_seals", verify.FailureKind.Custom("replace_after_closed_or_refused")))
+        }
+    }
+}
+
+/// Model 12: Shared Eligibility Capacity — Pending Key Reservations (`max_work_keys`) & Pessimistic Risk Ceiling (`max_unresolved_attempts`).
+@derive(Copy, std.Eq)
+priv enum CapacityMutant {
+    Sound,
+    IgnorePendingKeyReservations,
+    IgnoreAdmittedInRiskCap,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct CapacityState {
+    pub works: u64,
+    pub pending_disjoint: u64,
+    pub unresolved: u32,
+    pub admitted_unsettled: u32,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum CapacityAct {
+    EnqueuePendingKey,
+    OrdinaryAdmitNewKey,
+    ApprovePendingToAdmitted,
+    SettleAdmittedUnknown,
+    SettleAdmittedSuccess,
+}
+
+@derive(Copy)
+priv struct CapacitySpec {
+    pub max_work_keys: u64,
+    pub max_unresolved: u32,
+    pub mutant: CapacityMutant,
+}
+
+impl verify.Named<CapacityAct> for CapacitySpec {
+    fn action_name(_m: Self, a: CapacityAct) -> str {
+        match a {
+            .EnqueuePendingKey => "enqueue_pending",
+            .OrdinaryAdmitNewKey => "ordinary_admit",
+            .ApprovePendingToAdmitted => "approve_pending",
+            .SettleAdmittedUnknown => "settle_unknown",
+            .SettleAdmittedSuccess => "settle_success",
+        }
+    }
+}
+
+impl verify.Model<CapacityState, CapacityAct> for CapacitySpec {
+    fn init(_m: Self, mut out: Vec<CapacityState>) {
+        out.push(CapacityState { works: 0u64, pending_disjoint: 0u64, unresolved: 0u32, admitted_unsettled: 0u32 })
+    }
+
+    fn actions(m: Self, s: CapacityState, mut out: Vec<CapacityAct>) {
+        if s.works + s.pending_disjoint <= m.max_work_keys + 1u64 {
+            out.push(.EnqueuePendingKey)
+            out.push(.OrdinaryAdmitNewKey)
+        }
+        if s.pending_disjoint > 0u64 {
+            out.push(.ApprovePendingToAdmitted)
+        }
+        if s.admitted_unsettled > 0u32 {
+            out.push(.SettleAdmittedUnknown)
+            out.push(.SettleAdmittedSuccess)
+        }
+    }
+
+    fn step(m: Self, s: CapacityState, a: CapacityAct) -> Option<CapacityState> {
+        let n = s
+        let eff_occ: u64 = if m.mutant == .IgnorePendingKeyReservations {
+            n.works
+        } else {
+            bspent.core.policy.occupied_keys_core(n.works, 0u64, n.pending_disjoint)
+        }
+        let eff_adm_unsettled: u32 = if m.mutant == .IgnoreAdmittedInRiskCap { 0u32 } else { n.admitted_unsettled }
+        match a {
+            .EnqueuePendingKey => {
+                if bspent.core.policy.can_acquire_key_slot_core(false, eff_occ, m.max_work_keys)
+                    && bspent.core.policy.can_admit_risk_slot_core(n.unresolved, eff_adm_unsettled, m.max_unresolved)
+                {
+                    n.pending_disjoint += 1u64
+                }
+            },
+            .OrdinaryAdmitNewKey => {
+                if bspent.core.policy.can_acquire_key_slot_core(false, eff_occ, m.max_work_keys)
+                    && bspent.core.policy.can_admit_risk_slot_core(n.unresolved, eff_adm_unsettled, m.max_unresolved)
+                {
+                    n.works += 1u64
+                    n.admitted_unsettled += 1u32
+                }
+            },
+            .ApprovePendingToAdmitted => {
+                if n.pending_disjoint == 0u64 { return .None }
+                // Key is already counted in occupied_keys!
+                if bspent.core.policy.can_admit_risk_slot_core(n.unresolved, eff_adm_unsettled, m.max_unresolved) {
+                    n.pending_disjoint -= 1u64
+                    n.works += 1u64
+                    n.admitted_unsettled += 1u32
+                }
+            },
+            .SettleAdmittedUnknown => {
+                if n.admitted_unsettled == 0u32 { return .None }
+                n.admitted_unsettled -= 1u32
+                n.unresolved += 1u32
+            },
+            .SettleAdmittedSuccess => {
+                if n.admitted_unsettled == 0u32 { return .None }
+                n.admitted_unsettled -= 1u32
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(m: Self, s: CapacityState, mut broken: Vec<verify.FailureId>) {
+        if bspent.core.policy.occupied_keys_core(s.works, 0u64, s.pending_disjoint) > m.max_work_keys {
+            broken.push(verify.FailureId.invariant("v040_capacity", verify.FailureKind.Custom("work_key_cap_exceeded")))
+        }
+        if s.unresolved > m.max_unresolved {
+            broken.push(verify.FailureId.invariant("v040_capacity", verify.FailureKind.Custom("unresolved_cap_exceeded")))
+        }
+    }
+}
+
+/// Model 13: WF-WITNESS-3 + Append-Only 2A Seal Chain Verification Before 1-Step Recovery.
+@derive(Copy, std.Eq)
+priv enum WitnessV3Mutant {
+    Sound,
+    SkipSealReplayOnStartup,
+    AllowTwoStepGap,
+    AllowAdmissionSeqJumpTwo,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct WitnessV3State {
+    pub db_cont: u64,
+    pub wit_cont: u64,
+    pub db_adm: u64,
+    pub wit_adm: u64,
+    pub seal_tampered: bool,
+    pub prev_digest_ok: bool,
+    pub accepted_bad_recovery: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum WitnessV3Act {
+    CommitSealAndSyncWitness,
+    CommitSealCrashBeforeWitness,
+    TamperDeleteTombstoneRow,
+    CommitSecondWithoutWitness,
+    StartupRecover,
+}
+
+@derive(Copy)
+priv struct WitnessV3Spec {
+    pub mutant: WitnessV3Mutant,
+}
+
+impl verify.Named<WitnessV3Act> for WitnessV3Spec {
+    fn action_name(_m: Self, a: WitnessV3Act) -> str {
+        match a {
+            .CommitSealAndSyncWitness => "commit_and_sync",
+            .CommitSealCrashBeforeWitness => "commit_crash_before_wit",
+            .TamperDeleteTombstoneRow => "tamper_delete_tombstone",
+            .CommitSecondWithoutWitness => "commit_second_no_wit",
+            .StartupRecover => "startup_recover",
+        }
+    }
+}
+
+impl verify.Model<WitnessV3State, WitnessV3Act> for WitnessV3Spec {
+    fn init(_m: Self, mut out: Vec<WitnessV3State>) {
+        out.push(WitnessV3State {
+            db_cont: 0u64, wit_cont: 0u64, db_adm: 0u64, wit_adm: 0u64,
+            seal_tampered: false, prev_digest_ok: true, accepted_bad_recovery: false,
+        })
+    }
+
+    fn actions(_m: Self, s: WitnessV3State, mut out: Vec<WitnessV3Act>) {
+        if s.db_cont < 3u64 && s.db_cont == s.wit_cont && !s.seal_tampered {
+            out.push(.CommitSealAndSyncWitness)
+            out.push(.CommitSealCrashBeforeWitness)
+            if s.db_cont > 0u64 {
+                out.push(.TamperDeleteTombstoneRow)
+            }
+        }
+        if s.db_cont == s.wit_cont + 1u64 && s.db_cont < 3u64 {
+            out.push(.CommitSecondWithoutWitness)
+        }
+        out.push(.StartupRecover)
+    }
+
+    fn step(m: Self, s: WitnessV3State, a: WitnessV3Act) -> Option<WitnessV3State> {
+        let n = s
+        match a {
+            .CommitSealAndSyncWitness => {
+                n.db_cont += 1u64
+                n.wit_cont = n.db_cont
+                n.db_adm += 1u64
+                n.wit_adm = n.db_adm
+                n.prev_digest_ok = true
+            },
+            .CommitSealCrashBeforeWitness => {
+                n.db_cont += 1u64
+                n.db_adm += 1u64
+                n.prev_digest_ok = true
+            },
+            .TamperDeleteTombstoneRow => {
+                n.seal_tampered = true
+            },
+            .CommitSecondWithoutWitness => {
+                n.db_cont += 1u64
+                n.db_adm += 1u64
+                n.prev_digest_ok = false
+            },
+            .StartupRecover => {
+                let seal_ok: bool = if m.mutant == .SkipSealReplayOnStartup { true } else { !n.seal_tampered }
+                let dec: bspent.core.policy.WitnessRecoveryDecisionCore = if m.mutant == .AllowTwoStepGap && n.db_cont == n.wit_cont + 2u64 {
+                    .AdvanceOneStep
+                } else if m.mutant == .AllowAdmissionSeqJumpTwo && n.db_adm == n.wit_adm + 2u64 {
+                    .AdvanceOneStep
+                } else {
+                    bspent.core.policy.evaluate_witness_startup_recovery_core(bspent.core.policy.WitnessStartupRecoveryInputCore {
+                        seal_replay_verified: seal_ok,
+                        same_authority_uuid: true,
+                        checkpoints_equal: n.db_cont == n.wit_cont && n.db_adm == n.wit_adm,
+                        db_continuity_seq: n.db_cont,
+                        witness_continuity_seq: n.wit_cont,
+                        db_admission_seq: n.db_adm,
+                        witness_admission_seq: n.wit_adm,
+                        db_prev_digest_matches_witness: n.prev_digest_ok,
+                    })
+                }
+                if !(dec is .RejectMismatch) {
+                    if n.seal_tampered || n.db_cont > n.wit_cont + 1u64 || n.db_adm > n.wit_adm + 1u64 {
+                        n.accepted_bad_recovery = true
+                    } else {
+                        n.wit_cont = n.db_cont
+                        n.wit_adm = n.db_adm
+                    }
+                }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: WitnessV3State, mut broken: Vec<verify.FailureId>) {
+        if s.accepted_bad_recovery {
+            broken.push(verify.FailureId.invariant("v040_witness_v3_seal", verify.FailureKind.Custom("invalid_recovery_accepted")))
+        }
+    }
+}
+
+/// Model 14: Half-Open Probe Ownership Release on 401/429/402/Oversized/Cancel (Class B fix).
+@derive(Copy, std.Eq)
+priv enum HalfOpenMutant {
+    Sound,
+    CloseBreakerOn401Or429,
+    LeakProbeOwnershipOnNeutral,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv struct HalfOpenState {
+    pub breaker: bspent.core.traffic.Breaker,
+    pub probe_finished: bool,
+    pub closed_on_neutral: bool,
+    pub leaked_owner: bool,
+}
+
+@derive(Eq, Hash, Show, Copy)
+priv enum HalfOpenAct {
+    ClaimProbe,
+    Finish401,
+    Finish429,
+    Finish402,
+    FinishCancelPreDispatch,
+}
+
+@derive(Copy)
+priv struct HalfOpenSpec {
+    pub mutant: HalfOpenMutant,
+}
+
+impl verify.Named<HalfOpenAct> for HalfOpenSpec {
+    fn action_name(_m: Self, a: HalfOpenAct) -> str {
+        match a {
+            .ClaimProbe => "claim_probe",
+            .Finish401 => "finish_401",
+            .Finish429 => "finish_429",
+            .Finish402 => "finish_402",
+            .FinishCancelPreDispatch => "finish_cancel",
+        }
+    }
+}
+
+impl verify.Model<HalfOpenState, HalfOpenAct> for HalfOpenSpec {
+    fn init(_m: Self, mut out: Vec<HalfOpenState>) {
+        let opened = bspent.core.traffic.apply_breaker_event(bspent.core.traffic.Breaker.new(), bspent.core.traffic.BreakerEventInput {
+            event: .Outage, now_ms: 1000u64, seq: 1u64, owner_opt: .None,
+            generation_matches: true, open_immediately: true, stagger_seconds: 0u8,
+        })
+        out.push(HalfOpenState { breaker: opened, probe_finished: false, closed_on_neutral: false, leaked_owner: false })
+    }
+
+    fn actions(_m: Self, s: HalfOpenState, mut out: Vec<HalfOpenAct>) {
+        if (s.breaker.state is .Open) && !s.probe_finished {
+            out.push(.ClaimProbe)
+        }
+        if (s.breaker.state is .HalfOpen) && !s.probe_finished {
+            out.push(.Finish401)
+            out.push(.Finish429)
+            out.push(.Finish402)
+            out.push(.FinishCancelPreDispatch)
+        }
+    }
+
+    fn step(m: Self, s: HalfOpenState, a: HalfOpenAct) -> Option<HalfOpenState> {
+        let n = s
+        match a {
+            .ClaimProbe => {
+                let c = bspent.core.traffic.claim_probe(n.breaker, 30_000u64, 7u64, true)
+                n.breaker = c.breaker
+            },
+            .Finish401 | .Finish429 | .Finish402 | .FinishCancelPreDispatch => {
+                let kind: bspent.core.traffic.HttpObservationKindCore = match a {
+                    .Finish401 => .Ordinary401OrPermission403,
+                    .Finish429 => .RateLimited429Or403,
+                    .Finish402 => .Complete402,
+                    _ => .LocalPreDispatchAbort,
+                }
+                if m.mutant == .CloseBreakerOn401Or429 && (a is .Finish401 | .Finish429) {
+                    n.breaker = bspent.core.traffic.apply_breaker_event(n.breaker, bspent.core.traffic.BreakerEventInput {
+                        event: .Success, now_ms: 31_000u64, seq: 2u64, owner_opt: n.breaker.owner,
+                        generation_matches: true, open_immediately: false, stagger_seconds: 0u8,
+                    })
+                } else if m.mutant == .LeakProbeOwnershipOnNeutral {
+                    // Bug: ignores probe release on neutral
+                } else {
+                    n.breaker = bspent.core.traffic.apply_observation_to_breaker(n.breaker, bspent.core.traffic.ObservationBreakerInput {
+                        kind, now_ms: 31_000u64, seq: 2u64, probe_owner: n.breaker.owner,
+                        generation_matches: true, open_immediately: false, stagger_seconds: 0u8,
+                    })
+                }
+                n.probe_finished = true
+                if n.breaker.state is .Closed { n.closed_on_neutral = true }
+                if (n.breaker.state is .HalfOpen) || (n.breaker.owner is .Some(_)) { n.leaked_owner = true }
+            },
+        }
+        .Some(n)
+    }
+
+    fn check(_m: Self, s: HalfOpenState, mut broken: Vec<verify.FailureId>) {
+        if s.closed_on_neutral {
+            broken.push(verify.FailureId.invariant("v040_half_open", verify.FailureKind.Custom("neutral_closed_breaker")))
+        }
+        if s.leaked_owner {
+            broken.push(verify.FailureId.invariant("v040_half_open", verify.FailureKind.Custom("half_open_owner_leaked")))
+        }
+    }
+}
+
+test "formal: v0.4.0 BFS proofs (seals, reserved keys/risk cap, WF-WITNESS-3 seal chain, Class B half-open release) + 11 exact mutants" {
+    assert verify.spec<PermanentSealSpec, PermanentSealState, PermanentSealAct>(PermanentSealSpec { mutant: .Sound })
+        .try_explore(.{ name: "v040_permanent_seals" }).verdict is verify.Proof.Proved { .. }
+    assert verify.spec<CapacitySpec, CapacityState, CapacityAct>(CapacitySpec { max_work_keys: 2u64, max_unresolved: 2u32, mutant: .Sound })
+        .try_explore(.{ name: "v040_capacity" }).verdict is verify.Proof.Proved { .. }
+    assert verify.spec<WitnessV3Spec, WitnessV3State, WitnessV3Act>(WitnessV3Spec { mutant: .Sound })
+        .try_explore(.{ name: "v040_witness_v3_seal" }).verdict is verify.Proof.Proved { .. }
+    assert verify.spec<HalfOpenSpec, HalfOpenState, HalfOpenAct>(HalfOpenSpec { mutant: .Sound })
+        .try_explore(.{ name: "v040_half_open" }).verdict is verify.Proof.Proved { .. }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("m1_approve_after_withdraw",
+            verify.spec<PermanentSealSpec, PermanentSealState, PermanentSealAct>(PermanentSealSpec { mutant: .AllowApproveAfterWithdraw }).try_explore(.{ name: "m1" }).verdict,
+            op: .Some("v040_permanent_seals"), kind: .Some(verify.FailureKind.Custom("dispatch_after_tombstone"))),
+        verify.breaks("m2_admit_after_deny",
+            verify.spec<PermanentSealSpec, PermanentSealState, PermanentSealAct>(PermanentSealSpec { mutant: .AllowAdmitAfterDeny }).try_explore(.{ name: "m2" }).verdict,
+            op: .Some("v040_permanent_seals"), kind: .Some(verify.FailureKind.Custom("dispatch_after_tombstone"))),
+        verify.breaks("m3_replace_after_close",
+            verify.spec<PermanentSealSpec, PermanentSealState, PermanentSealAct>(PermanentSealSpec { mutant: .AllowReplaceAfterClose }).try_explore(.{ name: "m3" }).verdict,
+            op: .Some("v040_permanent_seals"), kind: .Some(verify.FailureKind.Custom("replace_after_closed_or_refused"))),
+        verify.breaks("m4_replace_after_refusal",
+            verify.spec<PermanentSealSpec, PermanentSealState, PermanentSealAct>(PermanentSealSpec { mutant: .AllowReplaceAfterRefusal }).try_explore(.{ name: "m4" }).verdict,
+            op: .Some("v040_permanent_seals"), kind: .Some(verify.FailureKind.Custom("replace_after_closed_or_refused"))),
+        verify.breaks("m5_ignore_pending_reservations",
+            verify.spec<CapacitySpec, CapacityState, CapacityAct>(CapacitySpec { max_work_keys: 2u64, max_unresolved: 2u32, mutant: .IgnorePendingKeyReservations }).try_explore(.{ name: "m5" }).verdict,
+            op: .Some("v040_capacity"), kind: .Some(verify.FailureKind.Custom("work_key_cap_exceeded"))),
+        verify.breaks("m6_ignore_admitted_in_risk_cap",
+            verify.spec<CapacitySpec, CapacityState, CapacityAct>(CapacitySpec { max_work_keys: 4u64, max_unresolved: 1u32, mutant: .IgnoreAdmittedInRiskCap }).try_explore(.{ name: "m6" }).verdict,
+            op: .Some("v040_capacity"), kind: .Some(verify.FailureKind.Custom("unresolved_cap_exceeded"))),
+        verify.breaks("m7_skip_seal_replay",
+            verify.spec<WitnessV3Spec, WitnessV3State, WitnessV3Act>(WitnessV3Spec { mutant: .SkipSealReplayOnStartup }).try_explore(.{ name: "m7" }).verdict,
+            op: .Some("v040_witness_v3_seal"), kind: .Some(verify.FailureKind.Custom("invalid_recovery_accepted"))),
+        verify.breaks("m8_allow_two_step_gap",
+            verify.spec<WitnessV3Spec, WitnessV3State, WitnessV3Act>(WitnessV3Spec { mutant: .AllowTwoStepGap }).try_explore(.{ name: "m8" }).verdict,
+            op: .Some("v040_witness_v3_seal"), kind: .Some(verify.FailureKind.Custom("invalid_recovery_accepted"))),
+        verify.breaks("m9_allow_adm_jump_two",
+            verify.spec<WitnessV3Spec, WitnessV3State, WitnessV3Act>(WitnessV3Spec { mutant: .AllowAdmissionSeqJumpTwo }).try_explore(.{ name: "m9" }).verdict,
+            op: .Some("v040_witness_v3_seal"), kind: .Some(verify.FailureKind.Custom("invalid_recovery_accepted"))),
+        verify.breaks("m10_close_breaker_on_401_429",
+            verify.spec<HalfOpenSpec, HalfOpenState, HalfOpenAct>(HalfOpenSpec { mutant: .CloseBreakerOn401Or429 }).try_explore(.{ name: "m10" }).verdict,
+            op: .Some("v040_half_open"), kind: .Some(verify.FailureKind.Custom("neutral_closed_breaker"))),
+        verify.breaks("m11_leak_half_open_owner",
+            verify.spec<HalfOpenSpec, HalfOpenState, HalfOpenAct>(HalfOpenSpec { mutant: .LeakProbeOwnershipOnNeutral }).try_explore(.{ name: "m11" }).verdict,
+            op: .Some("v040_half_open"), kind: .Some(verify.FailureKind.Custom("half_open_owner_leaked"))),
+    ]
+    assert verify.all_break(checks) == Result.Ok(11u64)
 }

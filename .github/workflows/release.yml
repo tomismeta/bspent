@@ -29,10 +29,10 @@ on:
 permissions: {}
 
 env:
-  BLOOD_VERSION: '0.0.23'
-  BLOOD_SHA256_LINUX_X64: '22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a'
-  BLOOD_SHA256_LINUX_ARM64: 'd91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e'
-  BLOOD_SHA256_MACOS_ARM64: 'f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355'
+  BLOOD_VERSION: '0.0.26'
+  BLOOD_SHA256_LINUX_X64: '48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6'
+  BLOOD_SHA256_LINUX_ARM64: '5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870'
+  BLOOD_SHA256_MACOS_ARM64: 'd057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028'
   BLOOD_TOOLCHAIN_AUTO: '0'
 
 jobs:
@@ -148,7 +148,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
 
-      - name: Install SHA-verified Blood 0.0.23
+      - name: Install SHA-verified Blood 0.0.26
         run: |
           VER="$BLOOD_VERSION"
           URL="https://github.com/anomalyco/blood/releases/download/v${VER}/blood-${VER}-linux-x86_64.tar.gz"
@@ -180,7 +180,7 @@ jobs:
             exit 1
           fi
           BLOOD_NO_VERDICT_CACHE=1 blood test | tee /tmp/blood-test.log
-          grep -Fq "executed=70 passed=70 failed=0 skipped=0 refused=0" /tmp/blood-test.log
+          grep -Fq "executed=84 passed=84 failed=0 skipped=0 refused=0" /tmp/blood-test.log
           blood test -k "fuzz:" --seeds 0:250
           blood test --guard=underflow --timeout 180
           blood test -k "transport: vectored" --tsan
@@ -207,7 +207,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld
 
-      - name: Install SHA-verified Blood 0.0.23
+      - name: Install SHA-verified Blood 0.0.26
         env:
           BLOOD_ARCH: ${{ matrix.blood_arch }}
         run: |
@@ -342,6 +342,7 @@ jobs:
 
       - name: Verify expected artifacts and generate checksums
         env:
+          GH_TOKEN: ${{ github.token }}
           LANE: ${{ needs.resolve-ref.outputs.lane }}
           TAG: ${{ needs.resolve-ref.outputs.tag }}
         run: |
@@ -353,13 +354,27 @@ jobs:
             for f in "$x64" "$arm" "$sbom"; do
               test -f "$f"
             done
-            sha256sum "$x64" "$arm" "$sbom" > SHA256SUMS
+            sha256sum "$x64" "$arm" "$sbom" | LC_ALL=C sort -k2 > SHA256SUMS
             cat SHA256SUMS
           else
             file="bspent-${TAG}-aarch64-apple-darwin.tar.gz"
             test -f "$file"
             sha256sum "$file" > "${file}.sha256"
-            cat "${file}.sha256"
+            gh release download "$TAG" --pattern SHA256SUMS --output SHA256SUMS.linux
+            grep -Fv "  ${file}" SHA256SUMS.linux > SHA256SUMS.merged || true
+            cat "${file}.sha256" >> SHA256SUMS.merged
+            LC_ALL=C sort -k2 SHA256SUMS.merged > SHA256SUMS
+            rm -f SHA256SUMS.linux SHA256SUMS.merged
+            for expected in \
+              "bspent-${TAG}-x86_64-unknown-linux-gnu.tar.gz" \
+              "bspent-${TAG}-aarch64-unknown-linux-gnu.tar.gz" \
+              "bspent-${TAG}-aarch64-apple-darwin.tar.gz" \
+              "bspent-${TAG}.spdx.json"; do
+              grep -Fq "  ${expected}" SHA256SUMS
+            done
+            test "$(wc -l < SHA256SUMS)" -eq 4
+            sha256sum -c "${file}.sha256"
+            cat SHA256SUMS
           fi
 
       - name: Attest build provenance
@@ -411,4 +426,5 @@ jobs:
             gh release upload "$TAG" \
               "release-assets/$file" \
               "release-assets/${file}.sha256"
+            gh release upload "$TAG" --clobber "release-assets/SHA256SUMS"
           fi

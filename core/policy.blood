@@ -368,6 +368,55 @@ pub fn is_valid_template_value_bytes(bytes: [u8], terminator: Option<u8>) -> boo
     true
 }
 
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum SumUnitModeCore {
+    BodyField,
+    Implicit,
+}
+
+pub fn SumUnitModeCore.as_str(m: SumUnitModeCore) -> str {
+    match m {
+        .BodyField => "body_field",
+        .Implicit => "implicit",
+    }
+}
+
+pub fn SumUnitModeCore.parse(s: str) -> Option<SumUnitModeCore> {
+    if s == "body_field" { return .Some(.BodyField) }
+    if s == "implicit" { return .Some(.Implicit) }
+    .None
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct SumUnitConfigInputCore {
+    pub has_unit_field: bool,
+    pub has_unit_value: bool,
+    pub has_implicit_unit: bool,
+    pub field_equals_unit_field: bool,
+}
+
+pub fn validate_sum_unit_config_core(
+    input: SumUnitConfigInputCore,
+) -> Result<SumUnitModeCore, str> {
+    if input.has_implicit_unit {
+        if input.has_unit_field || input.has_unit_value {
+            return .Err("conflicting_sum_unit_mode")
+        }
+        return .Ok(.Implicit)
+    }
+    if !input.has_unit_field || !input.has_unit_value {
+        return .Err("missing_sum_unit_config")
+    }
+    if input.field_equals_unit_field {
+        return .Err("sum_field_equals_unit_field")
+    }
+    .Ok(.BodyField)
+}
+
+pub fn is_allowed_refusal_http_status(status: u16) -> bool {
+    status == 402u16
+}
+
 @derive(Eq, Hash, Show, Copy)
 pub enum AllowanceCheckCore {
     Allowed {
@@ -525,21 +574,21 @@ pub fn detect_backward_clock_step_core(prev_ref_unix: i64, wall_now: i64) -> boo
 @derive(Eq, Ord, Hash, Show, Copy)
 pub enum StoredApprovalStateCore {
     Pending,
-    Denied,
+    Expired,
     Invalidated,
 }
 
 pub fn StoredApprovalStateCore.as_str(s: StoredApprovalStateCore) -> str {
     match s {
         .Pending => "pending",
-        .Denied => "denied",
+        .Expired => "expired",
         .Invalidated => "invalidated",
     }
 }
 
 pub fn StoredApprovalStateCore.parse(s: str) -> Option<StoredApprovalStateCore> {
     if s == "pending" { return .Some(.Pending) }
-    if s == "denied" { return .Some(.Denied) }
+    if s == "expired" { return .Some(.Expired) }
     if s == "invalidated" { return .Some(.Invalidated) }
     .None
 }
@@ -547,7 +596,217 @@ pub fn StoredApprovalStateCore.parse(s: str) -> Option<StoredApprovalStateCore> 
 pub fn resume_stored_approval_state_core(stored: StoredApprovalStateCore) -> StoredApprovalStateCore {
     match stored {
         .Pending => .Invalidated,
-        .Denied => .Denied,
+        .Expired => .Expired,
         .Invalidated => .Invalidated,
+    }
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum EligibilityDecisionCore {
+    Eligible,
+    ExistingResult,
+    InputRejected,
+    AuthorityBlocked,
+    TemporarilyDeferred,
+    StorageFault,
+    PostCommitUncertain,
+}
+
+priv fn sat_add_u64_core(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn sat_add_u32_core(a: u32, b: u32) -> u32 {
+    if a > std.u32.MAX - b { std.u32.MAX } else { a + b }
+}
+
+pub fn occupied_keys_core(
+    works_count: u64,
+    disjoint_tombstones_count: u64,
+    disjoint_live_pending_count: u64,
+) -> u64 {
+    sat_add_u64_core(sat_add_u64_core(works_count, disjoint_tombstones_count), disjoint_live_pending_count)
+}
+
+pub fn can_acquire_key_slot_core(
+    key_already_counted: bool,
+    occupied_keys: u64,
+    max_work_keys: u64,
+) -> bool {
+    key_already_counted || occupied_keys < max_work_keys
+}
+
+pub fn risk_slots_used_core(
+    unresolved_attempts: u32,
+    admitted_unsettled_attempts: u32,
+) -> u32 {
+    sat_add_u32_core(unresolved_attempts, admitted_unsettled_attempts)
+}
+
+pub fn can_admit_risk_slot_core(
+    unresolved_attempts: u32,
+    admitted_unsettled_attempts: u32,
+    max_unresolved_attempts: u32,
+) -> bool {
+    risk_slots_used_core(unresolved_attempts, admitted_unsettled_attempts) < max_unresolved_attempts
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct ReviewEligibilityInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub binding_and_cred_ready: bool,
+    pub live_cred_drift: bool,
+    pub work_tombstoned: bool,
+    pub concurrent_reconcile: bool,
+    pub allowance_ok: bool,
+    pub key_already_counted: bool,
+    pub occupied_keys: u64,
+    pub max_work_keys: u64,
+    pub unresolved_attempts: u32,
+    pub admitted_unsettled_attempts: u32,
+    pub max_unresolved_attempts: u32,
+    pub free_disk_bytes: u64,
+    pub min_free_disk_bytes: u64,
+    pub approval_buffer_ok: bool,
+}
+
+pub fn evaluate_review_eligibility_core(input: ReviewEligibilityInputCore) -> EligibilityDecisionCore {
+    if input.storage_fault { return .StorageFault }
+    if input.work_tombstoned || input.clock_discontinuity || !input.allowance_ok {
+        return .AuthorityBlocked
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_and_cred_ready
+        || input.live_cred_drift
+        || input.concurrent_reconcile
+    {
+        return .TemporarilyDeferred
+    }
+    if !can_admit_risk_slot_core(input.unresolved_attempts, input.admitted_unsettled_attempts, input.max_unresolved_attempts)
+        || !can_acquire_key_slot_core(input.key_already_counted, input.occupied_keys, input.max_work_keys)
+        || input.free_disk_bytes < input.min_free_disk_bytes
+    {
+        return .TemporarilyDeferred
+    }
+    if !input.approval_buffer_ok {
+        return .AuthorityBlocked
+    }
+    .Eligible
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct DispatchAdmissionInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub binding_and_cred_ready: bool,
+    pub work_tombstoned: bool,
+    pub work_closed: bool,
+    pub concurrent_reconcile: bool,
+    pub allowance_ok: bool,
+    pub key_already_counted: bool,
+    pub occupied_keys: u64,
+    pub max_work_keys: u64,
+    pub unresolved_attempts: u32,
+    pub admitted_unsettled_attempts: u32,
+    pub max_unresolved_attempts: u32,
+    pub free_disk_bytes: u64,
+    pub min_free_disk_bytes: u64,
+    pub traffic_clear: bool,
+    pub sender_capacity_ok: bool,
+}
+
+pub fn evaluate_dispatch_admission_core(input: DispatchAdmissionInputCore) -> EligibilityDecisionCore {
+    if input.storage_fault { return .StorageFault }
+    if input.work_tombstoned || input.work_closed || input.clock_discontinuity || !input.allowance_ok {
+        return .AuthorityBlocked
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_and_cred_ready
+        || input.concurrent_reconcile
+        || !input.traffic_clear
+        || !input.sender_capacity_ok
+    {
+        return .TemporarilyDeferred
+    }
+    if !can_admit_risk_slot_core(input.unresolved_attempts, input.admitted_unsettled_attempts, input.max_unresolved_attempts)
+        || !can_acquire_key_slot_core(input.key_already_counted, input.occupied_keys, input.max_work_keys)
+        || input.free_disk_bytes < input.min_free_disk_bytes
+    {
+        return .TemporarilyDeferred
+    }
+    .Eligible
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct PreWireAuthInputCore {
+    pub storage_fault: bool,
+    pub draining: bool,
+    pub clock_discontinuity: bool,
+    pub lifecycle_running: bool,
+    pub origin_matches: bool,
+    pub binding_epoch_matches: bool,
+    pub credential_matches: bool,
+    pub restriction_clear: bool,
+    pub breaker_permits: bool,
+}
+
+pub fn evaluate_pre_wire_authorization_core(input: PreWireAuthInputCore) -> EligibilityDecisionCore {
+    if input.storage_fault { return .StorageFault }
+    if input.clock_discontinuity || !input.origin_matches {
+        return .AuthorityBlocked
+    }
+    if input.draining
+        || !input.lifecycle_running
+        || !input.binding_epoch_matches
+        || !input.credential_matches
+        || !input.restriction_clear
+        || !input.breaker_permits
+    {
+        return .TemporarilyDeferred
+    }
+    .Eligible
+}
+
+@derive(Eq, Ord, Hash, Show, Copy)
+pub enum WitnessRecoveryDecisionCore {
+    Matched,
+    AdvanceOneStep,
+    RejectMismatch,
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct WitnessStartupRecoveryInputCore {
+    pub seal_replay_verified: bool,
+    pub same_authority_uuid: bool,
+    pub checkpoints_equal: bool,
+    pub db_continuity_seq: u64,
+    pub witness_continuity_seq: u64,
+    pub db_admission_seq: u64,
+    pub witness_admission_seq: u64,
+    pub db_prev_digest_matches_witness: bool,
+}
+
+pub fn evaluate_witness_startup_recovery_core(input: WitnessStartupRecoveryInputCore) -> WitnessRecoveryDecisionCore {
+    if !input.seal_replay_verified || !input.same_authority_uuid {
+        return .RejectMismatch
+    }
+    if input.checkpoints_equal {
+        return .Matched
+    }
+    let cont_one_step: bool = input.witness_continuity_seq < std.u64.MAX
+        && input.db_continuity_seq == input.witness_continuity_seq + 1u64
+    let adm_valid: bool = input.db_admission_seq == input.witness_admission_seq
+        || (input.witness_admission_seq < std.u64.MAX && input.db_admission_seq == input.witness_admission_seq + 1u64)
+    if cont_one_step && adm_valid && input.db_prev_digest_matches_witness {
+        .AdvanceOneStep
+    } else {
+        .RejectMismatch
     }
 }
